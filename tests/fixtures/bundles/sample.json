@@ -1,0 +1,6 @@
+{
+  "id": "sample",
+  "name": "시험용 묶음",
+  "summary": "필요 모듈을 함께 설치하는 시험용 묶음입니다.",
+  "modules": ["sample-addon"]
+}

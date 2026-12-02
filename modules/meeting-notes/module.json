@@ -1,0 +1,14 @@
+{
+  "id": "meeting-notes",
+  "name": "회의 녹음 정리",
+  "summary": "녹음·받아쓰기 파일을 회의록과 할 일(담당·기한)로 정리합니다.",
+  "version": "0.1.0",
+  "requires": ["work-folder"],
+  "needs": ["Claude 앱 Code 화면", "회의 녹음의 받아쓰기 글(휴대폰 녹음 앱·받아쓰기 서비스 등)"],
+  "skills": ["staff-meeting-notes"],
+  "work_files": [
+    {"from": "templates/회의록_양식.md", "to": "지식/양식/회의록_양식.md", "overwrite": false}
+  ],
+  "org_files": ["업무지침.md", "개인정보_규칙.md"],
+  "after_install": "README.md 의 「설치 뒤 할 일」"
+}

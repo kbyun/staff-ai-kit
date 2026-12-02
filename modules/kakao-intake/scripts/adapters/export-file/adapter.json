@@ -1,0 +1,10 @@
+{
+  "name": "export-file",
+  "can_read": true,
+  "can_send": false,
+  "user_disruption": "없음. 직원이 직접 저장한 파일만 읽음",
+  "status": "가설",
+  "verification": "Windows PowerShell 5.1 시험 도구와 합성 UTF-8·UTF-16·CP949 변환 확인. 실제 카카오톡 메뉴와 대화 내보내기는 로그인 후 실측 전",
+  "message_identity": "occurrence",
+  "target_verification": "방 이름만 확인. 인원 수와 동명 방 구분 불가"
+}

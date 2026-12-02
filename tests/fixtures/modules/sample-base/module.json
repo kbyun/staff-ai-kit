@@ -1,0 +1,16 @@
+{
+  "id": "sample-base",
+  "name": "시험용 기본 모듈",
+  "summary": "시험용 업무 문서와 양식을 넣습니다.",
+  "version": "0.1.0",
+  "requires": [],
+  "needs": ["PowerShell"],
+  "skills": [],
+  "work_files": [
+    {"from": "templates/업무지침.md", "to": "CLAUDE.md", "overwrite": false},
+    {"from": "templates/내소개.md", "to": "내설정/내소개.md", "overwrite": false},
+    {"from": "templates/기록.md", "to": "지식/기록.md", "overwrite": false}
+  ],
+  "org_files": ["기관.json"],
+  "after_install": "시험용입니다."
+}

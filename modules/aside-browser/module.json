@@ -1,0 +1,12 @@
+{
+  "id": "aside-browser",
+  "name": "Aside 브라우저",
+  "summary": "AI가 대신 웹페이지, 구글 시트, 드라이브를 열어 볼 수 있게 Aside 브라우저를 준비합니다. 로그인은 직접 합니다.",
+  "version": "0.1.0",
+  "requires": ["work-folder"],
+  "needs": ["Claude 앱 Code 화면", "Aside 브라우저와 Aside 계정", "Windows 10 이상"],
+  "skills": ["staff-browser"],
+  "work_files": [],
+  "org_files": ["업무지침.md", "개인정보_규칙.md"],
+  "after_install": "README.md 의 「설치 뒤 할 일」"
+}

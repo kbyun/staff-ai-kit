@@ -1,0 +1,15 @@
+{
+  "auto_reply_enabled": false,
+  "reply_prefix": "[○○센터 안내]",
+  "rooms": [
+    {
+      "name": "○○센터 봄 캠프 시험방",
+      "members": 3,
+      "purpose": "봄 캠프 안내와 문의",
+      "adapter": "export-file",
+      "input_file": "내설정/카톡/내보낸대화/봄캠프.txt",
+      "auto_reply": false,
+      "hourly_limit": 2
+    }
+  ]
+}

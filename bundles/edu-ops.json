@@ -1,0 +1,15 @@
+{
+  "id": "edu-ops",
+  "name": "교육 운영",
+  "summary": "캠프와 연수를 준비하고, 명단 변경과 공지, 회의, 카카오톡 문의를 정리하는 데 필요한 업무 도우미입니다.",
+  "modules": [
+    "work-folder",
+    "writing",
+    "aside-browser",
+    "scheduled-tasks",
+    "meeting-notes",
+    "roster-check",
+    "event-run",
+    "kakao-intake"
+  ]
+}

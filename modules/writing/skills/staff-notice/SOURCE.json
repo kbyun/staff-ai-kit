@@ -1,0 +1,5 @@
+{
+  "repository": "kbyun/agent_kit",
+  "path": "plugins/writing/skills/outreach-writing",
+  "local_adaptation": "2026-12-02: 비개발 직원용으로 다시 씀. 받는 사람별 버전, 날짜·장소·준비물 대조, 개인정보 점검, 보내기 전 멈춤을 더함."
+}

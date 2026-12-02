@@ -1,0 +1,15 @@
+{
+  "id": "sample-addon",
+  "name": "시험용 추가 모듈",
+  "summary": "한글 파일 이름으로 설치와 업데이트를 시험합니다.",
+  "version": "0.1.0",
+  "requires": ["sample-base"],
+  "needs": ["PowerShell"],
+  "skills": ["staff-sample-addon"],
+  "work_files": [
+    {"from": "templates/기본표.md", "to": "임시표/기본표.md", "overwrite": true},
+    {"from": "templates/별도양식.md", "to": "임시표/별도양식.md", "overwrite": false}
+  ],
+  "org_files": [],
+  "after_install": "시험용입니다."
+}

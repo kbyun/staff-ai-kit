@@ -1,0 +1,8 @@
+{
+  "name": "uia",
+  "can_read": false,
+  "can_send": false,
+  "user_disruption": "카카오톡에서는 미측정. 방을 여는 경우 읽음 표시가 바뀔 수 있음",
+  "status": "가설",
+  "verification": "Windows 11에서 PowerShell 5.1과 UIA 데스크톱 루트 접근, 별도 MSAA 도구 컴파일만 확인. 카카오톡 미실행 상태였으며 로그인 창·대화 본문·보내기는 미측정"
+}

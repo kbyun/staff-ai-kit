@@ -1,0 +1,17 @@
+{
+  "org_name": "○○센터",
+  "team": "교육 운영팀",
+  "bundle": "edu-ops",
+  "modules": [
+    "work-folder",
+    "writing",
+    "aside-browser",
+    "scheduled-tasks",
+    "meeting-notes",
+    "roster-check",
+    "event-run",
+    "kakao-intake"
+  ],
+  "updated": "2026-01-01",
+  "contact": "교육 운영팀 팀장"
+}

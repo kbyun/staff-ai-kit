@@ -1,0 +1,9 @@
+{
+  "name": "fake",
+  "can_read": true,
+  "can_send": true,
+  "user_disruption": "없음. 합성 자료와 시험 영수증만 사용",
+  "status": "실측됨",
+  "verification": "합성 자료에서 읽기와 모의 보내기 확인",
+  "message_identity": "source-id"
+}

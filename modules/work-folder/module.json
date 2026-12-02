@@ -1,0 +1,21 @@
+{
+  "id": "work-folder",
+  "name": "업무 폴더와 업무 지침",
+  "summary": "AI가 일하기 전에 읽는 업무 지침, 내 설정, 업무 지식 폴더를 만듭니다. 모든 묶음의 기본입니다.",
+  "version": "0.1.0",
+  "requires": [],
+  "needs": ["Claude 앱 Code 화면"],
+  "skills": ["staff-knowledge", "staff-start-day"],
+  "work_files": [
+    {"from": "templates/업무폴더_CLAUDE.md", "to": "CLAUDE.md", "overwrite": false},
+    {"from": "templates/나에대해.md", "to": "지식/양식/나에대해_틀.md", "overwrite": false},
+    {"from": "templates/지식/README.md", "to": "지식/README.md", "overwrite": false},
+    {"from": "templates/지식/받은자료.md", "to": "지식/받은자료/이_칸_안내.md", "overwrite": false},
+    {"from": "templates/지식/회의.md", "to": "지식/회의/이_칸_안내.md", "overwrite": false},
+    {"from": "templates/지식/행사.md", "to": "지식/행사/이_칸_안내.md", "overwrite": false},
+    {"from": "templates/지식/매뉴얼.md", "to": "지식/매뉴얼/이_칸_안내.md", "overwrite": false},
+    {"from": "templates/지식/양식.md", "to": "지식/양식/이_칸_안내.md", "overwrite": false}
+  ],
+  "org_files": ["업무지침.md", "개인정보_규칙.md", "첫주_해볼것.md"],
+  "after_install": "README.md 의 「설치 뒤 할 일」"
+}

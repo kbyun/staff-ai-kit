@@ -1,0 +1,161 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$WorkDir,
+    [string]$Since
+)
+
+. (Join-Path $PSScriptRoot 'common.ps1')
+
+function Save-IntakeBatch {
+    param($Paths, $Batch, $Hashes, [string]$SeenPath)
+
+    if ($Batch.day -cnotmatch '^\d{4}-\d{2}-\d{2}$') { throw '수집 기록의 날짜를 확인해 주세요.' }
+    $dayDir = Join-Path $Paths.Results $Batch.day
+    $null = [IO.Directory]::CreateDirectory($dayDir)
+    $newPath = Join-Path $dayDir '새글.jsonl'
+    $existing = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($record in (Read-KakaoJsonLines $newPath)) {
+        $null = $existing.Add($record.message_hash)
+    }
+
+    $lines = foreach ($record in $Batch.messages) {
+        $null = $Hashes.Add($record.message_hash)
+        if ($existing.Add($record.message_hash)) {
+            ConvertTo-Json -InputObject $record -Depth 5 -Compress
+        }
+    }
+    if (@($lines).Count -gt 0 -and $null -ne $lines) {
+        $old = ''
+        if ([IO.File]::Exists($newPath)) {
+            $old = [IO.File]::ReadAllText($newPath, $script:KakaoUtf8)
+        }
+        Write-KakaoAtomic $newPath ($old + ($lines -join "`n") + "`n")
+    } elseif (-not [IO.File]::Exists($newPath)) {
+        Write-KakaoAtomic $newPath ''
+    }
+
+    $state = [ordered]@{ hashes = @($Hashes); room_starts = @($Batch.room_starts) }
+    Write-KakaoAtomic $SeenPath (ConvertTo-Json -InputObject $state -Depth 5 -Compress)
+    return $newPath
+}
+
+$paths = Get-KakaoPaths $WorkDir
+$lock = Enter-KakaoLock $paths
+try {
+    Initialize-KakaoSendHistory $paths
+    $settings = Read-KakaoSettings $paths
+    $today = [DateTimeOffset]::Now
+    $day = $today.ToString('yyyy-MM-dd', $script:KakaoCulture)
+    $floor = [DateTimeOffset]$today.Date
+    if ($PSBoundParameters.ContainsKey('Since')) { $floor = ConvertTo-KakaoTime $Since }
+
+    $seenPath = Join-Path $paths.State 'seen.json'
+    $pendingPath = Join-Path $paths.State 'pending-intake.json'
+    $hashes = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $starts = @()
+    if ([IO.File]::Exists($seenPath)) {
+        $seen = Read-KakaoJson $seenPath
+        foreach ($hash in $seen.hashes) { $null = $hashes.Add($hash) }
+        $starts = @($seen.room_starts)
+    }
+    $messages = New-Object 'System.Collections.Generic.List[object]'
+    $batchHashes = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $recovered = 0
+    if ([IO.File]::Exists($pendingPath)) {
+        $pending = Read-KakaoJson $pendingPath
+        # 복구 글은 이미 저장됐더라도 이번 처리 후보에 넣는다. 완료 전에는 대기 파일을 지우지 않는다.
+        foreach ($row in $pending.messages) {
+            $msg = ConvertTo-KakaoMessage $row $row.room $row.adapter
+            if ($msg.message_hash -cne $row.message_hash) { throw '복구할 글의 식별 정보가 맞지 않습니다.' }
+            if ($batchHashes.Add($msg.message_hash)) { $messages.Add($msg); $recovered++ }
+        }
+        $starts = @($pending.room_starts)
+    }
+    $progress = foreach ($room in $settings.rooms) {
+        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false }
+        $temp = Join-Path $paths.State ("read-$([Guid]::NewGuid().ToString('N')).jsonl")
+        try {
+            $id = Get-KakaoAdapterId $room
+            $adapter = Get-KakaoAdapter $id
+            if ($id -ceq 'export-file') {
+                $record.target_verification = 'name_only'
+                $record.reason = '파일의 방 이름만 확인합니다. 인원 수와 같은 이름의 다른 방은 구분할 수 없어 초안만 만듭니다.'
+            }
+            if (-not $adapter.CanRead -or ($id -cne 'export-file' -and $adapter.Status -cne '실측됨')) {
+                $record.status = 'unavailable'
+                $record.reason = '읽기를 확인한 어댑터가 필요합니다.'
+                [pscustomobject]$record
+                continue
+            }
+
+            $start = @($starts | Where-Object { $_.room -ceq $room.name })
+            $sinceTime = $floor
+            if ($start.Count -eq 1 -and -not $PSBoundParameters.ContainsKey('Since')) {
+                $sinceTime = ConvertTo-KakaoTime $start[0].since
+            }
+            $argsForRead = @{ Room = $room.name; Since = $sinceTime; Out = $temp }
+            $inputFile = Get-KakaoInput $paths $room $id
+            if ($null -ne $inputFile) { $argsForRead.InputPath = $inputFile }
+            $null = & (Join-Path $adapter.Dir 'read.ps1') @argsForRead
+            if (-not [IO.File]::Exists($temp)) { throw '어댑터가 글 목록 파일을 만들지 않았습니다.' }
+            $roomHashes = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            $occurrences = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+            $newRows = foreach ($row in (Read-KakaoJsonLines $temp)) {
+                $utc = (ConvertTo-KakaoTime $row.time).UtcDateTime.ToString('o', $script:KakaoCulture)
+                $kind = Get-KakaoField $row 'message_type' 'user'
+                $base = Get-KakaoHash $row.room $row.sender $utc ($row.text.Replace("`r`n", "`n").Replace("`r", "`n")) '' $kind
+                if (-not $occurrences.ContainsKey($base)) { $occurrences[$base] = 0 }
+                $occurrences[$base]++
+                $row | Add-Member -NotePropertyName occurrence -NotePropertyValue $occurrences[$base] -Force
+                $msg = ConvertTo-KakaoMessage $row $room.name $id
+                if ((ConvertTo-KakaoTime $msg.time) -ge $sinceTime -and -not $hashes.Contains($msg.message_hash) -and
+                    $roomHashes.Add($msg.message_hash) -and $batchHashes.Add($msg.message_hash)) {
+                    $msg
+                }
+            }
+            if ($null -ne $newRows) {
+                foreach ($msg in $newRows) { $messages.Add($msg) }
+                $record.new = @($newRows).Count
+            }
+            if ($start.Count -eq 0) {
+                $starts += [pscustomobject]@{ room = $room.name; since = $sinceTime.ToString('o', $script:KakaoCulture) }
+            }
+        } catch {
+            $record.status = 'read_error'
+            $record.reason = $_.Exception.Message
+        } finally {
+            [IO.File]::Delete($temp)
+        }
+        [pscustomobject]$record
+    }
+
+    $batchId = [Guid]::NewGuid().ToString('N')
+    $batch = [ordered]@{ batch_id = $batchId; day = $day; messages = $messages.ToArray(); room_starts = $starts }
+    Write-KakaoAtomic $pendingPath (ConvertTo-Json -InputObject $batch -Depth 5 -Compress)
+    $newPath = Save-IntakeBatch $paths ([pscustomobject]$batch) $hashes $seenPath
+    $receipt = [ordered]@{ batch_id = $batchId; day = $day; created_at = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture); new_hashes = @($messages | ForEach-Object { $_.message_hash }) }
+    Write-KakaoAtomic (Join-Path $paths.State 'current-intake.json') (ConvertTo-Json -InputObject $receipt -Depth 5 -Compress)
+    [IO.File]::Delete($pendingPath)
+
+    $notice = $null
+    if (-not [IO.File]::Exists($paths.Settings)) {
+        $notice = '기관 설정 없음. 등록할 방을 정해 주세요.'
+    } elseif (@($settings.rooms).Count -eq 0) {
+        $notice = '등록된 방 없음. 관리자에게 정리할 방을 등록해 달라고 알려 주세요.'
+    } elseif (-not [IO.File]::Exists($paths.Rules)) {
+        $notice = '기관 설정 없음. 자동 답장 기준이 없어 답장 초안을 만듭니다.'
+    }
+
+    [ordered]@{
+        day = $day
+        batch_id = $batchId
+        recovered_count = $recovered
+        new_count = $messages.Count
+        new_hashes = @($messages | ForEach-Object { $_.message_hash })
+        messages_path = $newPath
+        rooms = @($progress | Where-Object { $null -ne $_ })
+        notice = $notice
+    } | ConvertTo-Json -Depth 6 -Compress
+} finally {
+    $lock.Dispose()
+}

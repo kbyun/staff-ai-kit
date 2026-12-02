@@ -1,0 +1,401 @@
+﻿Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+$script:KakaoUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+$script:KakaoCulture = [Globalization.CultureInfo]::InvariantCulture
+$script:KakaoJsonDateKind = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
+
+function ConvertFrom-KakaoJson {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { throw 'JSON 내용이 비어 있습니다.' }
+    if ($script:KakaoJsonDateKind) { return (ConvertFrom-Json -InputObject $Text -DateKind String) }
+    return (ConvertFrom-Json -InputObject $Text)
+}
+
+function Read-KakaoJson {
+    param([string]$Path)
+    ConvertFrom-KakaoJson ([IO.File]::ReadAllText($Path, $script:KakaoUtf8))
+}
+
+function Read-KakaoJsonLines {
+    param([string]$Path)
+    if (-not [IO.File]::Exists($Path)) { return }
+    foreach ($line in [IO.File]::ReadLines($Path, $script:KakaoUtf8)) {
+        if (-not [string]::IsNullOrWhiteSpace($line)) { ConvertFrom-KakaoJson $line }
+    }
+}
+
+function Get-KakaoField {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -ne $Object) {
+        $property = $Object.PSObject.Properties[$Name]
+        if ($null -ne $property) { return ,$property.Value }
+    }
+    return ,$Default
+}
+
+function Get-KakaoFlag {
+    param($Object, [string]$Name, [bool]$Default)
+    $value = Get-KakaoField $Object $Name $Default
+    if ($value -isnot [bool]) { throw '켜기와 끄기 설정에는 true 또는 false를 써 주세요.' }
+    return $value
+}
+
+function Write-KakaoAtomic {
+    param([string]$Path, [AllowEmptyString()][string]$Text)
+    $temp = "$Path.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($temp, $Text, $script:KakaoUtf8)
+        if ([IO.File]::Exists($Path)) {
+            $previous = "$temp.bak"
+            [IO.File]::Replace($temp, $Path, $previous)
+            [IO.File]::Delete($previous)
+        } else {
+            [IO.File]::Move($temp, $Path)
+        }
+    } finally {
+        [IO.File]::Delete($temp)
+    }
+}
+
+function Add-KakaoJournal {
+    param([string]$Path, $Record)
+    $line = (ConvertTo-Json -InputObject $Record -Depth 10 -Compress) + "`n"
+    $file = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+        $bytes = $script:KakaoUtf8.GetBytes($line)
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.Flush($true)
+    } finally {
+        $file.Dispose()
+    }
+}
+
+function Get-KakaoPaths {
+    param([string]$WorkDir)
+    $root = [IO.Path]::GetFullPath($WorkDir)
+    if (-not [IO.Directory]::Exists($root)) { throw '업무 폴더를 확인해 주세요.' }
+    $state = Join-Path (Join-Path $root '.상태') 'kakao-intake'
+    $null = [IO.Directory]::CreateDirectory($state)
+    [pscustomobject]@{
+        Root = $root
+        State = $state
+        Settings = Join-Path (Join-Path (Join-Path $root '기관설정') '카톡') '방목록.json'
+        Rules = Join-Path (Join-Path (Join-Path $root '기관설정') '카톡') '자동답장_기준.md'
+        Local = Join-Path (Join-Path (Join-Path $root '내설정') '카톡') '실행설정.json'
+        Results = Join-Path (Join-Path $root '결과') '카톡'
+    }
+}
+
+function Enter-KakaoLock {
+    param($Paths)
+    try {
+        [IO.File]::Open((Join-Path $Paths.State 'lock'), [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+        throw '카톡 정리 작업의 기록을 열 수 없습니다. 다른 작업이 끝난 뒤 다시 실행해 주세요.'
+    }
+}
+
+function Resolve-KakaoFile {
+    param([string]$Root, [string]$Relative, [string[]]$AllowedRoots)
+    $parts = $Relative -split '[\\/]'
+    if ($parts.Count -lt 2 -or $parts[0] -cnotin $AllowedRoots -or
+        @($parts | Where-Object { $_ -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{C}]' -or $_ -cne $_.Trim() -or $_.EndsWith('.') }).Count -gt 0) {
+        throw '업무 폴더 안의 지정된 폴더에서 파일을 선택해 주세요.'
+    }
+    $path = $Root
+    foreach ($part in $parts) {
+        $path = Join-Path $path $part
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+            throw '바로가기와 연결된 경로 대신 업무 폴더에 있는 파일을 사용해 주세요.'
+        }
+    }
+    if (-not [IO.File]::Exists($path)) { throw '지정한 파일을 찾을 수 없습니다.' }
+    return $path
+}
+
+function ConvertTo-KakaoTime {
+    param($Value)
+    if ($Value -is [DateTimeOffset]) { return $Value }
+    if ($Value -is [DateTime] -and $Value.Kind -ne [DateTimeKind]::Unspecified) {
+        return [DateTimeOffset]$Value
+    }
+    $result = [DateTimeOffset]::MinValue
+    if ($Value -isnot [string] -or $Value -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$' -or
+        -not [DateTimeOffset]::TryParse($Value, $script:KakaoCulture, [Globalization.DateTimeStyles]::None, [ref]$result)) {
+        throw '시각은 날짜, 시, 분, 초와 시간대까지 적어 주세요.'
+    }
+    return $result
+}
+
+function Get-KakaoHash {
+    param([string]$Room, [string]$Sender, [string]$Time, [string]$Text, [string]$Identity = '', [string]$MessageType = 'user')
+    $framed = foreach ($part in @($Room, $Sender, $Time, $Text, $Identity, $MessageType)) { "$($part.Length):$part" }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($script:KakaoUtf8.GetBytes(($framed -join '')))
+        return [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Read-KakaoSettings {
+    param($Paths)
+    if (-not [IO.File]::Exists($Paths.Settings)) {
+        return [pscustomobject]@{ rooms = @(); auto_reply_enabled = $false }
+    }
+    $settings = Read-KakaoJson $Paths.Settings
+    $rooms = Get-KakaoField $settings 'rooms'
+    if ($rooms -isnot [array]) { throw '방목록.json의 rooms에 방 목록을 배열로 적어 주세요.' }
+    $unique = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($room in $rooms) {
+        $name = Get-KakaoField $room 'name'
+        $members = Get-KakaoField $room 'members'
+        if ($name -isnot [string] -or [string]::IsNullOrWhiteSpace($name) -or $name -cne $name.Trim() -or
+            $name -match '[\p{C}]' -or -not $unique.Add($name)) {
+            throw '방 이름은 앞뒤 공백 없이 적고, 같은 이름을 한 번만 등록해 주세요.'
+        }
+        if (($members -isnot [int] -and $members -isnot [long]) -or $members -lt 1 -or $members -gt [int]::MaxValue) {
+            throw '방 인원 수에 사람 수를 정수로 적어 주세요.'
+        }
+    }
+    return $settings
+}
+
+function Get-KakaoAdapterId {
+    param($Room)
+    $id = Get-KakaoField $Room 'adapter' 'export-file'
+    if ($id -isnot [string] -or $id -cnotmatch '^[a-z0-9][a-z0-9-]{0,39}$') {
+        throw '어댑터 이름을 확인해 주세요.'
+    }
+    return $id
+}
+
+function Get-KakaoAdapter {
+    param([string]$Id)
+    $dir = Join-Path (Join-Path $PSScriptRoot 'adapters') $Id
+    $manifest = Read-KakaoJson (Join-Path $dir 'adapter.json')
+    if ((Get-KakaoField $manifest 'name') -cne $Id) { throw '어댑터 정보가 일치하지 않습니다.' }
+    [pscustomobject]@{
+        Dir = $dir
+        Status = Get-KakaoField $manifest 'status'
+        CanRead = Get-KakaoFlag $manifest 'can_read' $false
+        CanSend = Get-KakaoFlag $manifest 'can_send' $false
+        Identity = Get-KakaoField $manifest 'message_identity' 'occurrence'
+    }
+}
+
+function Get-KakaoInput {
+    param($Paths, $Room, [string]$AdapterId)
+    if ($AdapterId -cin @('export-file', 'fake')) {
+        $file = Get-KakaoField $Room 'input_file'
+        $parts = $file -split '[\\/]'
+        $extension = '.txt'
+        if ($AdapterId -ceq 'fake') { $extension = '.json' }
+        if ($file -isnot [string] -or $parts.Count -lt 4 -or $parts[1] -cne '카톡' -or
+            $parts[2] -cne '내보낸대화' -or [IO.Path]::GetExtension($file) -ine $extension) {
+            throw '내설정/카톡/내보낸대화 폴더의 파일을 방목록에 등록해 주세요.'
+        }
+        return Resolve-KakaoFile $Paths.Root $file @('내설정')
+    }
+}
+
+function ConvertTo-KakaoMessage {
+    param($Row, [string]$Room, [string]$AdapterId)
+    $observedName = Get-KakaoField $Row 'room'
+    $sender = Get-KakaoField $Row 'sender'
+    $text = Get-KakaoField $Row 'text'
+    $rawId = Get-KakaoField $Row 'raw_id'
+    $kind = Get-KakaoField $Row 'message_type' 'user'
+    $occurrence = Get-KakaoField $Row 'occurrence' 1
+    if ($kind -cnotin @('user', 'system') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
+        throw '글의 유형과 출현 순서를 확인해 주세요.'
+    }
+    if ($observedName -isnot [string] -or -not [string]::Equals($observedName, $Room, [StringComparison]::Ordinal) -or
+        $sender -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($sender) -or $sender -match '[\p{C}]' -or
+        $text -isnot [string] -or [string]::IsNullOrWhiteSpace($text) -or
+        $rawId -isnot [string] -or [string]::IsNullOrWhiteSpace($rawId)) {
+        throw '어댑터가 반환한 방 또는 글 형식이 올바르지 않습니다.'
+    }
+    $received = ConvertTo-KakaoTime (Get-KakaoField $Row 'time')
+    $time = $received.UtcDateTime.ToString('o', $script:KakaoCulture)
+    $text = $text.Replace("`r`n", "`n").Replace("`r", "`n")
+    $identity = "occurrence:$occurrence"
+    if ((Get-KakaoAdapter $AdapterId).Identity -ceq 'source-id') { $identity = "source:$rawId" }
+    [pscustomobject]@{
+        room = $Room
+        sender = $sender
+        time = $time
+        text = $text
+        raw_id = $rawId
+        message_type = $kind
+        time_source = Get-KakaoField $Row 'time_source' 'observed'
+        occurrence = $occurrence
+        message_hash = Get-KakaoHash $Room $sender $time $text $identity $kind
+        adapter = $AdapterId
+    }
+}
+
+# 파일의 유실과 잘림을 확인하는 표식이다. 공격자의 파일 재작성까지 막는 서명은 아니다.
+function Get-KakaoFileHash {
+    param([string]$Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+
+function Get-KakaoClock {
+    $boot = $null
+    $ticks = [Diagnostics.Stopwatch]::GetTimestamp()
+    $frequency = [Diagnostics.Stopwatch]::Frequency
+    $counter = 'stopwatch-v1'
+    if ($env:OS -eq 'Windows_NT') {
+        # GetTickCount64는 절전 시간도 센다. QPC의 절전 처리에 기대지 않는다.
+        if ($null -eq ('StaffKakaoUptime' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class StaffKakaoUptime {
+    [DllImport("kernel32.dll")]
+    public static extern ulong GetTickCount64();
+}
+'@
+        }
+        $ticks = [long][StaffKakaoUptime]::GetTickCount64()
+        $frequency = 1000
+        $counter = 'windows-uptime-v1'
+        $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime.ToUniversalTime().ToString('o')
+    } elseif ([IO.File]::Exists('/proc/sys/kernel/random/boot_id')) {
+        $boot = [IO.File]::ReadAllText('/proc/sys/kernel/random/boot_id').Trim()
+    } else {
+        $boot = (& /usr/sbin/sysctl -n kern.boottime | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw '컴퓨터의 시작 시각을 확인할 수 없습니다.' }
+    }
+    if ([string]::IsNullOrWhiteSpace($boot)) { throw '컴퓨터의 시작 시각을 확인할 수 없습니다.' }
+    [pscustomobject]@{
+        utc = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
+        ticks = $ticks
+        frequency = $frequency
+        counter = $counter
+        boot = $boot
+    }
+}
+
+function Test-KakaoClockChange {
+    param($Previous, $Current)
+    $wall = ((ConvertTo-KakaoTime $Current.utc) - (ConvertTo-KakaoTime $Previous.utc)).TotalSeconds
+    if ($wall -lt -120) { return $true }
+    # 재부팅이나 이전 버전의 계측 방식 전환만으로 시계 급변이라고 판단하지 않는다.
+    # 재부팅 중의 시계 변경은 직접 검증할 수 없어 과거 관측·발신보다 뒤인지 별도로 확인한다.
+    if ($Previous.boot -cne $Current.boot -or
+        (Get-KakaoField $Previous 'counter' 'stopwatch-v1') -cne (Get-KakaoField $Current 'counter' 'stopwatch-v1')) { return $false }
+    if ($Previous.frequency -ne $Current.frequency -or $Previous.frequency -le 0 -or
+        $Previous.ticks -gt $Current.ticks) { return $true }
+    $elapsed = ($Current.ticks - $Previous.ticks) / [double]$Current.frequency
+    return ([Math]::Abs($wall - $elapsed) -gt 120)
+}
+
+function Initialize-KakaoSendHistory {
+    param($Paths)
+    $marker = Join-Path $Paths.State 'send-initialized.json'
+    $sent = Join-Path $Paths.State 'sent.jsonl'
+    if ([IO.File]::Exists($marker)) { return }
+    # 수집이나 발신 흔적이 있으면 새 기록으로 자동 초기화하지 않는다.
+    $traces = @('sent.jsonl', 'seen.json', 'pending-intake.json', 'current-intake.json', 'send-log.jsonl')
+    foreach ($name in $traces) {
+        if ([IO.File]::Exists((Join-Path $Paths.State $name))) { return }
+    }
+    if ([IO.Directory]::Exists($Paths.Results) -and @(Get-ChildItem -LiteralPath $Paths.Results -Recurse -File).Count -gt 0) { return }
+    $emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+    $state = [ordered]@{ version = 1; id = [Guid]::NewGuid().ToString('N'); count = 0; sha256 = $emptyHash; clock = Get-KakaoClock; clock_blocked = $false }
+    # 표식을 먼저 남긴다. 중간에 멈추면 불일치로 판단해 발신을 막는다.
+    Write-KakaoAtomic $marker (ConvertTo-Json -InputObject $state -Depth 6 -Compress)
+    Write-KakaoAtomic $sent ''
+}
+
+function Read-KakaoSendLedger {
+    param($Paths)
+    $marker = Join-Path $Paths.State 'send-initialized.json'
+    $sent = Join-Path $Paths.State 'sent.jsonl'
+    try {
+        if (-not [IO.File]::Exists($marker) -or -not [IO.File]::Exists($sent)) { throw '발신 기록이 없습니다.' }
+        $state = Read-KakaoJson $marker
+        if (($state.version -isnot [int] -and $state.version -isnot [long]) -or $state.version -ne 1 -or $state.id -isnot [string] -or $state.id -cnotmatch '^[a-f0-9]{32}$' -or
+            $state.sha256 -isnot [string] -or $state.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            ($state.count -isnot [int] -and $state.count -isnot [long]) -or $state.count -lt 0 -or
+            $state.sha256 -cne (Get-KakaoFileHash $sent) -or $state.clock_blocked -isnot [bool]) { throw '표식 불일치' }
+        $rows = @(Read-KakaoJsonLines $sent)
+        if ($rows.Count -ne $state.count) { throw '발신 기록 개수 불일치' }
+        foreach ($row in $rows) {
+            if ($row.message_hash -cnotmatch '^[a-f0-9]{64}$' -or $row.result -cnotin @('reserved', 'sent', 'simulated', 'send_unconfirmed') -or
+                $row.room -isnot [string] -or [string]::IsNullOrWhiteSpace($row.room)) { throw '발신 기록 형식 불일치' }
+            $null = ConvertTo-KakaoTime $row.time
+        }
+        if ($state.clock.boot -isnot [string] -or [string]::IsNullOrWhiteSpace($state.clock.boot) -or
+            ($state.clock.ticks -isnot [long] -and $state.clock.ticks -isnot [int]) -or $state.clock.ticks -lt 0 -or
+            ($state.clock.frequency -isnot [long] -and $state.clock.frequency -isnot [int]) -or $state.clock.frequency -le 0) { throw '시각 표식 형식 불일치' }
+        $null = ConvertTo-KakaoTime $state.clock.utc
+        $counter = Get-KakaoField $state.clock 'counter' 'stopwatch-v1'
+        if ($counter -cnotin @('stopwatch-v1', 'windows-uptime-v1')) { throw '경과 시계 종류 불일치' }
+        return [pscustomobject]@{ reason = 'ok'; state = $state; rows = $rows }
+    } catch {
+        return [pscustomobject]@{ reason = 'send_history_invalid'; state = $null; rows = @() }
+    }
+}
+
+function Read-KakaoSendHistory {
+    param($Paths)
+    $history = Read-KakaoSendLedger $Paths
+    if ($history.reason -cne 'ok') { return $history }
+    try {
+        $clock = Get-KakaoClock
+        $future = @($history.rows | Where-Object { (ConvertTo-KakaoTime $_.time) -gt (ConvertTo-KakaoTime $clock.utc).AddSeconds(120) })
+        if ($history.state.clock_blocked -or $future.Count -gt 0 -or (Test-KakaoClockChange $history.state.clock $clock)) {
+            $history.state.clock_blocked = $true
+            Write-KakaoAtomic (Join-Path $Paths.State 'send-initialized.json') (ConvertTo-Json -InputObject $history.state -Depth 6 -Compress)
+            return [pscustomobject]@{ reason = 'clock_changed'; state = $history.state; rows = $history.rows }
+        }
+        # 새 시작 정보와 관측 시각을 보관해 다음 발신도 같은 기준에서 검사한다.
+        $history.state.clock = $clock
+        Write-KakaoAtomic (Join-Path $Paths.State 'send-initialized.json') (ConvertTo-Json -InputObject $history.state -Depth 6 -Compress)
+        return [pscustomobject]@{ reason = 'ok'; state = $history.state; rows = $history.rows; clock = $clock }
+    } catch {
+        return [pscustomobject]@{ reason = 'send_history_invalid'; state = $null; rows = @() }
+    }
+}
+
+function Add-KakaoSendRecord {
+    param($Paths, $Record)
+    $history = Read-KakaoSendHistory $Paths
+    if ($history.reason -cne 'ok') { throw '발신 기록 또는 컴퓨터 시각을 확인할 수 없어 발신을 중단합니다.' }
+    $sent = Join-Path $Paths.State 'sent.jsonl'
+    $old = [IO.File]::ReadAllText($sent, $script:KakaoUtf8)
+    Write-KakaoAtomic $sent ($old + (ConvertTo-Json -InputObject $Record -Depth 10 -Compress) + "`n")
+    $history.state.count++
+    $history.state.sha256 = Get-KakaoFileHash $sent
+    $history.state.clock = $history.clock
+    Write-KakaoAtomic (Join-Path $Paths.State 'send-initialized.json') (ConvertTo-Json -InputObject $history.state -Depth 6 -Compress)
+}
+
+function Get-KakaoConfigSnapshot {
+    param($Paths, [string]$NoticeFile)
+    $files = @($Paths.Settings, $Paths.Local, $Paths.Rules)
+    if ($NoticeFile) { $files += Resolve-KakaoFile $Paths.Root $NoticeFile @('기관설정', '지식') }
+    $parts = foreach ($file in $files) {
+        if ([IO.File]::Exists($file)) { Get-KakaoFileHash $file } else { 'missing' }
+    }
+    return $parts -join ':'
+}
+
+function Test-KakaoCurrentBatch {
+    param($Paths, [string]$BatchId, [string]$Day, [string]$MessageHash)
+    try {
+        if ([string]::IsNullOrWhiteSpace($BatchId)) { return $false }
+        $batch = Read-KakaoJson (Join-Path $Paths.State 'current-intake.json')
+        $age = ([DateTimeOffset]::UtcNow - (ConvertTo-KakaoTime $batch.created_at)).TotalMinutes
+        return ($batch.batch_id -ceq $BatchId -and $batch.day -ceq $Day -and $age -ge 0 -and $age -le 30 -and
+            $batch.new_hashes -is [array] -and [Array]::IndexOf($batch.new_hashes, $MessageHash) -ge 0)
+    } catch { return $false }
+}

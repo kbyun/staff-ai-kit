@@ -1,0 +1,14 @@
+{
+  "id": "scheduled-tasks",
+  "name": "예약 작업",
+  "summary": "아침 정리, 주간 정리처럼 정해진 시간에 AI가 알아서 하는 일을 만들고, Windows 절전 설정을 안내합니다.",
+  "version": "0.1.0",
+  "requires": ["work-folder"],
+  "needs": ["Claude 앱 Code 화면", "Claude 유료 계정"],
+  "skills": ["staff-schedule"],
+  "work_files": [
+    {"from": "templates/예약작업_예시.md", "to": "지식/양식/예약작업_예시.md", "overwrite": false}
+  ],
+  "org_files": ["업무지침.md", "개인정보_규칙.md"],
+  "after_install": "README.md 의 「설치 뒤 할 일」"
+}

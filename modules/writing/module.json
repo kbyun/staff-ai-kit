@@ -1,0 +1,12 @@
+{
+  "id": "writing",
+  "name": "공지·보고·쉬운 설명",
+  "summary": "여러 사람에게 보낼 공지와 안내 문안, 윗분께 올리는 보고, 쉬운 설명을 만듭니다.",
+  "version": "0.1.0",
+  "requires": ["work-folder"],
+  "needs": ["Claude 앱 Code 화면"],
+  "skills": ["staff-notice", "staff-report", "staff-explain"],
+  "work_files": [],
+  "org_files": ["업무지침.md", "개인정보_규칙.md"],
+  "after_install": "README.md 의 「설치 뒤 할 일」"
+}

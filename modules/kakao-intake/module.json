@@ -1,0 +1,15 @@
+{
+  "id": "kakao-intake",
+  "name": "카카오톡 새 글 정리",
+  "summary": "등록한 카카오톡 방의 새 글을 할 일과 질문으로 정리하고, 답장 초안과 자동 답장 시험 결과를 보여 줍니다.",
+  "version": "0.1.0",
+  "requires": ["work-folder"],
+  "needs": ["Windows PowerShell 5.1", "Claude 앱 Code 화면", "카카오톡 PC 버전"],
+  "skills": ["staff-kakao-intake"],
+  "work_files": [
+    {"from": "templates/실행설정.json", "to": "내설정/카톡/실행설정.json", "overwrite": false},
+    {"from": "templates/카톡_예약작업_프롬프트.md", "to": "지식/양식/카톡_예약작업_프롬프트.md", "overwrite": false}
+  ],
+  "org_files": ["카톡/방목록.json", "카톡/자동답장_기준.md"],
+  "after_install": "README.md의 「설치 뒤 할 일」"
+}

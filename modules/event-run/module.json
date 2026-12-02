@@ -1,0 +1,16 @@
+{
+  "id": "event-run",
+  "name": "반복 행사 운영",
+  "summary": "캠프·연수의 회차 체크리스트와 D-날짜 일정, 사후 정리와 개선 항목, 업무 메모의 실행관리 반영 제안을 돕습니다.",
+  "version": "0.1.0",
+  "requires": ["work-folder"],
+  "needs": ["Claude 앱 Code 화면"],
+  "skills": ["staff-event-prep", "staff-event-review", "staff-tracker-sync"],
+  "work_files": [
+    {"from": "templates/체크리스트_원본_예시.md", "to": "지식/양식/체크리스트_원본_예시.md", "overwrite": false},
+    {"from": "templates/회차_진행표.md", "to": "지식/양식/회차_진행표.md", "overwrite": false},
+    {"from": "templates/개선항목_목록.md", "to": "지식/행사/개선항목_목록.md", "overwrite": false}
+  ],
+  "org_files": ["업무지침.md", "개인정보_규칙.md", "체크리스트/"],
+  "after_install": "README.md 의 「설치 뒤 할 일」"
+}
