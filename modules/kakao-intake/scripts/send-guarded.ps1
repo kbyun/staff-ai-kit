@@ -68,13 +68,19 @@ function Invoke-KakaoGuard {
     $id = Get-KakaoAdapterId $room
     if ($msg.adapter -cne $id) { return 'adapter_changed' }
     $adapter = Get-KakaoAdapter $id
-    if (-not $adapter.CanSend -or $adapter.Status -cne '실측됨') { return 'send_unavailable' }
+    if (-not $adapter.CanSend -or -not $adapter.Measured) { return 'send_unavailable' }
+    if ($id -ceq 'uia') {
+        $block = Get-KakaoUiaSendBlock $Paths $room.name $room.members (Get-KakaoField $msg 'collected_at')
+        if ($block -cne 'ok') { return $block }
+        $collected = ConvertTo-KakaoTime (Get-KakaoField $msg 'collected_at')
+        if ($collected -gt $now -or $collected -lt $now.AddMinutes(-30)) { return 'uia_message_needs_review' }
+    }
 
     $limit = Get-KakaoField $room 'hourly_limit' 2
     if (($limit -isnot [int] -and $limit -isnot [long]) -or $limit -lt 1 -or $limit -gt [int]::MaxValue) {
         return 'hourly_limit_invalid'
     }
-    if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash)) { return 'not_current_batch' }
+    if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash $room.name)) { return 'not_current_batch' }
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
     $reservations = @($history.rows | Where-Object { $_.result -ceq 'reserved' })
@@ -107,7 +113,7 @@ function Invoke-KakaoGuard {
     if ([IO.File]::Exists($Paths.Local)) { $latestLocal = Read-KakaoJson $Paths.Local }
     if ((Get-KakaoFlag $latestLocal 'test_mode' $true) -or -not (Get-KakaoFlag $latestSettings 'auto_reply_enabled' $false) -or
         $latestRoom.Count -ne 1 -or -not (Get-KakaoFlag $latestRoom[0] 'auto_reply' $false)) { return 'configuration_changed' }
-    if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash)) { return 'not_current_batch' }
+    if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash $room.name)) { return 'not_current_batch' }
     $latestRows = @(Read-KakaoJsonLines $source | Where-Object { $_.message_hash -ceq $MessageHash })
     if ($latestRows.Count -ne 1 -or (ConvertTo-KakaoMessage $latestRows[0] $msg.room $msg.adapter).message_hash -cne $MessageHash) { return 'message_mismatch' }
     $latestReply = Get-KakaoReply $Paths $latestRows[0] $RuleId ([DateTimeOffset]::UtcNow)
@@ -115,6 +121,11 @@ function Invoke-KakaoGuard {
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
 
+    if ($id -ceq 'uia') {
+        $block = Get-KakaoUiaSendBlock $Paths $room.name $room.members $msg.collected_at
+        if ($block -cne 'ok') { return $block }
+    }
+    $reservationId = [Guid]::NewGuid().ToString('N')
     $attempt = [ordered]@{
         time = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
         room = $room.name
@@ -125,17 +136,35 @@ function Invoke-KakaoGuard {
         reply_text = $log.reply_text
         adapter = $id
         room_evidence = $observed.evidence
+        reservation_id = $reservationId
+        members = $room.members
         result = 'reserved'
     }
     Add-KakaoSendRecord $Paths $attempt
 
     if ($configSnapshot -cne (Get-KakaoConfigSnapshot $Paths $reply.evidence.notice_file)) { return 'configuration_changed' }
-    if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash)) { return 'not_current_batch' }
+    if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash $room.name)) { return 'not_current_batch' }
     $ready = Read-KakaoSendHistory $Paths
     if ($ready.reason -cne 'ok') { return $ready.reason }
+    if ($id -ceq 'uia') {
+        $block = Get-KakaoUiaSendBlock $Paths $room.name $room.members $msg.collected_at
+        if ($block -cne 'ok') { return $block }
+    }
+    $issued = [DateTimeOffset]::UtcNow
+    $permit = [ordered]@{
+        id = $reservationId; work_dir = $Paths.Root; adapter = $id; room = $room.name; members = $room.members
+        text_sha256 = Get-KakaoHash $room.name '' '' $log.reply_text 'send-reservation'
+        message_hash = $MessageHash; batch_id = $BatchId; day = $Day
+        collected_at = Get-KakaoField $msg 'collected_at'
+        created_at = $issued.ToString('o'); expires_at = $issued.AddMinutes(2).ToString('o')
+    }
+    $permitDir = Join-Path $Paths.State 'send-reservations'
+    $null = [IO.Directory]::CreateDirectory($permitDir)
+    $permitPath = Join-Path $permitDir ($reservationId + '.json')
+    Write-KakaoAtomic $permitPath (ConvertTo-Json -InputObject $permit -Depth 5 -Compress)
     $attempt.result = 'send_unconfirmed'
     try {
-        $receipt = ConvertFrom-KakaoJson (& (Join-Path $adapter.Dir 'send.ps1') @adapterArgs -Text $log.reply_text -ExpectMembers $room.members)
+        $receipt = ConvertFrom-KakaoJson (& (Join-Path $adapter.Dir 'send.ps1') @adapterArgs -Text $log.reply_text -ExpectMembers $room.members -WorkDir $Paths.Root -BatchId $BatchId -ReservationId $reservationId)
         $proof = Get-KakaoField $receipt 'evidence'
         if ($proof -is [string] -and $proof -cmatch '^[a-z0-9_]{1,100}$') {
             $attempt.adapter_evidence = $proof
@@ -147,6 +176,10 @@ function Invoke-KakaoGuard {
         }
     } catch {
         $attempt.result = 'send_unconfirmed'
+    }
+    finally {
+        # 어댑터 오류 등으로 쓰이지 않은 예약도 이후 직접 호출에 남겨 두지 않는다.
+        [IO.File]::Delete($permitPath)
     }
     Add-KakaoSendRecord $Paths $attempt
     return $attempt.result

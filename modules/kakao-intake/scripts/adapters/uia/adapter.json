@@ -1,8 +1,9 @@
 {
   "name": "uia",
-  "can_read": false,
-  "can_send": false,
-  "user_disruption": "카카오톡에서는 미측정. 방을 여는 경우 읽음 표시가 바뀔 수 있음",
-  "status": "가설",
-  "verification": "Windows 11에서 PowerShell 5.1과 UIA 데스크톱 루트 접근, 별도 MSAA 도구 컴파일만 확인. 카카오톡 미실행 상태였으며 로그인 창·대화 본문·보내기는 미측정"
+  "can_read": true,
+  "can_send": true,
+  "user_disruption": "열어 둔 방만 읽고 창을 활성화하지 않음. 전송할 때 클립보드와 키 입력을 쓰지 않음",
+  "status": "실측됨(시험 방, 카카오톡 26.10)",
+  "verification": "윈도우 시험 방에서 읽기·전송과 상대 수신을 확인. 카카오톡 버전이 바뀌면 화면 요소가 달라져 작동하지 않을 수 있음",
+  "message_identity": "source-id"
 }

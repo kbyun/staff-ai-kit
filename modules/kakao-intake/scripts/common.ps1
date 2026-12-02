@@ -177,9 +177,11 @@ function Get-KakaoAdapter {
     $dir = Join-Path (Join-Path $PSScriptRoot 'adapters') $Id
     $manifest = Read-KakaoJson (Join-Path $dir 'adapter.json')
     if ((Get-KakaoField $manifest 'name') -cne $Id) { throw '어댑터 정보가 일치하지 않습니다.' }
+    $status = Get-KakaoField $manifest 'status'
     [pscustomobject]@{
         Dir = $dir
-        Status = Get-KakaoField $manifest 'status'
+        Status = $status
+        Measured = ($status -ceq '실측됨' -or ($Id -ceq 'uia' -and $status -ceq '실측됨(시험 방, 카카오톡 26.10)'))
         CanRead = Get-KakaoFlag $manifest 'can_read' $false
         CanSend = Get-KakaoFlag $manifest 'can_send' $false
         Identity = Get-KakaoField $manifest 'message_identity' 'occurrence'
@@ -209,7 +211,7 @@ function ConvertTo-KakaoMessage {
     $rawId = Get-KakaoField $Row 'raw_id'
     $kind = Get-KakaoField $Row 'message_type' 'user'
     $occurrence = Get-KakaoField $Row 'occurrence' 1
-    if ($kind -cnotin @('user', 'system') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
+    if ($kind -cnotin @('user', 'system', 'self', 'attachment') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
         throw '글의 유형과 출현 순서를 확인해 주세요.'
     }
     if ($observedName -isnot [string] -or -not [string]::Equals($observedName, $Room, [StringComparison]::Ordinal) -or
@@ -224,7 +226,7 @@ function ConvertTo-KakaoMessage {
     $text = $text.Replace("`r`n", "`n").Replace("`r", "`n")
     $identity = "occurrence:$occurrence"
     if ((Get-KakaoAdapter $AdapterId).Identity -ceq 'source-id') { $identity = "source:$rawId" }
-    [pscustomobject]@{
+    $message = [pscustomobject]@{
         room = $Room
         sender = $sender
         time = $time
@@ -236,6 +238,13 @@ function ConvertTo-KakaoMessage {
         message_hash = Get-KakaoHash $Room $sender $time $text $identity $kind
         adapter = $AdapterId
     }
+    if ($AdapterId -ceq 'uia') {
+        $observedAt = Get-KakaoField $Row 'collected_at'
+        if ($null -ne $observedAt) {
+            $message | Add-Member -NotePropertyName collected_at -NotePropertyValue $observedAt
+        }
+    }
+    return $message
 }
 
 # 파일의 유실과 잘림을 확인하는 표식이다. 공격자의 파일 재작성까지 막는 서명은 아니다.
@@ -390,12 +399,77 @@ function Get-KakaoConfigSnapshot {
 }
 
 function Test-KakaoCurrentBatch {
-    param($Paths, [string]$BatchId, [string]$Day, [string]$MessageHash)
+    param($Paths, [string]$BatchId, [string]$Day, [string]$MessageHash, [string]$Room)
     try {
         if ([string]::IsNullOrWhiteSpace($BatchId)) { return $false }
         $batch = Read-KakaoJson (Join-Path $Paths.State 'current-intake.json')
+        if ($Room -and $Room -cin @(Get-KakaoField $batch 'invalidated_rooms' @())) { return $false }
         $age = ([DateTimeOffset]::UtcNow - (ConvertTo-KakaoTime $batch.created_at)).TotalMinutes
         return ($batch.batch_id -ceq $BatchId -and $batch.day -ceq $Day -and $age -ge 0 -and $age -le 30 -and
             $batch.new_hashes -is [array] -and [Array]::IndexOf($batch.new_hashes, $MessageHash) -ge 0)
+    } catch { return $false }
+}
+
+# 상태 파일을 모두 고칠 수 있는 공격자를 막는 서명은 아니다. 직접 호출과 재사용을 차단한다.
+function Get-KakaoUiaSendBlock {
+    param($Paths, [string]$Room, [int]$Members, [string]$CollectedAt)
+    try {
+        $inbox = Read-KakaoJson (Join-Path $Paths.State 'uia-inbox.json')
+        if ($inbox.rooms -isnot [array]) { return 'uia_state_unverified' }
+        $states = @($inbox.rooms | Where-Object { [string]::Equals($_.room, $Room, [StringComparison]::Ordinal) })
+        if ($states.Count -ne 1 -or $states[0].members -ne $Members -or
+            $states[0].started -isnot [bool] -or -not $states[0].started -or $states[0].gap -isnot [bool]) { return 'uia_state_unverified' }
+        if ($states[0].gap) { return 'uia_gap' }
+        $after = Get-KakaoField $states[0] 'reply_after'
+        if ($null -ne $after -and (ConvertTo-KakaoTime $CollectedAt) -le (ConvertTo-KakaoTime $after)) { return 'uia_message_needs_review' }
+        return 'ok'
+    } catch { return 'uia_state_unverified' }
+}
+
+function Invalidate-KakaoRoomCandidates {
+    param($Paths, [string]$Room)
+    $file = Join-Path $Paths.State 'current-intake.json'
+    if (-not [IO.File]::Exists($file)) { return }
+    $batch = Read-KakaoJson $file
+    $blocked = @(Get-KakaoField $batch 'invalidated_rooms' @())
+    if ($Room -cin $blocked) { return }
+    $batch | Add-Member -NotePropertyName invalidated_rooms -NotePropertyValue @($blocked + $Room) -Force
+    $source = Join-Path (Join-Path $Paths.Results $batch.day) '새글.jsonl'
+    $roomHashes = @(Read-KakaoJsonLines $source | Where-Object { [string]::Equals($_.room, $Room, [StringComparison]::Ordinal) } | ForEach-Object { $_.message_hash })
+    $batch.new_hashes = @($batch.new_hashes | Where-Object { $_ -cnotin $roomHashes })
+    Write-KakaoAtomic $file (ConvertTo-Json -InputObject $batch -Depth 8 -Compress)
+}
+
+# 예약 파일은 guarded만 만든다. 어댑터는 검사 후 원자적으로 이름을 바꿔 딱 한 번 소모한다.
+function Use-KakaoSendReservation {
+    param([string]$WorkDir, [string]$ReservationId, [string]$BatchId, [string]$Adapter,
+        [string]$Room, [int]$Members, [string]$Text)
+    try {
+        if ([string]::IsNullOrWhiteSpace($WorkDir) -or $ReservationId -cnotmatch '^[a-f0-9]{32}$' -or
+            $BatchId -cnotmatch '^[a-f0-9]{32}$') { return $false }
+        $paths = Get-KakaoPaths $WorkDir
+        $dir = Join-Path $paths.State 'send-reservations'
+        $file = Join-Path $dir ($ReservationId + '.json')
+        $used = Join-Path $dir ($ReservationId + '.used.json')
+        if (-not [IO.File]::Exists($file) -or [IO.File]::Exists($used)) { return $false }
+        $permit = Read-KakaoJson $file
+        $now = [DateTimeOffset]::UtcNow
+        $created = ConvertTo-KakaoTime $permit.created_at
+        $expires = ConvertTo-KakaoTime $permit.expires_at
+        if ($permit.id -cne $ReservationId -or $permit.work_dir -cne $paths.Root -or $permit.adapter -cne $Adapter -or
+            $permit.room -cne $Room -or $permit.members -ne $Members -or $permit.batch_id -cne $BatchId -or
+            $permit.text_sha256 -cne (Get-KakaoHash $Room '' '' $Text 'send-reservation') -or
+            $now -lt $created -or $now -ge $expires -or $expires -le $created -or $expires -gt $created.AddMinutes(2)) { return $false }
+        if (-not (Test-KakaoCurrentBatch $paths $BatchId $permit.day $permit.message_hash $Room)) { return $false }
+        if ($Adapter -ceq 'uia' -and (Get-KakaoUiaSendBlock $paths $Room $Members $permit.collected_at) -cne 'ok') { return $false }
+        $history = Read-KakaoSendHistory $paths
+        if ($history.reason -cne 'ok') { return $false }
+        $attempts = @($history.rows | Where-Object { (Get-KakaoField $_ 'reservation_id') -ceq $ReservationId })
+        if ($attempts.Count -ne 1 -or $attempts[0].result -cne 'reserved' -or
+            $attempts[0].room -cne $Room -or $attempts[0].adapter -cne $Adapter -or $attempts[0].members -ne $Members -or
+            $attempts[0].batch_id -cne $BatchId -or $attempts[0].message_hash -cne $permit.message_hash -or
+            $attempts[0].reply_text -cne $Text) { return $false }
+        [IO.File]::Move($file, $used)
+        return $true
     } catch { return $false }
 }

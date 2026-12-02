@@ -5,6 +5,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot 'uia-inbox.ps1')
 
 function Save-IntakeBatch {
     param($Paths, $Batch, $Hashes, [string]$SeenPath)
@@ -61,6 +62,9 @@ try {
     $messages = New-Object 'System.Collections.Generic.List[object]'
     $batchHashes = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $recovered = 0
+    $inbox = $null
+    $consumedUia = New-Object 'System.Collections.Generic.List[object]'
+    $blockedUia = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     if ([IO.File]::Exists($pendingPath)) {
         $pending = Read-KakaoJson $pendingPath
         # 복구 글은 이미 저장됐더라도 이번 처리 후보에 넣는다. 완료 전에는 대기 파일을 지우지 않는다.
@@ -70,9 +74,11 @@ try {
             if ($batchHashes.Add($msg.message_hash)) { $messages.Add($msg); $recovered++ }
         }
         $starts = @($pending.room_starts)
+        foreach ($blocked in (Get-KakaoField $pending 'uia_blocked_rooms' @())) { $null = $blockedUia.Add($blocked) }
     }
     $progress = foreach ($room in $settings.rooms) {
-        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false }
+        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false; gap = $false }
+        $id = $null
         $temp = Join-Path $paths.State ("read-$([Guid]::NewGuid().ToString('N')).jsonl")
         try {
             $id = Get-KakaoAdapterId $room
@@ -81,9 +87,32 @@ try {
                 $record.target_verification = 'name_only'
                 $record.reason = '파일의 방 이름만 확인합니다. 인원 수와 같은 이름의 다른 방은 구분할 수 없어 초안만 만듭니다.'
             }
-            if (-not $adapter.CanRead -or ($id -cne 'export-file' -and $adapter.Status -cne '실측됨')) {
+            if (-not $adapter.CanRead -or ($id -cne 'export-file' -and -not $adapter.Measured)) {
                 $record.status = 'unavailable'
                 $record.reason = '읽기를 확인한 어댑터가 필요합니다.'
+                [pscustomobject]$record
+                continue
+            }
+
+            if ($id -ceq 'uia') {
+                if ($null -eq $inbox) { $inbox = Read-KakaoUiaInbox $paths }
+                $roomProgress = Receive-KakaoUiaRoom $paths $inbox $room $adapter
+                $record.status = $roomProgress.status
+                $record.reason = $roomProgress.reason
+                $record.gap = $roomProgress.gap
+                $record.members_verified = $roomProgress.members_verified
+                if ($roomProgress.members_verified) { $record.target_verification = 'name_and_members' }
+                if ($record.gap -or -not $record.members_verified) { $null = $blockedUia.Add($room.name) }
+                if ($null -ne $roomProgress.state) {
+                    $collected = @($roomProgress.state.pending | ForEach-Object { ConvertTo-KakaoMessage $_ $room.name $id })
+                    foreach ($msg in $collected) {
+                        if (-not $hashes.Contains($msg.message_hash) -and $batchHashes.Add($msg.message_hash)) {
+                            $messages.Add($msg)
+                            $record.new++
+                        }
+                    }
+                    $consumedUia.Add($roomProgress.state)
+                }
                 [pscustomobject]$record
                 continue
             }
@@ -121,6 +150,7 @@ try {
                 $starts += [pscustomobject]@{ room = $room.name; since = $sinceTime.ToString('o', $script:KakaoCulture) }
             }
         } catch {
+            if ($id -ceq 'uia') { $null = $blockedUia.Add($room.name) }
             $record.status = 'read_error'
             $record.reason = $_.Exception.Message
         } finally {
@@ -130,11 +160,26 @@ try {
     }
 
     $batchId = [Guid]::NewGuid().ToString('N')
-    $batch = [ordered]@{ batch_id = $batchId; day = $day; messages = $messages.ToArray(); room_starts = $starts }
+    if ($null -ne $inbox) { Save-KakaoUiaInbox $paths $inbox }
+    $batch = [ordered]@{
+        batch_id = $batchId; day = $day; messages = $messages.ToArray()
+        room_starts = $starts; uia_blocked_rooms = @($blockedUia)
+    }
     Write-KakaoAtomic $pendingPath (ConvertTo-Json -InputObject $batch -Depth 5 -Compress)
     $newPath = Save-IntakeBatch $paths ([pscustomobject]$batch) $hashes $seenPath
-    $receipt = [ordered]@{ batch_id = $batchId; day = $day; created_at = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture); new_hashes = @($messages | ForEach-Object { $_.message_hash }) }
+    $receipt = [ordered]@{
+        batch_id = $batchId; day = $day; created_at = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
+        new_hashes = @($messages | Where-Object { $_.adapter -cne 'uia' -or -not $blockedUia.Contains($_.room) } |
+            ForEach-Object { $_.message_hash })
+    }
     Write-KakaoAtomic (Join-Path $paths.State 'current-intake.json') (ConvertTo-Json -InputObject $receipt -Depth 5 -Compress)
+    if ($consumedUia.Count -gt 0) {
+        foreach ($state in $consumedUia) {
+            $state.pending = @()
+            # 누락 차단은 경고 전달만으로 풀지 않는다. 사람이 확인한 뒤 별도 점검 기록을 남긴다.
+        }
+        Save-KakaoUiaInbox $paths $inbox
+    }
     [IO.File]::Delete($pendingPath)
 
     $notice = $null

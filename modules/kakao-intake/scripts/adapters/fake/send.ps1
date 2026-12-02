@@ -1,11 +1,20 @@
 ﻿[CmdletBinding()]
 param(
+    [string]$WorkDir,
+    [string]$BatchId,
+    [string]$ReservationId,
     [Parameter(Mandatory)][string]$Room,
     [Parameter(Mandatory)][string]$Text,
     [Parameter(Mandatory)][int]$ExpectMembers,
     [Parameter(Mandatory)][string]$InputPath
 )
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
+
+if (-not (Use-KakaoSendReservation $WorkDir $ReservationId $BatchId 'fake' $Room $ExpectMembers $Text)) {
+    [ordered]@{ success = $false; evidence = 'send_reservation_rejected' } | ConvertTo-Json -Compress
+    return
+}
+
 
 $null = $Text
 $observed = ConvertFrom-KakaoJson (& (Join-Path $PSScriptRoot 'inspect.ps1') -Room $Room -InputPath $InputPath)

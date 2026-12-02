@@ -137,7 +137,7 @@ try {
     $collected = Invoke-Intake
     Assert-Equal $collected.rooms[0].status 'ok' '가짜 읽기'
     Assert-Equal $collected.rooms[1].status 'ok' 'UTF-16 내보내기'
-    Assert-Equal $collected.rooms[2].status 'unavailable' '가설 어댑터 비활성'
+    Assert-Equal $collected.rooms[2].status 'read_error' '합성 시험에는 열린 카카오톡 방이 없음'
     Assert-Equal $collected.new_count ($sources.Count + 6) '원본 ID가 같으면 중복 제거하고 별개의 동일 문구 두 건은 보존'
     Assert-Equal $collected.new_hashes.Count $collected.new_count '이번 호출에서 수집한 글의 해시만 전달'
     $messages = @(Read-KakaoJsonLines $collected.messages_path)

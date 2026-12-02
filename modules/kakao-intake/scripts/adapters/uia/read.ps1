@@ -2,6 +2,19 @@
 param(
     [Parameter(Mandatory)][string]$Room,
     [Parameter(Mandatory)][DateTimeOffset]$Since,
-    [Parameter(Mandatory)][string]$Out
+    [Parameter(Mandatory)][string]$Out,
+    [ValidateRange(1, 2147483647)][int]$ExpectMembers
 )
-throw '윈도우에서 읽기 방법을 확인한 뒤 사용할 수 있습니다.'
+
+. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
+. (Join-Path $PSScriptRoot 'window.ps1')
+
+$target = Get-KakaoUiaRoom $Room
+if ($PSBoundParameters.ContainsKey('ExpectMembers') -and $target.members -ne $ExpectMembers) {
+    throw '등록한 인원 수와 카카오톡 방의 참여자 수가 다릅니다. 관리자에게 확인해 주세요.'
+}
+$lines = @(Get-KakaoUiaRows $target | Where-Object { (ConvertTo-KakaoTime $_.time) -ge $Since } |
+    ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
+$content = ''
+if ($lines.Count -gt 0) { $content = ($lines -join "`n") + "`n" }
+Write-KakaoAtomic ([IO.Path]::GetFullPath($Out)) $content
