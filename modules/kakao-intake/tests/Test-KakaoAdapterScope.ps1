@@ -26,6 +26,7 @@ function Test-Precheck {
     Assert-Scope $result.input_empty $true "$Label 빈 입력칸"
     Assert-Scope $result.same_text_visible $true "$Label 해시를 계산하는 실제 화면 파서"
     Assert-Scope $result.send_ready $true "$Label 전송 버튼 확인"
+    Assert-Scope $result.send_enabled $false "$Label 빈 입력칸의 비활성은 기록만 함"
     Assert-Scope $result.members 2 "$Label 방 인원"
 }
 
@@ -59,7 +60,7 @@ function Get-KakaoUiaInput {
     $value | Add-Member ScriptMethod SetValue { throw '합성 시험에서 입력칸을 수정하면 안 됩니다.' }
     $value
 }
-function Get-KakaoUiaSendButton { param($Target) return '합성 버튼' }
+function Get-KakaoUiaSendButton { param($Target) return [pscustomobject]@{ Current = [pscustomobject]@{ IsEnabled = $false } } }
 function Get-KakaoUiaSendPattern {
     param($Button)
     $value = [pscustomobject]@{}

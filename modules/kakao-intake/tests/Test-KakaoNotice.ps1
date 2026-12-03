@@ -580,6 +580,7 @@ function Get-KakaoUiaRoom {
     }
     $elements = @($edit)
     if ($global:NoticeTestSendButton -cne 'missing') { $elements += $button }
+    if ($global:NoticeTestSendButton -ceq 'duplicate') { $elements += $button }
     [pscustomobject]@{ room = $Room; members = 24; elements = $elements }
 }
 function Get-KakaoUiaValuePattern {
@@ -601,15 +602,108 @@ function Get-KakaoUiaRows {
     Assert-Notice $view.input_empty $false '쓰던 글을 읽기만 함'
     Assert-Notice $view.send_ready $true '전송 버튼 상태만 확인'
     Assert-Notice $view.same_text_visible $true '줄바꿈을 맞춘 내 글 확인'
-    foreach ($variant in @('missing', 'disabled', 'unsupported')) {
+    foreach ($variant in @('missing', 'duplicate', 'disabled', 'unsupported')) {
         $global:NoticeTestSendButton = $variant
         $view = ConvertFrom-KakaoJson (& $precheck -Room '○○센터 합성 방' -ExpectMembers 24 -Text '합성 글')
-        Assert-Notice $view.send_ready $false "사용할 수 없는 버튼 $variant"
+        $exists = $variant -cin @('disabled', 'unsupported')
+        Assert-Notice $view.send_ready $exists "유일한 버튼 존재 $variant"
+        if ($exists) { Assert-Notice $view.send_enabled ($variant -cne 'disabled') "버튼 활성 기록 $variant" }
     }
     $global:NoticeTestSendButton = 'ready'
     $view = ConvertFrom-KakaoJson (& $precheck -Room '○○센터 합성 방' -ExpectMembers 24 -Text '다른 사람이 쓴 글')
     Assert-Notice $view.same_text_visible $false '다른 사람의 글은 중복에서 제외'
     Remove-Variable NoticeTestSendButton -Scope Global
+
+    $script:group = 'UIA 실제 관문과 합성 화면'
+    $clone = Join-Path $root 'send-scripts'
+    Copy-Item -LiteralPath $scripts -Destination $clone -Recurse
+    $compose = Join-Path $clone 'adapters/uia/compose.ps1'
+    [IO.File]::AppendAllText($compose, @'
+
+function Get-KakaoUiaRoom {
+    param($Room)
+    [pscustomobject]@{ room = $Room; members = 24; handle = 1 }
+}
+function Find-KakaoUiaOwnText {
+    param($Target, $Text)
+}
+function Get-KakaoUiaInput {
+    param($Target)
+    $state = $global:NoticeComposeState
+    if ($state.variant -ceq 'staff_edit' -and $state.set_calls -eq 1) {
+        $state.edit.Current.Value = '직원이 새로 쓰는 글'
+    }
+    $state.edit
+}
+function Get-KakaoUiaSendButton {
+    param($Target)
+    $state = $global:NoticeComposeState
+    [pscustomobject]@{ Current = [pscustomobject]@{
+        IsEnabled = $state.edit.Current.Value -cne '' -and $state.variant -cne 'disabled'
+    } }
+}
+function Get-KakaoUiaSendPattern {
+    param($Button)
+    if (-not $Button.Current.IsEnabled) { throw '비활성 버튼에 접근했습니다.' }
+    $invoke = [pscustomobject]@{}
+    $invoke | Add-Member ScriptMethod Invoke {
+        $global:NoticeComposeState.invoke_calls++
+        throw '누른 뒤에 결과를 확인할 수 없습니다.'
+    }
+    $invoke
+}
+'@, $bomUtf8)
+    foreach ($variant in @('disabled', 'changed', 'staff_edit', 'invoke_exception')) {
+        $case = New-TestCase 1
+        $case.Rooms[0].adapter = 'uia'
+        $case.Rooms[0].Remove('input_file')
+        Write-TestJson $case.Paths.Settings $case.Settings
+        $list = New-TestList $case
+        $edit = [pscustomobject]@{ Current = [pscustomobject]@{ Value = '' } }
+        $edit | Add-Member ScriptMethod SetValue {
+            param($Value)
+            $state = $global:NoticeComposeState
+            $state.set_calls++
+            if ($Value -cne '' -and $state.variant -ceq 'changed') { $Value = '화면에서 바뀐 글' }
+            $this.Current.Value = $Value
+        }
+        $global:NoticeComposeState = @{ variant = $variant; edit = $edit; set_calls = 0; invoke_calls = 0 }
+        try {
+            $splat = @{ WorkDir = $case.Work; ListPath = $list.Relative; ListSha256 = Get-KakaoFileHash $list.Path }
+            $gate = Join-Path $clone 'notice-send.ps1'
+            $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check)
+            Assert-Notice $check.result 'ready' "$variant 빈 입력칸 점검"
+            Assert-Notice $global:NoticeComposeState.set_calls 0 "$variant 점검은 읽기 전용"
+            $sent = ConvertFrom-KakaoJson (& $gate @splat -Mode Send -CheckId $check.check_id)
+            $exitCode = $LASTEXITCODE
+            Assert-Notice $exitCode 1 "$variant 발신 중단 종료 코드"
+            Assert-Notice $sent.result 'stopped' "$variant 목록 중단"
+            $final = @(Get-TestHistory $case)[-1]
+            if ($variant -ceq 'invoke_exception') {
+                Assert-Notice $global:NoticeComposeState.invoke_calls 1 '누른 뒤 다시 누르지 않음'
+                Assert-Notice $sent.items[0].status 'send_unconfirmed' '누른 뒤 결과는 불확실'
+                Assert-Notice $edit.Current.Value $list.Data.items[0].text '미확인 발신 뒤 입력을 지우지 않음'
+            } else {
+                $expectedReason = 'input_value_mismatch'
+                if ($variant -ceq 'disabled') { $expectedReason = 'send_button_disabled' }
+                Assert-Notice $sent.items[0].status 'not_sent' "$variant 보내지 않음"
+                Assert-Notice $sent.items[0].reason $expectedReason "$variant 정확한 중단 이유"
+                Assert-Notice $global:NoticeComposeState.invoke_calls 0 "$variant 전송 버튼을 누르지 않음"
+                if ($variant -ceq 'staff_edit') {
+                    Assert-Notice $edit.Current.Value '직원이 새로 쓰는 글' '바뀐 입력칸을 보존'
+                    Assert-Notice $global:NoticeComposeState.set_calls 1 '직원 글을 지우지 않음'
+                } else {
+                    Assert-Notice $edit.Current.Value '' "$variant 우리가 넣은 입력을 지움"
+                    Assert-Notice $global:NoticeComposeState.set_calls 2 "$variant 쓰기와 지우기 각 한 번"
+                }
+            }
+            Assert-Notice $final.result $sent.items[0].status "$variant 기록부와 결과 일치"
+            Assert-Notice (Read-KakaoSendLedger $case.Paths).reason 'ok' "$variant 기록부 유효"
+            $notice = Join-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot))) 'modules/notice/skills/staff-notice-send/notice.ps1'
+            $noticeHistory = ConvertFrom-KakaoJson (& $notice -WorkDir $case.Work -Action history)
+            Assert-Notice $noticeHistory.rows[0].status $final.result "$variant 공지 이력과 기록부 일치"
+        } finally { Remove-Variable NoticeComposeState -Scope Global }
+    }
 
     $script:group = 'C1/C2 일회용 공지 점검'
     $case = New-TestCase

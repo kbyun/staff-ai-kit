@@ -1134,7 +1134,7 @@ function Get-NoticeHistory {
                         'send_unconfirmed' { 'send_unconfirmed' }
                         'simulated' { if ($paired) { 'not_sent' } else { 'send_unconfirmed' } }
                         { $_ -cin @('not_sent','not_attempted') } {
-                            if ($attempts) { 'send_unconfirmed' } else { 'not_sent' }
+                            if ($attempts -and -not $paired) { 'send_unconfirmed' } else { 'not_sent' }
                         }
                     }
                     if (-not $status) { continue }

@@ -457,9 +457,10 @@ function Read-KakaoSendLedger {
         $rows = @(Read-KakaoJsonLines $sent)
         if ($rows.Count -ne $state.count) { throw '발신 기록 개수 불일치' }
         foreach ($row in $rows) {
-            if ($row.message_hash -cnotmatch '^[a-f0-9]{64}$' -or $row.result -cnotin @('reserved', 'sent', 'simulated', 'send_unconfirmed') -or
+            if ($row.message_hash -cnotmatch '^[a-f0-9]{64}$' -or $row.result -cnotin @('reserved', 'sent', 'simulated', 'send_unconfirmed', 'not_sent') -or
                 $row.room -isnot [string] -or [string]::IsNullOrWhiteSpace($row.room)) { throw '발신 기록 형식 불일치' }
             $kind = Get-KakaoField $row 'kind' 'auto_reply'
+            if ($row.result -ceq 'not_sent' -and $kind -cne 'notice') { throw '보내지 않은 공지 기록의 종류 불일치' }
             if ($kind -isnot [string] -or $kind -cnotin @('auto_reply', 'notice')) { throw '발신 종류 불일치' }
             if ($kind -ceq 'notice' -and
                 ($row.list_id -isnot [string] -or $row.list_id -cnotmatch '\A[a-f0-9]{32}\z' -or

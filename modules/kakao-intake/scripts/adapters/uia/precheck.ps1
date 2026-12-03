@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'compose.ps1')
 $result = [ordered]@{
     success = $false; room = $null; members = $null
-    input_empty = $null; same_text_visible = $null; send_ready = $null; evidence = 'uia_room_unverified'
+    input_empty = $null; same_text_visible = $null; send_ready = $null; send_enabled = $null; evidence = 'uia_room_unverified'
 }
 try {
     $target = Get-KakaoUiaRoom $Room
@@ -23,7 +23,10 @@ try {
         $result.input_empty = $edits[0].Current.Value -ceq ''
         $expected = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
         $result.same_text_visible = @(Find-KakaoUiaOwnText $target $expected).Count -gt 0
-        $result.send_ready = $null -ne (Get-KakaoUiaSendPattern (Get-KakaoUiaSendButton $target))
+        # 빈 입력칸에서는 버튼이 비활성이다. 점검은 유일한 버튼의 존재만 본다.
+        $button = Get-KakaoUiaSendButton $target
+        $result.send_ready = $null -ne $button
+        if ($null -ne $button) { $result.send_enabled = $button.Current.IsEnabled }
     }
     $result.evidence = 'uia_exact_title_and_members'
     $result.success = $true

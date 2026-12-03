@@ -258,7 +258,13 @@ function Send-KakaoNoticeItem {
         $receivedProof = Get-KakaoField $receipt 'evidence'
         if ($receivedProof -is [string] -and $receivedProof -cmatch '\A[a-z0-9_]{1,100}\z') {
             $proof = $receivedProof
-            if ((Get-KakaoExactRoomMembers $receipt $item.room) -eq $report.members_expected) {
+            if ($Entry.AdapterId -ceq 'uia' -and
+                (Get-KakaoField $receipt 'success') -is [bool] -and -not $receipt.success -and
+                (Get-KakaoField $receipt 'not_sent') -is [bool] -and $receipt.not_sent -and
+                $proof -cin @('send_button_disabled', 'send_button_not_ready', 'input_value_mismatch',
+                    'input_not_empty', 'same_text_visible', 'members_changed', 'send_preinvoke_failed')) {
+                $attempt.result = 'not_sent'
+            } elseif ((Get-KakaoExactRoomMembers $receipt $item.room) -eq $report.members_expected) {
                 $attempt.result = 'sent'
                 if ($Entry.AdapterId -ceq 'fake') { $attempt.result = 'simulated' }
             }
@@ -273,6 +279,7 @@ function Send-KakaoNoticeItem {
         Add-KakaoSendRecord $Paths $attempt
         $report.status = $attempt.result
     }
+    if ($attempt.result -ceq 'not_sent') { return $proof }
     if ($proof -ceq 'members_changed') { return 'members_changed' }
     if ($attempt.result -ceq 'send_unconfirmed') { return $attempt.result }
 }

@@ -27,45 +27,89 @@ if (-not (Test-KakaoSendText $permit $Text)) {
 
 function Send-KakaoUiaMessage {
     $expected = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
-    $target = Get-KakaoUiaRoom $Room
-    if ($target.members -ne $ExpectMembers) {
-        return [ordered]@{ success = $false; evidence = 'members_changed' }
-    }
-    # 같은 문구가 이미 보이면 새 글 하나를 확인할 수 없다.
-    if (@(Find-KakaoUiaOwnText $target $expected).Count -ne 0) { return }
-    $edit = @(Get-KakaoUiaInput $target)
-    if ($edit.Count -ne 1 -or $edit[0].Current.Value -cne '') { return }
-    $button = Get-KakaoUiaSendButton $target
-    if ($null -eq $button -or
-        ($permit.kind -ceq 'notice' -and $null -eq (Get-KakaoUiaSendPattern $button))) { return }
-    if (-not (Test-KakaoPermitActive $permit)) { return }
-    # 버튼을 확인하는 동안 직원이 입력했을 수 있다. 바로 읽고 빈칸일 때만 쓴다.
-    if ($edit[0].Current.Value -cne '') { return }
-    $edit[0].SetValue($Text)
-    Start-Sleep -Milliseconds 200
-    $same = Get-KakaoUiaRoom $Room
-    if ($same.handle -ne $target.handle) { return }
-    if ($same.members -ne $ExpectMembers) {
-        return [ordered]@{ success = $false; evidence = 'members_changed' }
-    }
-    $currentEdit = @(Get-KakaoUiaInput $same)
-    $invoke = Get-KakaoUiaSendPattern (Get-KakaoUiaSendButton $same)
-    if ($currentEdit.Count -ne 1 -or $null -eq $invoke -or -not (Test-KakaoPermitActive $permit)) { return }
-    $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")
-    if (-not [string]::Equals($inputText, $expected, [StringComparison]::Ordinal)) { return }
-    $invoke.Invoke()
-    $checks = 4
-    if ($permit.kind -ceq 'notice') { $checks = 12 }
-    for ($i = 0; $i -lt $checks; $i++) {
-        Start-Sleep -Milliseconds 900
-        $after = Get-KakaoUiaRoom $Room
-        if ($after.handle -ne $target.handle -or $after.members -ne $ExpectMembers) { return }
-        $matches = @(Find-KakaoUiaOwnText $after $expected)
-        if ($matches.Count -gt 1) { return }
-        if ($matches.Count -eq 1 -and $currentEdit[0].Current.Value -ceq '') {
-            return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
+    $invoked = $false
+    $inserted = $false
+    $insertedValue = $null
+    $target = $null
+    $receipt = [ordered]@{ success = $false; not_sent = $true; evidence = 'send_preinvoke_failed'; input_cleared = $null }
+    try {
+        $target = Get-KakaoUiaRoom $Room
+        if ($target.members -ne $ExpectMembers) { $receipt.evidence = 'members_changed'; return $receipt }
+        if (@(Find-KakaoUiaOwnText $target $expected).Count -ne 0) {
+            $receipt.evidence = 'same_text_visible'; return $receipt
+        }
+        $edit = @(Get-KakaoUiaInput $target)
+        if ($edit.Count -ne 1) { return $receipt }
+        if ($edit[0].Current.Value -cne '') { $receipt.evidence = 'input_not_empty'; return $receipt }
+        # 활성은 입력한 뒤 검사한다. 지금은 유일한 전송 버튼만 확인한다.
+        $button = Get-KakaoUiaSendButton $target
+        if ($null -eq $button) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
+        if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
+        if ($edit[0].Current.Value -cne '') { $receipt.evidence = 'input_not_empty'; return $receipt }
+        $inserted = $true
+        $edit[0].SetValue($Text)
+        # SetValue가 바꾼 실제 값을 기억한다. 이후 다른 글이 되면 지우지 않는다.
+        $insertedValue = $edit[0].Current.Value
+        Start-Sleep -Milliseconds 200
+        $same = Get-KakaoUiaRoom $Room
+        if ($same.handle -ne $target.handle) { return $receipt }
+        if ($same.members -ne $ExpectMembers) { $receipt.evidence = 'members_changed'; return $receipt }
+        $currentEdit = @(Get-KakaoUiaInput $same)
+        if ($currentEdit.Count -ne 1) { return $receipt }
+        $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")
+        if (-not [string]::Equals($inputText, $expected, [StringComparison]::Ordinal)) {
+            $receipt.evidence = 'input_value_mismatch'; return $receipt
+        }
+        $button = Get-KakaoUiaSendButton $same
+        if ($null -eq $button) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
+        if (-not $button.Current.IsEnabled) { $receipt.evidence = 'send_button_disabled'; return $receipt }
+        $invoke = Get-KakaoUiaSendPattern $button
+        if ($null -eq $invoke) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
+        if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
+        # 바로 앞에서 입력과 활성을 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
+        if ($currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n") -cne $expected) {
+            $receipt.evidence = 'input_value_mismatch'; return $receipt
+        }
+        if (-not $button.Current.IsEnabled) { $receipt.evidence = 'send_button_disabled'; return $receipt }
+        $invoked = $true
+        $receipt.not_sent = $false
+        $receipt.evidence = 'send_unconfirmed'
+        $invoke.Invoke()
+        $checks = 4
+        if ($permit.kind -ceq 'notice') { $checks = 12 }
+        for ($i = 0; $i -lt $checks; $i++) {
+            Start-Sleep -Milliseconds 900
+            $after = Get-KakaoUiaRoom $Room
+            if ($after.handle -ne $target.handle -or $after.members -ne $ExpectMembers) { return $receipt }
+            $matches = @(Find-KakaoUiaOwnText $after $expected)
+            if ($matches.Count -gt 1) { return $receipt }
+            if ($matches.Count -eq 1 -and $currentEdit[0].Current.Value -ceq '') {
+                return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
+            }
+        }
+    } catch {
+        # Invoke内の例外も実際に送られた可能性がある。自動再送しない。
+    } finally {
+        if ($inserted -and -not $invoked) {
+            $receipt.input_cleared = $false
+            try {
+                $cleanup = Get-KakaoUiaRoom $Room
+                if ($cleanup.handle -eq $target.handle -and $cleanup.members -eq $ExpectMembers) {
+                    $cleanupEdit = @(Get-KakaoUiaInput $cleanup)
+                    if ($cleanupEdit.Count -eq 1) {
+                        $current = $cleanupEdit[0].Current.Value
+                        if ($current -ceq '') { $receipt.input_cleared = $true }
+                        elseif ($null -ne $insertedValue -and [string]::Equals($current, $insertedValue, [StringComparison]::Ordinal) -and
+                            [string]::Equals($edit[0].Current.Value, $current, [StringComparison]::Ordinal)) {
+                            $edit[0].SetValue('')
+                            $receipt.input_cleared = $cleanupEdit[0].Current.Value -ceq ''
+                        }
+                    }
+                }
+            } catch { }
         }
     }
+    return $receipt
 }
 
 $receipt = $null
