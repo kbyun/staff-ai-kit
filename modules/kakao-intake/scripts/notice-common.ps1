@@ -51,8 +51,8 @@ function Test-KakaoNoticeBasisFormat {
         $path = Get-KakaoField $row 'path'
         $sha = Get-KakaoField $row 'sha256'
         if ($path -isnot [string] -or $sha -isnot [string] -or
-            $sha -cnotmatch '\A[a-f0-9]{64}\z' -or
-            $path -cnotmatch '\A(?:지식/공지/회차/[^/\\]+\.json|(?:지식|기관설정)/공지/(?:템플릿/[^/\\]+/(?:묶음\.json|[0-9]{2}\.txt)|원본/[^/\\]+/[0-9]{8}-[0-9]{6}\.txt))\z' -or
+            ($sha -cnotmatch '\A[a-f0-9]{64}\z' -and -not ($sha -ceq 'missing' -and $path -ceq '기관설정/연쇄순서.md')) -or
+            $path -cnotmatch '\A(?:지식/공지/회차/[^/\\]+\.json|(?:지식|기관설정)/공지/(?:템플릿/[^/\\]+/(?:묶음\.json|[0-9]{2}\.txt)|원본/[^/\\]+/[0-9]{8}-[0-9]{6}\.txt)|(?:기관설정|내설정)/연쇄순서\.md)\z' -or
             -not $seen.Add($path)) { return $false }
     }
     return $true
@@ -63,8 +63,8 @@ function Test-KakaoNoticeBasis {
     if (-not (Test-KakaoNoticeBasisFormat $Basis)) { return $false }
     try {
         foreach ($row in $Basis) {
-            $file = Resolve-KakaoFile $Root $row.path @('지식','기관설정')
-            if (-not [string]::Equals((Get-KakaoFileHash $file), $row.sha256, [StringComparison]::Ordinal)) { return $false }
+            $file = Resolve-KakaoFile $Root $row.path @('지식','기관설정','내설정') -AllowMissing
+            if (-not [string]::Equals((Get-KakaoOptionalHash $file), $row.sha256, [StringComparison]::Ordinal)) { return $false }
         }
         return $true
     } catch { return $false }

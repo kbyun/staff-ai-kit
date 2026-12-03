@@ -922,7 +922,8 @@ function Get-NoticeChain {
         $path = Resolve-NoticePath $relative
     }
     if (-not [IO.File]::Exists($path)) { Stop-Notice 'chain_missing' '업무 폴더에서 연쇄순서 파일을 찾지 못했습니다.' }
-    $blocks = [regex]::Matches((Read-NoticeText $path), '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $blocks = [regex]::Matches((ConvertFrom-NoticeBytes $bytes), '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
     $selected = @($blocks | Where-Object { [string]::Equals($_.Groups['name'].Value.Trim(), $WorkName, [StringComparison]::Ordinal) })
     if ($selected.Count -eq 0) { Stop-Notice 'work_missing' '연쇄순서 파일에서 이 업무를 찾지 못했습니다.' }
     if ($selected.Count -ne 1) { Stop-Notice 'work_duplicate' '연쇄순서 파일에 같은 업무 제목이 여러 번 있습니다.' }
@@ -963,7 +964,7 @@ function Get-NoticeChain {
             $name
         })
     }
-    return @{ source = $relative; names = @($targetOrder | Where-Object { $_ }); targets = $targets; changes = $changes; change_names = $changeNames }
+    return @{ source = $relative; sha256 = Get-NoticeHash $bytes; names = @($targetOrder | Where-Object { $_ }); targets = $targets; changes = $changes; change_names = $changeNames }
 }
 
 function Get-NoticeTargets {

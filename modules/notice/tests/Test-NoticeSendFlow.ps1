@@ -37,6 +37,17 @@ function Write-FlowJson {
     Write-FlowFile $Relative (ConvertTo-Json -InputObject $Data -Depth 16)
 }
 
+function Get-FlowCommand {
+    param($Review, [string]$Mode, [string]$CheckId)
+    return @{ ListPath = $Review.list_path; ListSha256 = $Review.list_sha256; Mode = $Mode; CheckId = $CheckId }
+}
+
+function Assert-FlowNoSend {
+    param([string]$Label)
+    $file = Join-Path $root '.상태/kakao-intake/sent.jsonl'
+    Assert-Flow ([IO.File]::Exists($file) -and [IO.File]::ReadAllText($file).Trim().Length -gt 0) $false $Label
+}
+
 try {
     $text = "○○캠프 알림 😀`n`n`t 반갑습니다 ❤️ 👨‍👩‍👧 🇰🇷"
     Write-FlowFile '지식/받은자료/공지.txt' ("`r`n" + $text.Replace("`n", "`r`n") + "  `r`n")
@@ -49,6 +60,7 @@ try {
         messages = @(
             @{ no = 4; title = '합성 여러 줄'; target = '조장방'; lines = @(1,$source.lines); fills = @() }
             @{ no = 2; title = '합성 한 줄'; target = '강사방'; lines = @(2,2); fills = @() }
+            @{ no = 5; title = '전달용'; target = '행사 담당'; lines = @(2,2); fills = @() }
         )
     }
     $null = Invoke-Flow $draftScript @{ Action = 'build'; Bundle = '연결_시험' }
@@ -64,10 +76,11 @@ try {
             adapter = 'fake'; input_file = $fixture; intake = $false
         }
     })
-    Write-FlowJson '기관설정/카톡/방목록.json' @{
-        rooms = $rooms; notice_send_enabled = $true; notice_hours = '00:00-23:59'
-    }
-    Write-FlowFile '기관설정/연쇄순서.md' @'
+    $roomSettingsPath = '기관설정/카톡/방목록.json'
+    $settings = @{ rooms = $rooms; notice_send_enabled = $true; notice_hours = '00:00-23:59' }
+    Write-FlowJson $roomSettingsPath $settings
+    $chainPath = '내설정/연쇄순서.md'
+    $chain = @'
 ## 업무: ○○캠프
 
 ### 알릴 곳
@@ -76,28 +89,96 @@ try {
 |---|---|
 | 조장방 | 방 |
 | 강사방 | 방 |
+| 행사 담당 | 사람 |
 '@
+    Write-FlowFile $chainPath $chain
 
     $draft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차' }
     $checked = Invoke-Flow $draftScript @{ Action = 'check'; Dir = $draft.dir }
-    Assert-Flow ($checked.items.no -join ',') '2,4' '초안 번호'
+    Assert-Flow ($checked.items.no -join ',') '2,4,5' '초안 번호'
     Assert-Flow $checked.items[1].first_line '○○캠프 알림 😀' '이모지 첫 줄'
     Assert-Flow $checked.items[1].chars $text.Length '이모지 포함 글자 수'
 
-    # 직원이 초안을 점검한 뒤, 다른 편집기가 붙인 BOM과 줄바꿈도 양쪽이 같은 본문으로 읽는다.
-    Write-FlowFile "$($draft.dir)/$($checked.items[1].file)" (([string][char]0xFEFF) + "`r`n `t`r`n" + $text.Replace("`n", "`r`n") + "`t `r`n")
-    $list = Invoke-Flow $draftScript @{ Action = 'make-list'; Dir = $draft.dir; Items = '4·2' }
-    $send = @{ ListPath = $list.list_path; ListSha256 = $list.list_sha256; Mode = 'Check' }
+    $inputs = @{ Action = 'review-list'; Dir = $draft.dir }
+    $settings.notice_send_enabled = $false
+    Write-FlowJson $roomSettingsPath $settings
+    $off = Invoke-Flow $draftScript $inputs 1
+    Assert-Flow $off.list_error 'item_not_sendable' '기관 스위치가 꺼지면 목록 없음'
+    Assert-Flow ([string]$off.list_path) '' '스위치가 꺼져 발신 목록 없음'
+    Assert-Flow $off.items[1].text $text '막혀도 전체 초안 표시'
+    $settings.notice_send_enabled = $true
+    $settings.rooms = @($rooms[0])
+    Write-FlowJson $roomSettingsPath $settings
+    $unregistered = Invoke-Flow $draftScript $inputs 1
+    Assert-Flow $unregistered.list_error 'item_not_sendable' '미등록 방이 있으면 나머지도 자동 승인 대상으로 넘기지 않음'
+    Assert-Flow $unregistered.items[0].target_status 'room_unregistered' '미등록 방 상태'
+    $settings.rooms = $rooms
+    Write-FlowJson $roomSettingsPath $settings
+    $person = Invoke-Flow $draftScript ($inputs + @{ Items = '5' }) 1
+    Assert-Flow $person.list_error 'item_not_sendable' '개인 전달 초안을 직접 골라도 발신 목록 없음'
+    $personDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차'; Only = '5' }
+    $personOnly = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $personDraft.dir } 1
+    Assert-Flow $personOnly.list_error 'review_no_rooms' '사람 대상만 있으면 자동 발신 목록 없음'
+    Assert-Flow ([string]$personOnly.list_path) '' '사람만 있는 목록의 경로 없음'
+
+    $originalText = $text
+    $draftPath = "$($draft.dir)/$($checked.items[1].file)"
+    $previous = $null
+    $lastReady = $null
+    $turn = 0
+    foreach ($body in @($originalText, "$originalText`n주차는 별관 앞입니다.", $originalText)) {
+        $turn++
+        if ($previous) {
+            $cancel = Invoke-Flow $sendScript (Get-FlowCommand $previous Cancel $lastReady.check_id)
+            Assert-Flow $cancel.result 'cancelled' '수정 전에 이전 목록 폐기'
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Check) 2).reason 'list_cancelled' '폐기한 목록은 다시 점검할 수 없음'
+        }
+        Write-FlowFile $draftPath (([string][char]0xFEFF) + "`r`n `t`r`n" + $body.Replace("`n", "`r`n") + "`t `r`n")
+        $list = Invoke-Flow $draftScript $inputs
+        Assert-Flow ($list.items.no -join ',') '2,4,5' '모든 초안을 같은 검토에 반환'
+        Assert-Flow (($list.items | Where-Object selected).no -join ',') '2,4' '등록 단체방만 기본 범위'
+        Assert-Flow $list.items[2].target_type 'person' '직접 전달 표시'
+        Assert-Flow $list.items[2].selected $false '직접 전달 제외'
+        Assert-Flow $list.items[1].text $body '수정 사항을 포함한 전체 글'
+        $send = Get-FlowCommand $list Check
+        $ready = Invoke-Flow $sendScript $send
+        Assert-Flow $ready.result 'ready' '보내기 전 점검'
+        Assert-Flow ($ready.items.no -join ',') '2,4' '점검도 같은 단체방 목록'
+        Assert-Flow $ready.items[1].room $rooms[0].name '정확한 방 이름'
+        Assert-Flow $ready.items[1].members_seen 5 '화면의 합성 인원'
+        Assert-Flow $ready.items[1].members_used 5 '확인할 인원'
+        Assert-Flow $ready.items[1].text $body '직원이 확인할 여러 줄 본문 전체'
+        Assert-Flow $ready.items[1].text_chars $body.Length '확인할 글자 수'
+        Assert-Flow $ready.items[1].display.first_line $list.items[1].first_line '요약 첫 줄'
+        Assert-Flow ($ready.check_id -cmatch '^[a-f0-9]{32}\z') $true '확인 영수증 번호'
+        Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send) 2).reason 'check_missing' '확인 없이 보내기 거부'
+        if ($previous) {
+            Assert-Flow ($list.list_id -cne $previous.list_id) $true '수정 뒤 새 목록'
+            Assert-Flow ($ready.check_id -cne $lastReady.check_id) $true '수정 뒤 새 영수증'
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason 'list_cancelled' '이전 승인으로 발신 불가'
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $lastReady.check_id) 2).reason 'list_cancelled' '다른 목록에 옛 영수증 사용 거부'
+        } else {
+            $first = $list
+            $firstReady = $ready
+        }
+        $previous = $list
+        $lastReady = $ready
+        Assert-FlowNoSend "검토 및 수정 $turn 회차에 발신 예약 없음"
+    }
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $first Send $firstReady.check_id) 2).reason 'list_cancelled' '문구를 원래대로 되돌려도 첫 점검 재사용 불가'
+
+    # 취소 후 같은 글을 보내려면 검토를 처음부터 시작한다.
+    $wrongCancel = Get-FlowCommand $list Cancel $ready.check_id
+    $wrongCancel.ListSha256 = $first.list_sha256
+    Assert-Flow (Invoke-Flow $sendScript $wrongCancel 2).reason 'check_mismatch' '다른 목록의 해시로 폐기 거부'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Cancel $ready.check_id)).result 'cancelled' '직원 취소'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Cancel $ready.check_id) 2).reason 'list_cancelled' '취소 기록 보존'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'list_cancelled' '취소 후 발신 불가'
+    Assert-FlowNoSend '취소 후 발신 예약 없음'
+    $list = Invoke-Flow $draftScript $inputs
+    $send = Get-FlowCommand $list Check
     $ready = Invoke-Flow $sendScript $send
-    Assert-Flow $ready.result 'ready' '보내기 전 점검'
-    Assert-Flow ($ready.items.no -join ',') '4,2' '목록을 고른 차례'
-    Assert-Flow $ready.items[0].room $rooms[0].name '정확한 방 이름'
-    Assert-Flow $ready.items[0].members_seen 5 '화면의 합성 인원'
-    Assert-Flow $ready.items[0].members_used 5 '확인할 인원'
-    Assert-Flow $ready.items[0].text $text '직원이 확인할 여러 줄 본문 전체'
-    Assert-Flow $ready.items[0].text_chars $text.Length '확인할 글자 수'
-    Assert-Flow $ready.items[0].display.first_line $list.items[0].display.first_line '요약 첫 줄'
-    Assert-Flow ($ready.check_id -cmatch '^[a-f0-9]{32}\z') $true '확인 영수증 번호'
+    Assert-Flow $ready.result 'ready' '다시 요청받은 새 목록 점검'
     $receiptPath = Join-Path $root ".상태/kakao-intake/notice-checks/$($ready.check_id).json"
     $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert-Flow $receipt.list_id $list.list_id '영수증의 목록 번호'
@@ -106,8 +187,17 @@ try {
 
     # 목록 이후 기준 파일이 달라지면 Check와 이미 승인된 Send 모두 거부한다.
     $listData = Get-Content -LiteralPath (Join-Path $root $list.list_path) -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Flow $listData.basis_files.Count 5 '회차, 묶음, 원본, 템플릿 둘의 기준'
-    foreach ($basis in $listData.basis_files) {
+    Assert-Flow $listData.basis_files.Count 8 '회차, 묶음, 원본, 템플릿 셋과 연쇄순서 우선순위'
+    Assert-Flow ($listData.basis_files | Where-Object path -CEQ '기관설정/연쇄순서.md').sha256 'missing' '기관 설정이 뒤늦게 생기는 경우도 감지'
+    Write-FlowFile '기관설정/연쇄순서.md' ($chain.Replace('| 조장방 | 방 |', '| 조장방 | 사람 |'))
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'draft_basis_changed' '기관 설정이 생겨 받는 곳 종류가 바뀌면 발신 거부'
+    [IO.File]::Delete((Join-Path $root '기관설정/연쇄순서.md'))
+    $manifestPath = Join-Path $root "$($draft.dir)/초안묶음.json"
+    $manifest = [IO.File]::ReadAllBytes($manifestPath)
+    [IO.File]::AppendAllText($manifestPath, "`n", $utf8)
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'check_mismatch' '초안 묶음 변경 시 발신 거부'
+    [IO.File]::WriteAllBytes($manifestPath, $manifest)
+    foreach ($basis in @($listData.basis_files | Where-Object sha256 -CNE 'missing')) {
         Assert-Flow ((Get-FileHash -LiteralPath (Join-Path $root $basis.path)).Hash.ToLowerInvariant()) $basis.sha256 '파일 바이트 해시'
         $path = Join-Path $root $basis.path
         $original = [IO.File]::ReadAllBytes($path)
@@ -130,6 +220,7 @@ try {
     $send.Mode = 'Send'
     Assert-Flow (Invoke-Flow $sendScript $send 2).reason 'check_missing' '확인 없이 보내기 거부'
     $send.CheckId = $ready.check_id
+    Assert-FlowNoSend '최종 승인 직전까지 발신 예약 없음'
     $sent = Invoke-Flow $sendScript $send
     Assert-Flow $sent.result 'all_sent' '모의 보내기 완료'
     Assert-Flow ($sent.items.status -join ',') 'simulated,simulated' '두 방 모두 모의 전송'
@@ -143,6 +234,10 @@ try {
     $retry = Invoke-Flow $sendScript $send 2
     Assert-Flow $retry.reason 'check_missing' '확인 영수증을 두 번 쓰지 않음'
     Assert-Flow ([IO.File]::Exists($receiptPath)) $false '쓴 영수증 파일 삭제'
+    $again = Invoke-Flow $draftScript $inputs
+    $duplicate = Invoke-Flow $sendScript (Get-FlowCommand $again Check) 1
+    Assert-Flow ($duplicate.items.reason -join ',') 'duplicate_text,duplicate_text' '새 목록으로도 같은 글 중복 차단'
+    Assert-Flow ([string]$duplicate.check_id) '' '중복 목록은 최종 선택 불가'
     $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
     Assert-Flow ($history.rows.status -join ',') 'not_sent,not_sent' '발신 기록과 모의 결과 대조'
     [IO.File]::Delete($resultFile)

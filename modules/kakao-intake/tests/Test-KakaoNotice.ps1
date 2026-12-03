@@ -139,7 +139,9 @@ try {
     Assert-Notice (($check.items.status) -join ',') 'ready,ready,ready' '세 방 준비'
     $secondCheck = Invoke-TestNotice $case $list
     Assert-Notice @(Get-TestHistory $case).Count 0 '반복 점검 뒤 발신 행 없음'
-    $sent = Invoke-TestNotice $case $list -Mode Send -Result all_sent -CheckId $check.check_id
+    $null = Invoke-TestNotice $case $list -Mode Send -Result rejected -Reason check_superseded -Code 2 -CheckId $check.check_id
+    Assert-Notice @(Get-TestHistory $case).Count 0 '옛 점검으로 발신 예약 없음'
+    $sent = Invoke-TestNotice $case $list -Mode Send -Result all_sent -CheckId $secondCheck.check_id
     Assert-Notice (($sent.items.status) -join ',') 'simulated,simulated,simulated' '세 방 모의 발신'
     $rows = @(Get-TestHistory $case)
     Assert-Notice $rows.Count 6 '세 예약과 세 결과'
@@ -153,8 +155,8 @@ try {
         $null -ne $_.PSObject.Properties['text'] -or @($_.items | Where-Object { $null -ne $_.PSObject.Properties['text'] }).Count -gt 0
     })
     Assert-Notice $withBody.Count 0 '로그에 본문 필드 없음'
-    $null = Invoke-TestNotice $case $list -Mode Send -Result rejected -Reason check_missing -Code 2 -CheckId $check.check_id
-    $null = Invoke-TestNotice $case $list -Mode Send -Result rejected -Reason list_already_used -Code 2 -CheckId $secondCheck.check_id
+    $null = Invoke-TestNotice $case $list -Mode Send -Result rejected -Reason check_missing -Code 2 -CheckId $secondCheck.check_id
+    $null = Invoke-TestNotice $case $list -Result rejected -Reason list_already_used -Code 2
     Assert-Notice @(Get-TestHistory $case).Count 6 '같은 목록 재시도 뒤 기록 불변'
 
     $script:group = 'K3'
@@ -239,6 +241,9 @@ try {
     Assert-Notice $failed.items[1].members_seen 25 '화면 인원'
     Assert-Notice @(Get-TestHistory $case).Count 0 '어느 방도 발신 예약 없음'
     $null = Invoke-TestNotice $case $list -Result not_ready -Code 1
+    Set-TestScreen $case 2
+    $null = Invoke-TestNotice $case $list -Mode Send -Result rejected -Reason check_superseded -Code 2 -CheckId $check.check_id
+    Assert-Notice @(Get-TestHistory $case).Count 0 '준비 실패 뒤 옛 점검으로 발신 예약 없음'
     foreach ($scenario in @(
         @{ Fields = @{ input_empty = $false }; Reason = 'input_not_empty' },
         @{ Fields = @{ own_texts = @($list.Data.items[0].text) }; Reason = 'same_text_visible' },

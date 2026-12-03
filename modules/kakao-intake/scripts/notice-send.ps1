@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$WorkDir,
     [Parameter(Mandatory)][string]$ListPath,
     [Parameter(Mandatory)][string]$ListSha256,
-    [Parameter(Mandatory)][ValidateSet('Check', 'Send')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('Check', 'Send', 'Cancel')][string]$Mode,
     [string]$CheckId
 )
 
@@ -57,6 +57,16 @@ function Read-KakaoNoticeList {
     $rooms = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $draftPaths = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
     $draftPaths[$relative] = $ListSha256
+    $manifest = $list.PSObject.Properties['draft_manifest_sha256']
+    if ($null -ne $manifest) {
+        if ($manifest.Value -isnot [string] -or $manifest.Value -cnotmatch '\A[a-f0-9]{64}\z') { throw 'list_format_invalid' }
+        $manifestPath = "$dirRelative/초안묶음.json"
+        try {
+            $actual = Get-KakaoFileHash (Resolve-KakaoFile $Paths.Root $manifestPath @('결과'))
+        } catch { throw 'draft_changed' }
+        if ($actual -cne $manifest.Value) { throw 'draft_changed' }
+        $draftPaths[$manifestPath] = $manifest.Value
+    }
     for ($i = 0; $i -lt $items.Count; $i++) {
         $item = $items[$i]
         $name = Get-KakaoField $item 'room'
@@ -199,7 +209,7 @@ function Get-KakaoNoticeRoomBlock {
 }
 
 function Send-KakaoNoticeItem {
-    param($Paths, $List, [string]$ConfigHash, $Policy, $Entry, $Approved)
+    param($Paths, $List, [string]$ConfigHash, $Policy, $Entry, $Approved, [DateTimeOffset]$CheckExpires)
     $item = $Entry.Item
     $report = $Entry.Report
     $now = [DateTimeOffset]::Now
@@ -207,6 +217,7 @@ function Send-KakaoNoticeItem {
     if (-not (Test-KakaoNoticeBasis $Paths.Root $List.Data.basis_files)) { return 'draft_basis_changed' }
     if (-not (Test-KakaoNoticeSnapshot $Paths $List $ConfigHash)) { return 'configuration_changed' }
     if ($now -ge $List.Expires -or $now -lt $List.Created) { return 'list_expired' }
+    if ($now -ge $CheckExpires) { return 'check_expired' }
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
     $reason = Get-KakaoNoticeGlobalBlock $Policy $now
@@ -244,11 +255,13 @@ function Send-KakaoNoticeItem {
     if ($history.reason -cne 'ok') { return $history.reason }
     $issued = [DateTimeOffset]::Now
     if ($issued -ge $List.Expires -or $issued -lt $List.Created) { return 'list_expired' }
+    if ($issued -ge $CheckExpires) { return 'check_expired' }
     $reason = Get-KakaoNoticeGlobalBlock $Policy $issued
     if ($reason) { return $reason }
 
     $expires = $issued.AddMinutes(2)
     if ($expires -gt $List.Expires) { $expires = $List.Expires }
+    if ($expires -gt $CheckExpires) { $expires = $CheckExpires }
     $permit = [ordered]@{
         gate_pid = $PID; gate_started_at = $gateStarted
         id = $id; kind = 'notice'; work_dir = $Paths.Root; adapter = $Entry.AdapterId
@@ -386,14 +399,22 @@ function Invoke-KakaoNotice {
     $check = $null
     $recovery = Get-KakaoField $journal.State 'notice_recovery'
     $epoch = Get-KakaoField $recovery 'id'
-    if ($Mode -ceq 'Send') {
+    if ($Mode -cin @('Send', 'Cancel')) {
         try { $check = Read-KakaoNoticeCheck $Paths $journal $CheckId }
         catch {
             $Output.reason = $_.Exception.Message
-            if ($Output.reason -cnotin @('check_missing', 'check_expired', 'check_mismatch')) { $Output.reason = 'check_mismatch' }
+            if ($Output.reason -cnotin @('check_missing', 'check_expired', 'check_mismatch', 'check_superseded', 'list_cancelled')) { $Output.reason = 'check_mismatch' }
             return 2
         }
         if (-not [string]::Equals($check.Data.list_sha256, $ListSha256, [StringComparison]::Ordinal)) { $Output.reason = 'check_mismatch'; return 2 }
+        if ($Mode -ceq 'Cancel') {
+            # 목록 파일이나 초안이 바뀌었어도 점검된 목록을 폐기할 수 있다.
+            $Output.list_id = $check.Data.list_id
+            $Output.check_id = $check.Data.check_id
+            $Output.result = 'cancelled'
+            Write-KakaoNoticeLog $Paths 'end' $Output $check $epoch
+            return 0
+        }
     }
 
     try { $list = Read-KakaoNoticeList $Paths } catch {
@@ -409,6 +430,10 @@ function Invoke-KakaoNotice {
         throw
     }
     $Output.list_id = $list.Data.list_id
+    if (@($journal.Rows | Where-Object { $_.mode -ceq 'Cancel' -and $_.list_id -ceq $Output.list_id }).Count -gt 0) {
+        $Output.reason = 'list_cancelled'
+        return 2
+    }
     $Output.expires_at = $list.Expires.ToString('o')
     if ($null -ne $recovery -and ([Array]::IndexOf($recovery.lists, $list.Data.list_id) -ge 0 -or $list.Created -le (ConvertTo-KakaoTime $recovery.time))) {
         $Output.reason = 'list_expired'
@@ -518,7 +543,7 @@ function Invoke-KakaoNotice {
         foreach ($entry in $entries) {
             if ($entry.Item.order -gt 1) { Start-Sleep -Seconds 3 }
             $approved = $check.Data.items[$entry.Item.order - 1]
-            $reason = Send-KakaoNoticeItem $Paths $list $configHash $policy $entry $approved
+            $reason = Send-KakaoNoticeItem $Paths $list $configHash $policy $entry $approved $check.Expires
             $entry.Report.reason = $reason
             if ($reason) {
                 if ($reason -cne 'send_unconfirmed') { $entry.Report.status = 'not_sent'; $entry.Time = [DateTimeOffset]::Now.ToString('o') }
