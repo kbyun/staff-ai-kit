@@ -104,6 +104,29 @@ try {
     Assert-Flow $receipt.list_sha256 $list.list_sha256 '영수증의 목록 해시'
     Assert-Flow (([datetimeoffset]$receipt.expires_at - [datetimeoffset]$receipt.created_at).TotalMinutes) 10 '확인 유효 시간'
 
+    # 목록 이후 기준 파일이 달라지면 Check와 이미 승인된 Send 모두 거부한다.
+    $listData = Get-Content -LiteralPath (Join-Path $root $list.list_path) -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Flow $listData.basis_files.Count 5 '회차, 묶음, 원본, 템플릿 둘의 기준'
+    foreach ($basis in $listData.basis_files) {
+        Assert-Flow ((Get-FileHash -LiteralPath (Join-Path $root $basis.path)).Hash.ToLowerInvariant()) $basis.sha256 '파일 바이트 해시'
+        $path = Join-Path $root $basis.path
+        $original = [IO.File]::ReadAllBytes($path)
+        foreach ($variant in @('changed','missing')) {
+            try {
+                if ($variant -ceq 'changed') { [IO.File]::AppendAllText($path, "`n", $utf8) }
+                else { [IO.File]::Delete($path) }
+                $rejected = Invoke-Flow $sendScript $send 2
+                Assert-Flow $rejected.result 'rejected' "기준 $variant 점검 거부"
+                Assert-Flow $rejected.reason 'draft_basis_changed' "기준 $variant 점검 이유"
+                Assert-Flow ([string]$rejected.check_id) '' '새 점검 영수증 없음'
+                $approvedSend = $send.Clone()
+                $approvedSend.Mode = 'Send'
+                $approvedSend.CheckId = $ready.check_id
+                $rejected = Invoke-Flow $sendScript $approvedSend 2
+                Assert-Flow $rejected.reason 'draft_basis_changed' "기준 $variant 발신 거부"
+            } finally { [IO.File]::WriteAllBytes($path, $original) }
+        }
+    }
     $send.Mode = 'Send'
     Assert-Flow (Invoke-Flow $sendScript $send 2).reason 'check_missing' '확인 없이 보내기 거부'
     $send.CheckId = $ready.check_id

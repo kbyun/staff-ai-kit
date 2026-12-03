@@ -42,6 +42,34 @@ function Get-KakaoBytesSha256 {
     finally { $sha.Dispose() }
 }
 
+# 보내기 목록과 허가의 기준은 업무 폴더 안의 파일 바이트 SHA-256이다.
+function Test-KakaoNoticeBasisFormat {
+    param($Basis)
+    if ($Basis -isnot [array]) { return $false }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $Basis) {
+        $path = Get-KakaoField $row 'path'
+        $sha = Get-KakaoField $row 'sha256'
+        if ($path -isnot [string] -or $sha -isnot [string] -or
+            $sha -cnotmatch '\A[a-f0-9]{64}\z' -or
+            $path -cnotmatch '\A(?:지식/공지/회차/[^/\\]+\.json|(?:지식|기관설정)/공지/(?:템플릿/[^/\\]+/(?:묶음\.json|[0-9]{2}\.txt)|원본/[^/\\]+/[0-9]{8}-[0-9]{6}\.txt))\z' -or
+            -not $seen.Add($path)) { return $false }
+    }
+    return $true
+}
+
+function Test-KakaoNoticeBasis {
+    param([string]$Root, $Basis)
+    if (-not (Test-KakaoNoticeBasisFormat $Basis)) { return $false }
+    try {
+        foreach ($row in $Basis) {
+            $file = Resolve-KakaoFile $Root $row.path @('지식','기관설정')
+            if ((Get-KakaoFileHash $file) -cne $row.sha256) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
 function Get-KakaoNoticeMembersFile {
     param($Paths)
     $file = Resolve-KakaoFile $Paths.Root '내설정/카톡/인원확인.json' @('내설정') -AllowMissing

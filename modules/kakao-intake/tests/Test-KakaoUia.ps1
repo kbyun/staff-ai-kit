@@ -34,6 +34,27 @@ Assert-Uia $rows[2].text ($body.Replace("`r`n", "`n")) 'Edit Value의 원문 보
 Assert-Uia $rows[2].sender '홍길동' '보낸 사람 구분'
 Assert-Uia $rows[3].sender '[나]' '보낸 사람 표시가 없는 내 글 구분'
 Assert-Uia $rows[4].text '사진' '사진은 표시만 기록'
+$folded = (New-ItemFixture '내 긴 글, 전체보기, 오후 8:04' '내 긴 글' -Message)
+$folded | Add-Member NoteProperty full_view $true
+$foldedRows = @(ConvertFrom-KakaoUiaItems $room @($folded, (New-ItemFixture '내 짧은 글, 오후 8:05' '내 짧은 글' -Message)))
+Assert-Uia $foldedRows[0].message_type 'self' '접힌 글도 내 글로 구분'
+Assert-Uia $foldedRows[0].full_view $true '해당 글의 전체보기 표식'
+Assert-Uia $foldedRows[1].full_view $false '다른 글에 전체보기 표식을 넘기지 않음'
+$prefix = "긴 글 첫 줄`n" + ('가' * 492)
+$folded = New-ItemFixture "$prefix, 오후 8:06" "${prefix}..." -Message
+$folded | Add-Member NoteProperty full_view $true
+$normal = @(ConvertFrom-KakaoUiaItems $room @($folded))
+Assert-Uia $normal.Count 0 '수집에서는 접힌 불완전 본문을 새로 읽지 않음'
+$foldedRows = @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf)
+Assert-Uia $foldedRows.Count 1 '공지 확인에서만 접근성 이름 사용'
+Assert-Uia $foldedRows[0].message_type 'self' '내 글 접힘'
+Assert-Uia $foldedRows[0].text $prefix '접힌 글 접근성 이름의 정확한 본문'
+Assert-Uia $foldedRows[0].full_view $true '접힌 글의 해당 전체보기'
+$folded.name = "홍길동, $prefix, 오후 8:06"
+Assert-Uia @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf).Count 0 '다른 사람의 접힌 글은 내 글 아님'
+$folded.name = "$prefix, 오후 8:06"
+$folded.full_view = $false
+Assert-Uia @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf).Count 0 '해당 전체보기 없으면 확인하지 않음'
 Assert-Uia $rows[0].time.Substring(0, 10) '2026-12-02' '날짜 구분선 반영'
 Assert-Uia $rows[-1].time_source 'previous_context' '시각 없는 읽지 않음 표시'
 $midnight = @(ConvertFrom-KakaoUiaItems $room @(

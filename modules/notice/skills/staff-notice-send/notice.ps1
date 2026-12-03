@@ -414,7 +414,7 @@ function Read-NoticeDrafts {
 
 function Get-NoticeEntryContext {
     param($BundleRef, $Item, $FillValues, $SessionData, $Cache, [datetime]$Today)
-    $context = @{ template = $null; data = $null; previous = $null; base = $Today; expected = $null; expanded = $null; spans = $null }
+    $context = @{ template = $null; basis_files = @(); data = $null; previous = $null; base = $Today; expected = $null; expanded = $null; spans = $null }
     if ($null -eq $BundleRef -or $BundleRef.id -cnotmatch $script:NoticeId -or
         $BundleRef.place -cnotin @('지식','기관설정') -or
         -not (Test-NoticeInt $Item.template 1 99)) { return $context }
@@ -436,6 +436,16 @@ function Get-NoticeEntryContext {
     $template = $cached.verified.templates[[int]$Item.template]
     if (-not $template) { return $context }
     $context.template = $template
+    # 검증에서 이미 확인한 바이트 해시를 그대로 보관한다. 나중에 읽은 값으로 기준을 바꾸지 않는다.
+    $verified = $cached.verified
+    $location = $verified.location
+    $context.basis_files = @(
+        [ordered]@{ path = "$($location.rel)/묶음.json"; sha256 = $verified.definition.sha256 }
+        [ordered]@{ path = ("$($location.place)/공지/$($cached.data.source)".Replace('\','/')); sha256 = $cached.data.source_sha256 }
+        foreach ($no in ($verified.templates.Keys | Sort-Object)) {
+            [ordered]@{ path = ('{0}/{1:00}.txt' -f $location.rel, $no); sha256 = Get-NoticeTextHash $verified.templates[$no].text }
+        }
+    )
     $context.spans = [Collections.Generic.List[object]]::new()
     $context.expanded = Expand-NoticeTemplate $template.text $FillValues $template.entry.fills -Spans $context.spans
     $context.expected = Get-NoticeSendText $context.expanded
@@ -758,6 +768,7 @@ function Get-NoticeCheck {
         $hash = if (-not $decodeFailed) { Get-NoticeTextHash $text } else { $null }
         $snapshots[[int]$item.no] = @{ text = $text; file_sha256 = $fileSha; bytes = $bytes }
         $context = Get-NoticeEntryContext $(if ($item.bundle) { $item.bundle } else { $data.bundle }) $item $fillValues $sessionData $cache $today
+        $snapshots[[int]$item.no].basis_files = $context.basis_files
         $slots = @(Get-NoticeSlotMatches $text $context)
         if (-not $previousId -and $context.previous) { $previousId = $context.previous.id }
         $targetType = 'unknown'
@@ -1023,9 +1034,28 @@ function New-NoticeList {
     $expires = $now.AddMinutes(30).ToString('o')
     $relative = "$($result.dir)/보내기목록_$id.json"
     $path = Resolve-NoticePath $relative @('결과')
+    $basis = New-NoticeMap
+    if ($result.data.session) {
+        $basis.Add("지식/공지/회차/$($result.data.session).json", $result.data.session_sha256)
+    }
+    foreach ($number in $numbers) {
+        foreach ($row in $result.snapshots[$number].basis_files) {
+            if ($basis.ContainsKey($row.path) -and $basis[$row.path] -cne $row.sha256) {
+                Stop-Notice 'draft_basis_changed' '기준 자료가 달라졌습니다. 초안을 다시 만들어 주세요.'
+            }
+            $basis[$row.path] = $row.sha256
+        }
+    }
+    $basisFiles = @(foreach ($key in (Get-NoticeSorted @($basis.Keys))) {
+        try {
+            $actual = Get-NoticeHash ([IO.File]::ReadAllBytes((Resolve-NoticePath $key @('지식','기관설정'))))
+            if ($actual -cne $basis[$key]) { throw '기준 변경' }
+        } catch { Stop-Notice 'draft_basis_changed' '기준 자료가 달라졌습니다. 초안을 다시 만들어 주세요.' }
+        [ordered]@{ path = $key; sha256 = $basis[$key] }
+    })
     $list = [ordered]@{
         format = 'staff-notice-list/1'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
-        drafts_id = $report.drafts_id; created_at = $now.ToString('o'); expires_at = $expires; items = $listItems
+        drafts_id = $report.drafts_id; created_at = $now.ToString('o'); expires_at = $expires; basis_files = $basisFiles; items = $listItems
     }
     $listText = (ConvertTo-Json -InputObject $list -Depth 24) + "`n"
     Write-NoticeCheck $result -ListPath $path -ListText $listText

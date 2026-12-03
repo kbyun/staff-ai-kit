@@ -77,7 +77,7 @@ function New-TestList {
     })
     $data = [ordered]@{
         format = 'staff-notice-list/1'; list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
-        created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o'); items = $items
+        created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o'); basis_files = @(); items = $items
     }
     $relative = "$dir/보내기목록_$id.json"
     $path = Join-Path $Case.Work $relative
@@ -172,7 +172,7 @@ try {
         $null = New-Item -Path $linkTarget -ItemType SymbolicLink -Target $list.Folder
     }
     $null = Invoke-TestNotice $case $list -Result rejected -Reason list_path_invalid -Code 2 -Relative "결과/공지/연결/$([IO.Path]::GetFileName($list.Path))"
-    foreach ($variant in @('expired', 'future', 'duration', 'root', 'file', 'text', 'hash', 'order', 'missing')) {
+    foreach ($variant in @('expired', 'future', 'duration', 'root', 'file', 'text', 'hash', 'order', 'missing', 'basis_absent', 'basis_invalid', 'basis_duplicate')) {
         $list = New-TestList $case
         $now = [DateTimeOffset]::Now
         $reason = 'list_format_invalid'
@@ -194,6 +194,11 @@ try {
             'hash' { $list.Data.items[0].text_sha256 = 'a' * 64 }
             'order' { $list.Data.items[0].order = 2 }
             'missing' { [IO.File]::Delete((Join-Path $list.Folder $list.Data.items[0].file)); $reason = 'draft_changed' }
+            'basis_absent' { $list.Data.Remove('basis_files') }
+            'basis_invalid' { $list.Data.basis_files = @(@{ path = '지식/공지/회차/../시험.json'; sha256 = 'a' * 64 }) }
+            'basis_duplicate' {
+                $list.Data.basis_files = @(@{ path = '지식/공지/회차/시험.json'; sha256 = 'a' * 64 }, @{ path = '지식/공지/회차/시험.json'; sha256 = 'b' * 64 })
+            }
         }
         Write-TestJson $list.Path $list.Data
         $null = Invoke-TestNotice $case $list -Result rejected -Reason $reason -Code 2
@@ -620,12 +625,39 @@ function Get-KakaoUiaRows {
     $compose = Join-Path $clone 'adapters/uia/compose.ps1'
     [IO.File]::AppendAllText($compose, @'
 
+function Start-Sleep { param($Milliseconds, $Seconds) }
 function Get-KakaoUiaRoom {
     param($Room)
-    [pscustomobject]@{ room = $Room; members = 24; handle = 1 }
+    $handle = 1
+    if ($global:NoticeComposeState.invoke_calls -gt 0 -and $global:NoticeComposeState.variant -ceq 'wrong_window') { $handle = 2 }
+    [pscustomobject]@{ room = $Room; members = 24; handle = $handle }
 }
-function Find-KakaoUiaOwnText {
-    param($Target, $Text)
+function Get-KakaoUiaRows {
+    param($Target)
+    $state = $global:NoticeComposeState
+    if ($state.variant -ceq 'basis_during_input' -and $state.set_calls -eq 1) {
+        [IO.File]::AppendAllText($state.basis, '바뀜')
+    }
+    if ($state.variant -cin @('existing_prefix','prefix','prefix_lost_anchor','prefix_unrelated','prefix_twice','prefix_short','prefix_mismatch','prefix_no_marker','prefix_nonempty','wrong_window','prefix_other')) {
+        if ($state.invoke_calls -eq 0 -or $state.variant -cne 'prefix_lost_anchor') {
+            [pscustomobject]@{ message_type = 'self'; text = '예전 글'; raw_id = ('a' * 64); full_view = $false }
+        }
+        if ($state.invoke_calls -gt 0 -or $state.variant -ceq 'existing_prefix') {
+            $text = $state.text.Substring(0, 503)
+            if ($state.variant -ceq 'prefix_short') { $text = $state.text.Substring(0, 399) }
+            if ($state.variant -ceq 'prefix_mismatch') { $text = $text.Substring(0, 502) + '!' }
+            $type = if ($state.variant -ceq 'prefix_other') { 'user' } else { 'self' }
+            $row = [pscustomobject]@{
+                message_type = $type; text = $text.Replace("`n", "`r`n"); raw_id = ('b' * 64)
+                full_view = $state.variant -cne 'prefix_no_marker'
+            }
+            $row
+            if ($state.variant -ceq 'prefix_twice') { $row }
+            if ($state.variant -ceq 'prefix_unrelated') {
+                [pscustomobject]@{ message_type = 'self'; text = '또 다른 글'; raw_id = ('c' * 64); full_view = $false }
+            }
+        }
+    }
 }
 function Get-KakaoUiaInput {
     param($Target)
@@ -648,17 +680,26 @@ function Get-KakaoUiaSendPattern {
     $invoke = [pscustomobject]@{}
     $invoke | Add-Member ScriptMethod Invoke {
         $global:NoticeComposeState.invoke_calls++
-        throw '누른 뒤에 결과를 확인할 수 없습니다.'
+        if ($global:NoticeComposeState.variant -ceq 'invoke_exception') { throw '누른 뒤에 결과를 확인할 수 없습니다.' }
+        if ($global:NoticeComposeState.variant -cne 'prefix_nonempty') { $global:NoticeComposeState.edit.Current.Value = '' }
     }
     $invoke
 }
 '@, $bomUtf8)
-    foreach ($variant in @('disabled', 'changed', 'staff_edit', 'invoke_exception')) {
+    foreach ($variant in @('disabled', 'changed', 'staff_edit', 'invoke_exception','basis_during_input',
+        'existing_prefix','prefix','prefix_lost_anchor','prefix_unrelated','prefix_twice','prefix_short','prefix_mismatch','prefix_no_marker','prefix_nonempty','wrong_window','prefix_other')) {
         $case = New-TestCase 1
         $case.Rooms[0].adapter = 'uia'
         $case.Rooms[0].Remove('input_file')
         Write-TestJson $case.Paths.Settings $case.Settings
-        $list = New-TestList $case
+        $text = "[시험] 합성 공지`n" + ("줄 앞 공백  😀`n" * 125) + '끝'
+        $list = New-TestList $case -Text $text
+        $basisPath = '지식/공지/회차/합성.json'
+        $basisFile = Join-Path $case.Work $basisPath
+        $null = [IO.Directory]::CreateDirectory((Split-Path $basisFile))
+        Write-TestJson $basisFile @{ sample = '기준' }
+        $list.Data.basis_files = @(@{ path = $basisPath; sha256 = Get-KakaoFileHash $basisFile })
+        Write-TestJson $list.Path $list.Data
         $edit = [pscustomobject]@{ Current = [pscustomobject]@{ Value = '' } }
         $edit | Add-Member ScriptMethod SetValue {
             param($Value)
@@ -667,15 +708,36 @@ function Get-KakaoUiaSendPattern {
             if ($Value -cne '' -and $state.variant -ceq 'changed') { $Value = '화면에서 바뀐 글' }
             $this.Current.Value = $Value
         }
-        $global:NoticeComposeState = @{ variant = $variant; edit = $edit; set_calls = 0; invoke_calls = 0 }
+        $global:NoticeComposeState = @{ variant = $variant; edit = $edit; set_calls = 0; invoke_calls = 0; text = $text; basis = $basisFile }
         try {
             $splat = @{ WorkDir = $case.Work; ListPath = $list.Relative; ListSha256 = Get-KakaoFileHash $list.Path }
             $gate = Join-Path $clone 'notice-send.ps1'
             $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check)
+            if ($variant -ceq 'existing_prefix') {
+                Assert-Notice $check.result 'not_ready' '보이는 접힌 글은 점검 단계에서 막음'
+                Assert-Notice $check.items[0].reason 'same_text_visible' '접힌 글의 중복'
+                Assert-Notice $global:NoticeComposeState.invoke_calls 0 '중복은 발신 없음'
+                continue
+            }
             Assert-Notice $check.result 'ready' "$variant 빈 입력칸 점검"
             Assert-Notice $global:NoticeComposeState.set_calls 0 "$variant 점검은 읽기 전용"
             $sent = ConvertFrom-KakaoJson (& $gate @splat -Mode Send -CheckId $check.check_id)
             $exitCode = $LASTEXITCODE
+            if ($variant -ceq 'prefix') {
+                Assert-Notice $exitCode 0 '긴 글 확인 성공'
+                Assert-Notice $sent.result 'all_sent' '긴 글 완료'
+                Assert-Notice $sent.items[0].status 'sent' '접힌 글 성공'
+                Assert-Notice $sent.items[0].confirm 'prefix' '앞부분 확인 표식'
+                Assert-Notice $sent.items[0].observed_chars 503 '보인 글자 수'
+                $stored = Read-KakaoJson $sent.result_file
+                Assert-Notice $stored.items[0].confirm 'prefix' '보낸 결과에 표식'
+                Assert-Notice $stored.items[0].observed_chars 503 '보낸 결과에 글자 수'
+                $ledger = @(Get-TestHistory $case)[-1]
+                Assert-Notice $ledger.confirm 'prefix' '기록부에 표식'
+                Assert-Notice $ledger.observed_chars 503 '기록부에 글자 수'
+                Assert-Notice $global:NoticeComposeState.invoke_calls 1 '한 번만 보냄'
+                continue
+            }
             Assert-Notice $exitCode 1 "$variant 발신 중단 종료 코드"
             Assert-Notice $sent.result 'stopped' "$variant 목록 중단"
             $final = @(Get-TestHistory $case)[-1]
@@ -683,8 +745,12 @@ function Get-KakaoUiaSendPattern {
                 Assert-Notice $global:NoticeComposeState.invoke_calls 1 '누른 뒤 다시 누르지 않음'
                 Assert-Notice $sent.items[0].status 'send_unconfirmed' '누른 뒤 결과는 불확실'
                 Assert-Notice $edit.Current.Value $list.Data.items[0].text '미확인 발신 뒤 입력을 지우지 않음'
+            } elseif ($variant.StartsWith('prefix_', [StringComparison]::Ordinal) -or $variant -ceq 'wrong_window') {
+                Assert-Notice $global:NoticeComposeState.invoke_calls 1 '불확실한 결과에 재발신 없음'
+                Assert-Notice $sent.items[0].status 'send_unconfirmed' "$variant 확인 불가"
             } else {
                 $expectedReason = 'input_value_mismatch'
+                if ($variant -ceq 'basis_during_input') { $expectedReason = 'draft_basis_changed' }
                 if ($variant -ceq 'disabled') { $expectedReason = 'send_button_disabled' }
                 Assert-Notice $sent.items[0].status 'not_sent' "$variant 보내지 않음"
                 Assert-Notice $sent.items[0].reason $expectedReason "$variant 정확한 중단 이유"
@@ -704,6 +770,33 @@ function Get-KakaoUiaSendPattern {
             Assert-Notice $noticeHistory.rows[0].status $final.result "$variant 공지 이력과 기록부 일치"
         } finally { Remove-Variable NoticeComposeState -Scope Global }
     }
+
+    $script:group = 'C3 방 사이 기준 변경'
+    $case = New-TestCase 2
+    $list = New-TestList $case @(1, 2)
+    $basisPath = '지식/공지/회차/합성.json'
+    $basisFile = Join-Path $case.Work $basisPath
+    $null = [IO.Directory]::CreateDirectory((Split-Path $basisFile))
+    Write-TestJson $basisFile @{ value = '기준' }
+    $list.Data.basis_files = @(@{ path = $basisPath; sha256 = Get-KakaoFileHash $basisFile })
+    Write-TestJson $list.Path $list.Data
+    $clone = Join-Path $root 'basis-change-scripts'
+    Copy-Item -LiteralPath $scripts -Destination $clone -Recurse
+    $fakeSend = Join-Path $clone 'adapters/fake/send.ps1'
+    # 첫 모의 발신은 그대로 하고, 두 번째 방 직전에 기준이 달라지게 한다.
+    [IO.File]::AppendAllText($fakeSend, @'
+
+[IO.File]::AppendAllText((Join-Path $WorkDir '지식/공지/회차/합성.json'), '바뀜')
+'@, $bomUtf8)
+    $gate = Join-Path $clone 'notice-send.ps1'
+    $splat = @{ WorkDir = $case.Work; ListPath = $list.Relative; ListSha256 = Get-KakaoFileHash $list.Path }
+    $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check)
+    Assert-Notice $check.result 'ready' '두 방 승인'
+    $sent = ConvertFrom-KakaoJson (& $gate @splat -Mode Send -CheckId $check.check_id)
+    Assert-Notice $sent.result 'stopped' '기준 변경으로 멈춤'
+    Assert-Notice ($sent.items.status -join ',') 'simulated,not_sent' '첫 방만 모의 발신'
+    Assert-Notice $sent.items[1].reason 'draft_basis_changed' '두 번째 방 기준 변경'
+    Assert-Notice @(Get-TestHistory $case).Count 2 '두 번째 발신 예약도 없음'
 
     $script:group = 'C1/C2 일회용 공지 점검'
     $case = New-TestCase

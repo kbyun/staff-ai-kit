@@ -102,8 +102,14 @@ function Get-KakaoUiaItems {
         $message = $current.ClassName -ceq 'CommonChatItemDelegate'
         if ($message -or ($current.Name -and $current.ControlType -ne [Windows.Automation.ControlType]::Edit)) {
             $value = $null
+            $fullView = $false
             if ($message) {
                 $itemChildren = $child.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+                # 반드시 이 글의 하위 요소에 있는 전체보기만 인정한다.
+                $fullView = @($itemChildren | Where-Object {
+                    $_.Current.Name -cin @('전체보기','전체 보기') -and
+                    $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
+                }).Count -eq 1
                 $values = @(foreach ($itemChild in $itemChildren) {
                     if ($itemChild.Current.ControlType -ne [Windows.Automation.ControlType]::Edit) { continue }
                     $pattern = Get-KakaoUiaValuePattern $itemChild
@@ -113,16 +119,16 @@ function Get-KakaoUiaItems {
                 })
                 if ($values.Count -eq 1) { $value = $values[0] }
             }
-            [pscustomobject]@{ name = $current.Name; value = $value; is_message = $message }
+            [pscustomobject]@{ name = $current.Name; value = $value; is_message = $message; full_view = $fullView }
         }
         $child = $walker.GetNextSibling($child)
     }
 }
 
 function Get-KakaoUiaRows {
-    param($Target)
+    param($Target, [switch]$IncludeFoldedSelf)
     $items = @(Get-KakaoUiaItems $Target)
-    $rows = @(ConvertFrom-KakaoUiaItems -Room $Target.room -Items $items)
+    $rows = @(ConvertFrom-KakaoUiaItems -Room $Target.room -Items $items -IncludeFoldedSelf:$IncludeFoldedSelf)
     if (@($items | Where-Object { $_.is_message }).Count -gt 0 -and $rows.Count -eq 0) {
         throw '카카오톡 화면에서 글 형식을 확인할 수 없습니다. 카카오톡 버전을 확인해 주세요.'
     }

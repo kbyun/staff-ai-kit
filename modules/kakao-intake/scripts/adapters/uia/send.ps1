@@ -27,6 +27,7 @@ if (-not (Test-KakaoSendText $permit $Text)) {
 
 function Send-KakaoUiaMessage {
     $expected = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+    $isNotice = $permit.kind -ceq 'notice'
     $invoked = $false
     $inserted = $false
     $insertedValue = $null
@@ -35,7 +36,7 @@ function Send-KakaoUiaMessage {
     try {
         $target = Get-KakaoUiaRoom $Room
         if ($target.members -ne $ExpectMembers) { $receipt.evidence = 'members_changed'; return $receipt }
-        if (@(Find-KakaoUiaOwnText $target $expected).Count -ne 0) {
+        if (@(Find-KakaoUiaOwnText $target $expected -AllowPrefix:$isNotice).Count -ne 0) {
             $receipt.evidence = 'same_text_visible'; return $receipt
         }
         $edit = @(Get-KakaoUiaInput $target)
@@ -66,6 +67,17 @@ function Send-KakaoUiaMessage {
         $invoke = Get-KakaoUiaSendPattern $button
         if ($null -eq $invoke) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
         if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
+        $beforeOwn = @()
+        if ($isNotice) {
+            $beforeOwn = @(Get-KakaoUiaRows $same -IncludeFoldedSelf | Where-Object message_type -CEQ 'self')
+            if (@($beforeOwn | Where-Object { Test-KakaoUiaOwnText $_ $expected -AllowPrefix }).Count) {
+                $receipt.evidence = 'same_text_visible'; return $receipt
+            }
+            if (-not (Test-KakaoNoticeBasis $permit.work_dir (Get-KakaoField $permit 'basis_files'))) {
+                $receipt.evidence = 'draft_basis_changed'; return $receipt
+            }
+            if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
+        }
         # 바로 앞에서 입력과 활성을 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
         if ($currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n") -cne $expected) {
             $receipt.evidence = 'input_value_mismatch'; return $receipt
@@ -81,10 +93,35 @@ function Send-KakaoUiaMessage {
             Start-Sleep -Milliseconds 900
             $after = Get-KakaoUiaRoom $Room
             if ($after.handle -ne $target.handle -or $after.members -ne $ExpectMembers) { return $receipt }
-            $matches = @(Find-KakaoUiaOwnText $after $expected)
-            if ($matches.Count -gt 1) { return $receipt }
-            if ($matches.Count -eq 1 -and $currentEdit[0].Current.Value -ceq '') {
-                return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
+            if (-not $isNotice) {
+                $matches = @(Find-KakaoUiaOwnText $after $expected)
+                if ($matches.Count -gt 1) { return $receipt }
+                if ($matches.Count -eq 1 -and $currentEdit[0].Current.Value -ceq '') {
+                    return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
+                }
+            } else {
+                $afterOwn = @(Get-KakaoUiaRows $after -IncludeFoldedSelf | Where-Object message_type -CEQ 'self')
+                $visible = @($afterOwn | Where-Object { Test-KakaoUiaOwnText $_ $expected -AllowPrefix })
+                if ($visible.Count -gt 1) { return $receipt }
+                $afterEdit = @(Get-KakaoUiaInput $after)
+                if ($visible.Count -eq 1 -and $afterEdit.Count -eq 1 -and $afterEdit[0].Current.Value -ceq '' -and
+                    (Get-KakaoField $visible[0] 'full_view' $false) -ne $true -and
+                    (Test-KakaoUiaOwnText $visible[0] $expected)) {
+                    return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
+                }
+                if ($visible.Count -eq 1 -and
+                    (Test-KakaoUiaOneNewOwnRow $beforeOwn $afterOwn) -and
+                    (Test-KakaoUiaOwnText $afterOwn[-1] $expected -AllowPrefix -MinPrefix 400) -and
+                    (Get-KakaoField $afterOwn[-1] 'full_view' $false) -eq $true) {
+                    $observed = $afterOwn[-1].text.Replace("`r`n", "`n").Replace("`r", "`n")
+                    if ($observed.Length -lt $expected.Length -and $afterEdit.Count -eq 1 -and
+                        $afterEdit[0].Current.Value -ceq '') {
+                        return [ordered]@{
+                            success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message_prefix'
+                            confirm = 'prefix'; observed_chars = $observed.Length
+                        }
+                    }
+                }
             }
         }
     } catch {

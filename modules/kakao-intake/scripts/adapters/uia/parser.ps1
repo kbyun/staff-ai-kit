@@ -1,7 +1,7 @@
 ﻿. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 
 function ConvertFrom-KakaoUiaItem {
-    param($Item)
+    param($Item, [switch]$IncludeFoldedSelf)
     $name = $Item.name
     if ($name -cmatch '^(?<year>[0-9]{4})년\s*(?<month>[0-9]{1,2})월\s*(?<day>[0-9]{1,2})일\s+[월화수목금토일]요일$') {
         $date = [datetime]::new([int]$Matches.year, [int]$Matches.month, [int]$Matches.day)
@@ -46,18 +46,28 @@ function ConvertFrom-KakaoUiaItem {
         if ($offset -eq 0) { break }
         $offset = $summary.LastIndexOf($body, $offset - 1, [StringComparison]::Ordinal)
     }
+    if ($null -eq $sender -and $IncludeFoldedSelf -and $type -ceq 'user' -and
+        (Get-KakaoField $Item 'full_view' $false) -eq $true -and
+        $summary.Length -gt 0 -and [string]::Equals($body, ($summary + '...'), [StringComparison]::Ordinal)) {
+        # 26.10 실측: 내 접힌 글의 접근성 이름에는 본문 앞부분과 시각이,
+        # 읽기 전용 Edit에는 같은 앞부분 뒤에 '...'가 있다. 별도 요소 두 개와
+        # 전체보기가 일치할 때만 이름에 있는 본문을 쓴다. 기대 글의 글자를 지우지 않는다.
+        # 보낸 사람 표시가 있는 다른 사람의 접힌 글이나 수집용 본문은 이 경로로 읽지 않는다.
+        $sender = ''
+        $body = $summary
+    }
     if ($null -eq $sender) { return }
     if ($sender.Length -eq 0) {
         $sender = '[나]'
         if ($type -ceq 'user') { $type = 'self' }
     }
     if ($sender -match '[\p{C}]') { return }
-    return [pscustomobject]@{ kind = 'message'; type = $type; sender = $sender; text = $body; date = $null; minute = ($hour * 60 + $minute) }
+    return [pscustomobject]@{ kind = 'message'; type = $type; sender = $sender; text = $body; date = $null; minute = ($hour * 60 + $minute); full_view = (Get-KakaoField $Item 'full_view' $false) -eq $true }
 }
 
 function ConvertFrom-KakaoUiaItems {
-    param([string]$Room, [object[]]$Items, [DateTimeOffset]$Now = [DateTimeOffset]::Now)
-    $parsed = @($Items | ForEach-Object { ConvertFrom-KakaoUiaItem $_ })
+    param([string]$Room, [object[]]$Items, [DateTimeOffset]$Now = [DateTimeOffset]::Now, [switch]$IncludeFoldedSelf)
+    $parsed = @($Items | ForEach-Object { ConvertFrom-KakaoUiaItem $_ -IncludeFoldedSelf:$IncludeFoldedSelf })
     $lastDate = $Now.Date
     $lastMinute = ($Now.Hour * 60 + $Now.Minute)
     $inferredDates = @{}
@@ -95,7 +105,7 @@ function ConvertFrom-KakaoUiaItems {
         [pscustomobject]@{
             room = $Room; sender = $row.sender; time = $time.ToString('o'); text = $row.text
             raw_id = $fingerprint; message_type = $row.type; time_source = $source
-            occurrence = $occurrences[$fingerprint]; screen_kind = $row.kind
+            occurrence = $occurrences[$fingerprint]; screen_kind = $row.kind; full_view = (Get-KakaoField $row 'full_view' $false) -eq $true
         }
     }
 }
