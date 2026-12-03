@@ -1111,8 +1111,118 @@ try {
         Assert-Contains (Get-Copy $item) '[이름 목록으로 보여 가림]' '배정 칸을 통째로 가리지 않았습니다.'
         Assert-NoPrivateOutput $result @('홍길동', '성춘향', '101호', '109호')
     }
+    Test-Case F45 {
+        $privateFeedback = '예전 피드백 본문에는 공개하지 않을 가짜 사정이 있습니다.'
+        $privateTab = '예전 매뉴얼 본문에는 공개하지 않을 가짜 사정이 있습니다.'
+        $accepted = '담당자가 확인한 문장입니다.'
+        $defaultText = '받은 자리에 바로 둔 미확인 문장입니다.'
+        $normalFeedback = Write-Sample (Join-Path $inbox '지난 의견.csv') "주제,의견`n안내,$privateFeedback"
+        $normalTab = Write-Sample (Join-Path $inbox '지난 탭.csv') "주제,의견`n안내,$privateTab"
+        $reviewed = Write-Sample (Join-Path $inbox '확인한 의견.csv') "주제,의견`n안내,$accepted"
+        $manual = @('-Manual', '시험 매뉴얼')
+        $normalPrep = Invoke-Feedback 0 @('-Kind', '설문', '-From', $normalFeedback)
+        $normalManual = Invoke-Feedback 0 (@('-Action', 'manual', '-Tab', '지난 탭', '-From', $normalTab) + $manual)
+        $normalOriginals = Get-FileSnapshot $originals
+        $normalListText = [IO.File]::ReadAllText((Join-Path $feedback '자료목록.json'), $utf8)
+        $normalFeedbackCopy = Get-Copy $normalPrep.json.files[0]
+        $normalManualCopy = Get-Copy $normalManual.json.tabs[0]
+        Assert-Contains $normalFeedbackCopy $privateFeedback '예전 피드백 문장이 시험 사본에 없습니다.'
+        Assert-Contains $normalManualCopy $privateTab '예전 탭 문장이 시험 사본에 없습니다.'
+
+        $oldCell = @('-Action', 'cell', '-Tab', '지난 탭', '-Cell', 'B2') + $manual
+        $reviewedList = @('-Action', 'list', '-ReviewedOnly')
+        Assert-Equal (Invoke-Feedback 0 $reviewedList).json.files.Count 0 '일반 자료를 승인 자료 목록이 반환했습니다.'
+        [void](Assert-CleanFailure 'manual_copy_missing' ($oldCell + '-ReviewedOnly'))
+        $default = Write-Sample (Join-Path $feedback '미확인.csv') "주제,의견`n안내,$defaultText"
+        [void](Assert-CleanFailure 'no_files' @('-ReviewedOnly', '-Kind', '설문'))
+        $oldFeedbackPath = [IO.Path]::Combine($originals, '설문', '설문__지난 의견.csv')
+        $oldManualPath = [IO.Path]::Combine($work, '지식', '매뉴얼', '시험 매뉴얼', '원본', '지난 탭.csv')
+        [void](Assert-CleanFailure 'reviewed_source_required' @('-ReviewedOnly', '-Kind', '설문', '-From', $oldFeedbackPath))
+        [void](Assert-CleanFailure 'reviewed_source_required' (@('-Action', 'manual', '-ReviewedOnly', '-From', $oldManualPath) + $manual))
+        $otherWork = Join-Path $root 'F45 다른 업무'
+        [void][IO.Directory]::CreateDirectory($otherWork)
+        [void](Assert-CleanFailure 'reviewed_source_required' @('-ReviewedOnly', '-Kind', '설문', '-From', $oldFeedbackPath) $otherWork)
+
+        $prep = Invoke-Feedback 0 @('-ReviewedOnly', '-Kind', '설문', '-From', $reviewed)
+        $tab = Invoke-Feedback 0 (@('-Action', 'manual', '-ReviewedOnly', '-Tab', '확인 탭', '-From', $reviewed) + $manual)
+        Assert-Equal $prep.json.reviewed_root "지식/행사/$session/피드백/확인자료" '확인 자료 피드백 위치가 다릅니다.'
+        Assert-Equal $tab.json.reviewed_root '지식/매뉴얼/시험 매뉴얼/확인자료' '확인 자료 매뉴얼 위치가 다릅니다.'
+        $list = Invoke-Feedback 0 $reviewedList
+        Assert-Equal $list.json.files.Count 1 '승인 자료 1개가 목록에 있어야 합니다.'
+        foreach ($outcome in @($prep, $tab, $list)) {
+            Assert-NoPrivateOutput $outcome @($privateFeedback, $privateTab, $defaultText)
+        }
+        Assert-Contains (Get-Copy $list.json.files[0]) $accepted '확인한 피드백 글을 읽지 못했습니다.'
+        $newCell = @('-Action', 'cell', '-ReviewedOnly', '-Tab', '확인 탭', '-Cell', 'B2') + $manual
+        Assert-Equal (Invoke-Feedback 0 $newCell).json.value $accepted '확인한 탭의 칸을 읽지 못했습니다.'
+        [void](Assert-CleanFailure 'manual_copy_missing' ($oldCell + '-ReviewedOnly'))
+        Assert-True ([IO.File]::Exists($default)) '받은 자리의 미확인 파일이 이동했습니다.'
+        Assert-Equal (Get-FileSnapshot $originals) $normalOriginals '일반 피드백 원본이 바뀌었습니다.'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $feedback '자료목록.json'), $utf8)) $normalListText '일반 자료 목록이 바뀌었습니다.'
+        Assert-Equal (Get-Copy $normalPrep.json.files[0]) $normalFeedbackCopy '일반 피드백 정리용 파일이 바뀌었습니다.'
+        Assert-Equal (Get-Copy $normalManual.json.tabs[0]) $normalManualCopy '일반 매뉴얼 정리용 파일이 바뀌었습니다.'
+        Assert-Equal (Invoke-Feedback 0 $oldCell).json.value $privateTab '일반 모드에서 예전 칸을 읽지 못했습니다.'
+    }
+
+    Test-Case F46 {
+        $first = '처음 확인한 내용입니다.'
+        $second = '나중에 확인한 내용입니다.'
+        $changed = '승인 기록을 쓴 뒤 바꾼 본문입니다.'
+        $unreviewed = '폴더에 놓기만 한 미확인 본문입니다.'
+        $a = Write-Sample (Join-Path $inbox '첫째.csv') "주제,의견`n안내,$first"
+        $b = Write-Sample (Join-Path $inbox '둘째.csv') "주제,의견`n안내,$second"
+        $activeManual = @('-Manual', '시험 매뉴얼', '-ReviewedOnly')
+        $prep = @('-ReviewedOnly', '-Kind', '설문')
+        $listCommand = @('-Action', 'list', '-ReviewedOnly')
+        $aPrep = Invoke-Feedback 0 ($prep + @('-From', $a))
+        [void](Invoke-Feedback 0 ($prep + @('-From', $b)))
+        $list = Invoke-Feedback 0 $listCommand
+        Assert-Equal $list.json.files.Count 2 '별도 호출에서 확인한 두 파일을 함께 유지하지 않았습니다.'
+        Assert-Contains (Get-Copy $list.json.files[0]) $first '첫 자료의 원래 글이 없습니다.'
+        Assert-Contains (Get-Copy $list.json.files[1]) $second '둘째 자료의 원래 글이 없습니다.'
+        $copyA = [IO.Path]::Combine($work, $aPrep.json.reviewed_root, '원본', '설문', '설문__첫째.csv')
+        Assert-Equal (Get-FileHash -LiteralPath $copyA).Hash (Get-FileHash -LiteralPath $a).Hash '확인한 사본의 바이트가 보관본과 다릅니다.'
+        $addedUnknown = Join-Path (Split-Path $copyA) '설문-99__미확인.csv'
+        [void](Write-Sample $addedUnknown "주제,의견`n안내,$unreviewed")
+        [void](Write-Sample $copyA "주제,의견`n안내,$changed")
+        [void](Assert-CleanFailure 'reviewed_source_required' ($prep + @('-From', $copyA)))
+        [void](Assert-CleanFailure 'reviewed_file_required' ($prep + @('-From', "$b|$inbox")))
+        $list = Invoke-Feedback 0 $listCommand
+        Assert-True $list.json.stale '바뀐 보관본이 있는데 목록을 최신으로 표시했습니다.'
+        Assert-Equal $list.json.files.Count 1 '바뀐 보관본이나 직접 넣은 자료를 목록이 반환했습니다.'
+        Assert-Contains (Get-Copy $list.json.files[0]) $second '다른 확인 자료가 목록에서 사라졌습니다.'
+        Assert-NoPrivateOutput $list @($changed, $unreviewed)
+        $refresh = Invoke-Feedback 1 ($prep + @('-Allow', '설문'))
+        Assert-Equal $refresh.json.skipped[0].reason 'reviewed_input_changed' '바뀐 보관본의 건너뛴 이유가 다릅니다.'
+        Assert-Equal $refresh.json.files.Count 1 '다시 정리할 때 미확인 자료나 바뀐 보관본을 받았습니다.'
+        Assert-NoPrivateOutput $refresh @($changed, $unreviewed)
+        [void](Invoke-Feedback 0 ($listCommand + @('-Allow', '진행팀')))
+        $list = Invoke-Feedback 1 ($listCommand + @('-Allow', '설문|진행팀'))
+        Assert-True $list.json.stale '허용 종류를 되돌린 목록이 바뀐 보관본을 놓쳤습니다.'
+        Assert-Equal $list.json.files.Count 1 '허용 종류 변경으로 승인 범위가 넓어졌습니다.'
+        Assert-NoPrivateOutput $list @($changed, $unreviewed)
+        Assert-Equal ([IO.File]::ReadAllText($copyA, $utf8)) "주제,의견`n안내,$changed" '바뀐 보관본을 임의로 수정했습니다.'
+
+        $manualCommand = @('-Action', 'manual') + $activeManual
+        $cellCommand = @('-Action', 'cell', '-Cell', 'B2') + $activeManual
+        $aTab = Invoke-Feedback 0 ($manualCommand + @('-Tab', '첫 탭', '-From', $a))
+        [void](Invoke-Feedback 0 ($manualCommand + @('-Tab', '둘째 탭', '-From', $b)))
+        Assert-Equal (Invoke-Feedback 0 ($cellCommand + @('-Tab', '첫 탭'))).json.value $first '다른 탭과 합치면서 첫 탭이 사라졌습니다.'
+        $manualOriginals = [IO.Path]::Combine($work, $aTab.json.reviewed_root, '원본')
+        $aManualCopy = Join-Path $manualOriginals '첫 탭.csv'
+        [void](Write-Sample $aManualCopy "주제,의견`n안내,$changed")
+        [void](Write-Sample (Join-Path $manualOriginals '미확인 탭.csv') "주제,의견`n안내,$unreviewed")
+        [void](Assert-CleanFailure 'reviewed_input_changed' ($cellCommand + @('-Tab', '첫 탭')))
+        [void](Assert-CleanFailure 'reviewed_file_required' ($manualCommand + @('-From', $inbox)))
+        $merged = Invoke-Feedback 1 ($manualCommand + @('-Tab', '둘째 탭', '-From', $b))
+        Assert-NoPrivateOutput $merged @($changed, $unreviewed)
+        [void](Assert-CleanFailure 'manual_copy_missing' ($cellCommand + @('-Tab', '첫 탭')))
+        [void](Assert-CleanFailure 'manual_copy_missing' ($cellCommand + @('-Tab', '미확인 탭')))
+        Assert-Equal (Invoke-Feedback 0 ($cellCommand + @('-Tab', '둘째 탭'))).json.value $second '정상 확인 탭을 읽지 못했습니다.'
+    }
+
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
 }
 if ($failed.Count) { throw "피드백 시험 실패 ($($failed.Count)개) — $($failed -join ', ')" }
-Write-Host '피드백 준비 시험 F1~F44 모두 통과.'
+Write-Host '피드백 준비 시험 F1~F46 모두 통과.'

@@ -11,7 +11,8 @@
     [string]$Tab,
     [string]$Cell,
     [string]$HeaderHas,
-    [string]$Allow
+    [string]$Allow,
+    [switch]$ReviewedOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,6 +63,7 @@ $script:SkipMessages = @{
     csv_broken = '표의 따옴표가 맞지 않습니다. CSV로 다시 저장해 주세요.'
     no_header = '표에서 머리글을 찾지 못했습니다. 머리글을 확인해 주세요.'
     empty = '파일이 비어 있습니다. 내용이 있는 파일을 주세요.'
+    reviewed_input_changed = '확인해 둔 파일이 없거나 내용이 달라졌습니다. 담당자가 확인한 사본을 다시 받아 주세요.'
 }
 $script:Failure = $null
 $script:Conflicts = [Collections.Generic.List[object]]::new()
@@ -136,6 +138,15 @@ function Read-FeedbackJson([string]$Path) {
     $json = [IO.File]::ReadAllText($Path, $script:Utf8)
     if ($script:JsonDateKind) { return ConvertFrom-Json -InputObject $json -DateKind String }
     return ConvertFrom-Json -InputObject $json
+}
+
+function Read-FeedbackRegistry([string]$OriginalRoot) {
+    $registry = Read-FeedbackJson ([IO.Path]::Combine($OriginalRoot, '_기록.json'))
+    if ($ReviewedOnly -and $null -ne $registry -and
+        -not [string]::Equals($registry.reviewed_scope, (Get-RelativeFilePath $OriginalRoot), $script:PathComparison)) {
+        Stop-Feedback 'reviewed_record_invalid' '이 작업의 확인 기록과 맞지 않습니다. 담당자가 확인한 사본의 보관 위치를 확인해 주세요.'
+    }
+    return $registry
 }
 
 function Write-FeedbackFile([string]$Path, [string]$Text) {
@@ -255,7 +266,7 @@ function Read-FeedbackTable([string]$Text, [char]$Delimiter, $FindHeader) {
     return @{ rows = $rows; width = $width; header = $header; needle = $needle; vertical = $vertical }
 }
 
-function Read-FeedbackInput([string]$Path, $FindHeader, [switch]$ManualOnly) {
+function Read-FeedbackInput([string]$Path, $FindHeader, [switch]$ManualOnly, [string]$ExpectedHash) {
     if (Test-LinkedPath $Path) { return @{ reason = 'link_refused' } }
     $extension = [IO.Path]::GetExtension($Path).ToLowerInvariant()
     $isTable = [Array]::IndexOf(@('.csv', '.tsv'), $extension) -ge 0
@@ -270,11 +281,15 @@ function Read-FeedbackInput([string]$Path, $FindHeader, [switch]$ManualOnly) {
         $bytes = $reader.ReadBytes([int]$stream.Length)
     } finally { $stream.Dispose() }
 
+    $hash = Get-BytesHash $bytes
+    if ($ExpectedHash -and -not $ExpectedHash.Equals($hash, $script:Ordinal)) {
+        return @{ reason = 'reviewed_input_changed' }
+    }
     $decoded = Get-FeedbackText $bytes
     if ($decoded.reason) { return $decoded }
     if ([string]::IsNullOrWhiteSpace($decoded.text)) { return @{ reason = 'empty' } }
     $data = @{
-        bytes = $bytes; hash = Get-BytesHash $bytes; encoding = $decoded.encoding; length = 0
+        bytes = $bytes; hash = $hash; encoding = $decoded.encoding; length = 0
     }
     if ($isTable) {
         $delimiter = if ($extension.Equals('.csv', $script:Ordinal)) { [char]44 } else { [char]9 }
@@ -712,6 +727,19 @@ function Add-Skipped([string]$Source, [string]$Reason) {
     $script:Skipped.Add([ordered]@{ source = $label; reason = $Reason; message = $message })
 }
 
+function Assert-ReviewedSource([string]$Path) {
+    # 다른 업무 폴더를 가리킬 때도 프로그램의 보관 자리에서 직접 받지 않는다.
+    $normalized = $Path.Replace([IO.Path]::DirectorySeparatorChar, [char]47).Normalize([Text.NormalizationForm]::FormC)
+    $stored = '/지식/(?:행사/[^/]+/피드백|매뉴얼/[^/]+)/(?:원본|정리용|확인자료)(?:/|\z)'
+    $index = '/지식/(?:행사/[^/]+/피드백|매뉴얼/[^/]+)/(?:자료목록\.(?:md|json)|읽은때\.json)\z'
+    if ($normalized -match $stored -or $normalized -match $index) {
+        Stop-Feedback 'reviewed_source_required' '보관된 원본이나 정리용 파일은 다시 받지 않습니다. 담당자가 확인한 별도 사본을 알려 주세요.'
+    }
+    if ([IO.Directory]::Exists($Path)) {
+        Stop-Feedback 'reviewed_file_required' '담당자가 확인한 파일의 경로를 하나씩 알려 주세요.'
+    }
+}
+
 function Assert-IncomingFolders {
     if (-not $From) { return }
     $profile = [Environment]::GetFolderPath('UserProfile')
@@ -741,9 +769,10 @@ function Get-IncomingPaths([string]$DefaultFolder) {
     $items = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
     $locations = @()
     if ($From) { $locations = @($From.Split('|') | Where-Object { $_ }) }
-    elseif ($DefaultFolder) { $locations = @($DefaultFolder) }
+    elseif ($DefaultFolder -and -not $ReviewedOnly) { $locations = @($DefaultFolder) }
     foreach ($location in $locations) {
         $full = Get-FullFilePath $location
+        if ($ReviewedOnly) { Assert-ReviewedSource $full }
         if (Test-LinkedPath $full) { $paths = @($full) }
         elseif ([IO.Directory]::Exists($full)) { $paths = [IO.Directory]::GetFileSystemEntries($full) }
         elseif ([IO.File]::Exists($full)) { $paths = @($full) }
@@ -817,6 +846,34 @@ function Get-OriginalEntries($Inventory, $Registry, $NextNumbers) {
     return ,$entries
 }
 
+function Test-ReviewedOriginal([string]$Path, [string]$ExpectedHash) {
+    if ($ExpectedHash -cnotmatch '\A[0-9a-f]{64}\z' -or (Test-LinkedPath $Path) -or
+        -not [IO.File]::Exists($Path) -or [IO.FileInfo]::new($Path).Length -gt 10MB) { return $false }
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    return $ExpectedHash.Equals($hash, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-ReviewedFeedbackEntries($Registry, [string]$OriginalRoot) {
+    $entries = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($item in $Registry.files) {
+        if ($item.reviewed_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+            [Array]::IndexOf($script:Kinds, $item.kind) -lt 0 -or
+            -not (Test-SafeName $item.name) -or -not (Test-SafeName $item.source)) { continue }
+        $leaf = $item.name + '__' + $item.source
+        $path = [IO.Path]::Combine($OriginalRoot, $item.kind, $leaf)
+        $hash = $null
+        if ((Test-AllowedKind $item.kind) -and (Test-ReviewedOriginal $path $item.reviewed_sha256)) {
+            $hash = $item.reviewed_sha256
+        }
+        $entries.Add($item.name, @{
+            name = $item.name; kind = $item.kind; source = $item.source; number = $item.number
+            path = $path; header_has = $item.header_has; hash = $hash; managed = $true
+            reviewed_sha256 = $item.reviewed_sha256
+        })
+    }
+    return ,$entries
+}
+
 function Get-PrepPlan($Incoming, $Entries, $NextNumbers, [string]$OriginalRoot) {
     $changes = [Collections.Generic.List[object]]::new()
     $added = [Collections.Generic.List[object]]::new()
@@ -845,7 +902,10 @@ function Get-PrepPlan($Incoming, $Entries, $NextNumbers, [string]$OriginalRoot) 
         $old = $sameNames[$key]
         if ($old -and $OnSameName.Equals('ask', $script:Ordinal)) {
             $oldLength = $old.length
-            if ($old.managed) { $oldLength = (Read-FeedbackInput $old.path $old.header_has).length }
+            if ($old.managed) {
+                if ($ReviewedOnly) { $oldLength = (Get-VerifiedInput $old).length }
+                else { $oldLength = (Read-FeedbackInput $old.path $old.header_has).length }
+            }
             $script:Conflicts.Add([ordered]@{
                 name = $old.name; old_rows = $oldLength; new_rows = $data.length
             })
@@ -857,7 +917,7 @@ function Get-PrepPlan($Incoming, $Entries, $NextNumbers, [string]$OriginalRoot) 
             $name = $old.name
             $number = $old.number
             $archive = $old.destination
-            if ($old.managed) { $archive = $old.path }
+            if ($old.managed -and (-not $ReviewedOnly -or (Test-FeedbackItem $old.path))) { $archive = $old.path }
             if ($old.hash) { [void]$activeHashes.Remove($old.hash) }
             $result = 'replaced'
         } else {
@@ -1059,7 +1119,13 @@ function Get-UnchangedListTime([string]$FeedbackRoot, [string]$RegistryPath, [st
 }
 
 function Get-VerifiedInput($Entry, [switch]$ManualOnly) {
-    $inputData = Read-FeedbackInput $Entry.path $Entry.header_has -ManualOnly:$ManualOnly
+    $expectedHash = $null
+    if ($ReviewedOnly -and ($Entry.managed -or $Entry.old)) {
+        if (-not [IO.File]::Exists($Entry.path)) { return @{ reason = 'reviewed_input_changed' } }
+        return Read-FeedbackInput $Entry.path $Entry.header_has -ManualOnly:$ManualOnly -ExpectedHash $Entry.reviewed_sha256
+    }
+    if ($ReviewedOnly) { $expectedHash = $Entry.hash }
+    $inputData = Read-FeedbackInput $Entry.path $Entry.header_has -ManualOnly:$ManualOnly -ExpectedHash $expectedHash
     if ($Entry.hash -and ($inputData.reason -or -not $Entry.hash.Equals($inputData.hash, $script:Ordinal))) {
         throw [IO.IOException]::new('changed_input')
     }
@@ -1186,7 +1252,7 @@ function Test-FeedbackCopy($File, [string]$CopyRoot) {
 }
 
 function Get-FeedbackList([string]$FeedbackRoot, [string]$OriginalRoot) {
-    $registry = Read-FeedbackJson ([IO.Path]::Combine($OriginalRoot, '_기록.json'))
+    $registry = Read-FeedbackRegistry $OriginalRoot
     $allowedKinds = Get-AllowedKinds $registry
     # 허용 종류가 달라진 경우에만 기존 원본으로 다시 준비한다. 받은 자리의 새 파일은 건드리지 않는다.
     if ($script:Supplied.ContainsKey('Allow') -and [IO.Directory]::Exists($OriginalRoot)) {
@@ -1194,20 +1260,35 @@ function Get-FeedbackList([string]$FeedbackRoot, [string]$OriginalRoot) {
         if ($null -eq $saved) { $saved = $script:Kinds }
         if (-not [string]::Equals(($saved -join '|'), ($allowedKinds -join '|'), $script:Ordinal)) {
             [void](Invoke-FeedbackPrep $FeedbackRoot $OriginalRoot $false -RefreshList)
+            if ($ReviewedOnly) { $registry = Read-FeedbackRegistry $OriginalRoot }
         }
     }
     $script:AllowedKinds = $allowedKinds
     $manifest = Read-FeedbackJson ([IO.Path]::Combine($FeedbackRoot, '자료목록.json'))
     $copyRoot = [IO.Path]::Combine($FeedbackRoot, '정리용')
-    $inventory = Get-OriginalInventory $OriginalRoot
+    $inventory = $null
+    $reviewedEntries = $null
+    if ($ReviewedOnly) { $reviewedEntries = Get-ReviewedFeedbackEntries $registry $OriginalRoot }
+    else { $inventory = Get-OriginalInventory $OriginalRoot }
     $expected = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     $stale = $inventory.unexpected
     $files = @(foreach ($file in $manifest.files) {
-        if (-not (Test-AllowedKind $file.kind)) { $stale = $true; continue }
+        if (-not (Test-AllowedKind $file.kind) -or -not (Test-SafeName $file.name)) { $stale = $true; continue }
+        if ($ReviewedOnly) {
+            $entry = $reviewedEntries[$file.name]
+            if (-not $entry.hash -or $entry.kind -cne $file.kind -or $entry.hash -cne $file.sha256) {
+                $stale = $true
+                continue
+            }
+        }
         if (-not (Test-FeedbackCopy $file $copyRoot)) { $stale = $true; continue }
-        $expected.Add($file.name, $file)
+        if ($ReviewedOnly) { [void]$reviewedEntries.Remove($file.name) }
+        else { $expected.Add($file.name, $file) }
         $file
     })
+    foreach ($entry in $reviewedEntries.Values) {
+        if (Test-AllowedKind $entry.kind) { $stale = $true }
+    }
     foreach ($path in $inventory.paths) {
         $kindName = [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($path))
         if (-not (Test-AllowedKind $kindName)) { continue }
@@ -1244,7 +1325,7 @@ function Invoke-FeedbackPrep([string]$FeedbackRoot, [string]$OriginalRoot, [bool
     $incoming = @()
     if (-not $RefreshList) { $incoming = Get-IncomingPaths $FeedbackRoot }
     $registryPath = [IO.Path]::Combine($OriginalRoot, '_기록.json')
-    $registry = Read-FeedbackJson $registryPath
+    $registry = Read-FeedbackRegistry $OriginalRoot
     $script:AllowedKinds = Get-AllowedKinds $registry
     $settings = Get-ColumnSettings $registry
 
@@ -1253,25 +1334,30 @@ function Invoke-FeedbackPrep([string]$FeedbackRoot, [string]$OriginalRoot, [bool
         $saved = if ($registry.next_numbers) { $registry.next_numbers.$kindName } else { 1 }
         $next[$kindName] = [Math]::Max(1, [int]$saved)
     }
-    $inventory = Get-OriginalInventory $OriginalRoot
-    $entries = Get-OriginalEntries $inventory $registry $next
+    $inventory = $null
+    if ($ReviewedOnly) { $entries = Get-ReviewedFeedbackEntries $registry $OriginalRoot }
+    else {
+        $inventory = Get-OriginalInventory $OriginalRoot
+        $entries = Get-OriginalEntries $inventory $registry $next
+    }
     $pathComparer = if ([IO.Path]::DirectorySeparatorChar -eq [char]92) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
     $knownPaths = [Collections.Generic.HashSet[string]]::new($pathComparer)
     foreach ($entry in $entries.Values) { [void]$knownPaths.Add($entry.path) }
     $allIncoming = @(foreach ($file in $incoming) {
         $parent = [IO.Path]::GetDirectoryName($file.path)
         $actualKind = [IO.Path]::GetFileName($parent)
-        $inOriginal = $OriginalRoot.Equals([IO.Path]::GetDirectoryName($parent), $script:PathComparison) -and
+        $inOriginal = -not $ReviewedOnly -and
+            $OriginalRoot.Equals([IO.Path]::GetDirectoryName($parent), $script:PathComparison) -and
             [Array]::IndexOf($script:Kinds, $actualKind) -ge 0
         $file.kind = if ($inOriginal) { $actualKind } else { $Kind }
         if (-not $file.kind) { Stop-Feedback 'kind_needed' '자료가 설문, 소감문, 진행팀, 회의록, 기타 중 무엇인지 정해 주세요.' }
         [void]$knownPaths.Add($file.path)
         if (-not (Test-AllowedKind $file.kind)) { continue }
-        $file.move = $inOriginal -or $FeedbackRoot.Equals($parent, $script:PathComparison)
+        $file.move = -not $ReviewedOnly -and ($inOriginal -or $FeedbackRoot.Equals($parent, $script:PathComparison))
         $file.header_has = $script:RequestedHeader
         $file
     })
-    if (-not $RefreshList) {
+    if (-not $RefreshList -and -not $ReviewedOnly) {
         $allIncoming += @(foreach ($path in $inventory.paths) {
             $kindName = [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($path))
             if ($knownPaths.Contains($path) -or -not (Test-AllowedKind $kindName)) { continue }
@@ -1295,7 +1381,7 @@ function Invoke-FeedbackPrep([string]$FeedbackRoot, [string]$OriginalRoot, [bool
     $staffFiles = @{}
     $files = @(foreach ($entry in $entries.Values) {
         if (-not (Test-AllowedKind $entry.kind)) { continue }
-        if ($entry.managed) { $data = Read-FeedbackInput $entry.path $entry.header_has }
+        if ($entry.managed -and -not $ReviewedOnly) { $data = Read-FeedbackInput $entry.path $entry.header_has }
         else { $data = Get-VerifiedInput $entry }
         if ($data.reason) { Add-Skipped $entry.source $data.reason; continue }
         $extension = if ($data.table) { '.md' } else { '.txt' }
@@ -1309,8 +1395,18 @@ function Invoke-FeedbackPrep([string]$FeedbackRoot, [string]$OriginalRoot, [bool
     $registry = [ordered]@{
         drop_columns = $settings.drop_columns; keep_columns = $settings.keep_columns; next_numbers = $next
         allowed_kinds = $script:AllowedKinds
-        files = @(foreach ($entry in $entries.Values) { [ordered]@{ name = $entry.name; header_has = $entry.header_has } })
+        files = @(foreach ($entry in $entries.Values) {
+            $record = [ordered]@{ name = $entry.name; header_has = $entry.header_has }
+            if ($ReviewedOnly) {
+                $record.kind = $entry.kind
+                $record.source = $entry.source
+                $record.number = $entry.number
+                $record.reviewed_sha256 = if ($entry.managed) { $entry.reviewed_sha256 } else { $entry.hash }
+            }
+            $record
+        })
     }
+    if ($ReviewedOnly) { $registry.reviewed_scope = Get-RelativeFilePath $OriginalRoot }
     $stageRegistry = [IO.Path]::Combine($script:Stage, '_기록.json')
     $stageJson = [IO.Path]::Combine($script:Stage, '자료목록.json')
     $stageMd = [IO.Path]::Combine($script:Stage, '자료목록.md')
@@ -1354,20 +1450,24 @@ function Invoke-FeedbackManual([string]$ManualRoot, [string]$OriginalRoot) {
     }
     $registryPath = [IO.Path]::Combine($OriginalRoot, '_기록.json')
     $timestampsPath = [IO.Path]::Combine($ManualRoot, '읽은때.json')
-    $registry = Read-FeedbackJson $registryPath
+    $registry = Read-FeedbackRegistry $OriginalRoot
     $settings = Get-ColumnSettings $registry
     $headers = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     foreach ($item in $registry.files) { $headers[$item.name] = $item.header_has }
     $tabs = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
     $copyRoot = [IO.Path]::Combine($ManualRoot, '정리용')
-    $previous = Read-FeedbackJson $timestampsPath
-    foreach ($tabInfo in $previous.tabs) {
-        if (-not (Test-SafeName $tabInfo.tab)) { throw [IO.IOException]::new('invalid_tab') }
-        if ($tabs.ContainsKey($tabInfo.tab) -and $tabs[$tabInfo.tab].copied_at -ge $tabInfo.copied_at) { continue }
-        $tabs[$tabInfo.tab] = @{
-            name = $tabInfo.tab; kind = '매뉴얼'; source = $tabInfo.tab + '.csv'; header_has = $headers[$tabInfo.tab]
-            path = [IO.Path]::Combine($OriginalRoot, $tabInfo.tab + '.csv'); old = $true
+    $previousTabs = if ($ReviewedOnly) { $registry.files }
+    else { (Read-FeedbackJson $timestampsPath).tabs }
+    foreach ($tabInfo in $previousTabs) {
+        if ($ReviewedOnly -and $tabInfo.reviewed_sha256 -cnotmatch '\A[0-9a-f]{64}\z') { continue }
+        $name = if ($ReviewedOnly) { $tabInfo.name } else { $tabInfo.tab }
+        if (-not (Test-SafeName $name)) { throw [IO.IOException]::new('invalid_tab') }
+        if ($tabs.ContainsKey($name) -and $tabs[$name].copied_at -ge $tabInfo.copied_at) { continue }
+        $tabs[$name] = @{
+            name = $name; kind = '매뉴얼'; source = $name + '.csv'; header_has = $headers[$name]
+            path = [IO.Path]::Combine($OriginalRoot, $name + '.csv'); old = $true
             copied_at = $tabInfo.copied_at; source_modified = $tabInfo.source_modified
+            reviewed_sha256 = $tabInfo.reviewed_sha256
         }
     }
     $changes = [Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1417,8 +1517,17 @@ function Invoke-FeedbackManual([string]$ManualRoot, [string]$OriginalRoot) {
     })
     $registry = [ordered]@{
         drop_columns = $settings.drop_columns; keep_columns = $settings.keep_columns
-        files = @(foreach ($entry in $tabs.Values) { [ordered]@{ name = $entry.name; header_has = $entry.header_has } })
+        files = @(foreach ($entry in $tabs.Values) {
+            $record = [ordered]@{ name = $entry.name; header_has = $entry.header_has }
+            if ($ReviewedOnly) {
+                $record.copied_at = $entry.copied_at
+                $record.source_modified = $entry.source_modified
+                $record.reviewed_sha256 = if ($entry.old) { $entry.reviewed_sha256 } else { $entry.hash }
+            }
+            $record
+        })
     }
+    if ($ReviewedOnly) { $registry.reviewed_scope = Get-RelativeFilePath $OriginalRoot }
     $stageRegistry = [IO.Path]::Combine($script:Stage, '_기록.json')
     $stageTimes = [IO.Path]::Combine($script:Stage, '읽은때.json')
     Write-FeedbackFile $stageRegistry ((Get-Utf8Json $registry) + "`n")
@@ -1434,7 +1543,7 @@ function Invoke-FeedbackManual([string]$ManualRoot, [string]$OriginalRoot) {
     return $result
 }
 
-function Get-ManualCell([string]$ManualRoot) {
+function Get-ManualCell([string]$ManualRoot, [string]$OriginalRoot) {
     if (-not (Test-SafeName $Tab) -or $Cell -cnotmatch '\A[A-Za-z]+[1-9][0-9]*\z') {
         Stop-Feedback 'cell_invalid' '탭 이름과 칸 주소를 D6처럼 적어 주세요.'
     }
@@ -1444,6 +1553,14 @@ function Get-ManualCell([string]$ManualRoot) {
     if (-not $info -or -not (Test-SafeName $info.tab) -or -not $info.cell_index -or
         $info.copy_sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
         Stop-Feedback 'manual_copy_missing' '확인할 매뉴얼 사본이 없습니다. 탭 CSV를 다시 받아 정리해 주세요.'
+    }
+    if ($ReviewedOnly) {
+        $registry = Read-FeedbackRegistry $OriginalRoot
+        $approval = $registry.files | Where-Object { $_.name -ceq $info.tab } | Select-Object -First 1
+        if (-not $approval -or $approval.reviewed_sha256 -cne $info.sha256 -or
+            -not (Test-ReviewedOriginal ([IO.Path]::Combine($OriginalRoot, $info.tab + '.csv')) $approval.reviewed_sha256)) {
+            Stop-Feedback 'reviewed_input_changed' $script:SkipMessages.reviewed_input_changed
+        }
     }
     $path = [IO.Path]::Combine($ManualRoot, '정리용', $info.tab + '.md')
     if ((Test-LinkedPath $path) -or -not [IO.File]::Exists($path)) {
@@ -1484,7 +1601,6 @@ try {
     if ($Action -cin @('manual', 'cell')) {
         if (-not (Test-SafeName $Manual)) { Stop-Feedback 'manual_name_invalid' '매뉴얼 이름을 확인해 주세요.' }
         $target = [IO.Path]::Combine($script:Root, '지식', '매뉴얼', $Manual)
-        $originalRoot = [IO.Path]::Combine($target, '원본')
     } else {
         if (-not (Test-SafeName $Session) -or $Session -cnotmatch '\A[0-9]{4}-[0-9]{2}_.+_.+\z') {
             Stop-Feedback 'session_name_invalid' '회차 폴더 이름은 「2027-01_○○캠프_15차」처럼 적어 주세요.'
@@ -1495,11 +1611,12 @@ try {
             Stop-Feedback 'session_missing' '이 회차 폴더를 찾지 못했습니다.'
         }
         $target = [IO.Path]::Combine($sessionRoot, '피드백')
-        $originalRoot = [IO.Path]::Combine($target, '원본')
     }
+    if ($ReviewedOnly) { $target = [IO.Path]::Combine($target, '확인자료') }
+    $originalRoot = [IO.Path]::Combine($target, '원본')
     Assert-LocalPath $originalRoot
     if ($Action -cin @('prep', 'manual')) {
-        Assert-IncomingFolders
+        if (-not $ReviewedOnly) { Assert-IncomingFolders }
         Add-FeedbackDirectory $originalRoot
     }
     if ([IO.Directory]::Exists($originalRoot)) {
@@ -1514,7 +1631,7 @@ try {
     if ($Action -eq 'list') { $payload = Get-FeedbackList $target $originalRoot }
     elseif ($Action -eq 'prep') { $payload = Invoke-FeedbackPrep $target $originalRoot $createdSession }
     elseif ($Action -eq 'manual') { $payload = Invoke-FeedbackManual $target $originalRoot }
-    else { $payload = Get-ManualCell $target }
+    else { $payload = Get-ManualCell $target $originalRoot }
     $exitCode = if ($script:Skipped.Count) { 1 } else { 0 }
 } catch {
     if ($script:JournalActive) {
@@ -1546,6 +1663,10 @@ $message = '자료를 정리했습니다.'
 if ($exitCode -eq 1) { $message = '읽을 수 있는 자료를 정리했습니다. 못 읽은 파일과 할 일을 확인해 주세요.' }
 elseif ($exitCode -eq 2) { $message = $script:Failure.message }
 $result = [ordered]@{ ok = $exitCode -lt 2; action = $Action; error = $script:Failure.code; message = $message }
+if ($ReviewedOnly) {
+    $result.reviewed_only = $true
+    if ($target) { $result.reviewed_root = Get-RelativeFilePath $target }
+}
 if ($exitCode -lt 2) {
     foreach ($key in $payload.Keys) { $result[$key] = $payload[$key] }
 }

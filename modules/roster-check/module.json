@@ -2,7 +2,7 @@
   "id": "roster-check",
   "name": "명단·엑셀 대조와 변경 영향 목록",
   "summary": "명단과 조편성·자리배치·명찰·상담표를 대조하고, 참가자 변경 한 건이 어디를 고쳐야 하는지 목록으로 만듭니다.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "requires": ["work-folder"],
   "needs": ["Claude 앱 Code 화면", "윈도우 PowerShell(윈도우에 기본 포함)", "대조할 파일(xlsx, csv, pptx, docx, hwpx 등)"],
   "skills": ["staff-roster-check"],

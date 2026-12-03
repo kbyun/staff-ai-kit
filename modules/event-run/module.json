@@ -2,7 +2,7 @@
   "id": "event-run",
   "name": "반복 행사 운영",
   "summary": "캠프·연수의 회차 체크리스트와 D-날짜 일정, 사후설문·소감문·진행팀 피드백 정리와 개선 항목, 부서 전달 초안, 매뉴얼 고칠 곳 제안, 업무 메모의 실행관리 반영 제안을 돕습니다.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "requires": ["work-folder"],
   "needs": ["Claude 앱 Code 화면", "Windows PowerShell 5.1"],
   "skills": ["staff-event-prep", "staff-event-review", "staff-tracker-sync"],
