@@ -33,8 +33,11 @@ function Get-KakaoUiaRoom {
     param($Room)
     $global:SafetyWindowCalls++
     $edit = [pscustomobject]@{ Current = [pscustomobject]@{ ControlType = [Windows.Automation.ControlType]::Edit } }
-    $button = [pscustomobject]@{ Current = [pscustomobject]@{ ControlType = [Windows.Automation.ControlType]::Button; Name = '전송' } }
+    $button = [pscustomobject]@{ Current = [pscustomobject]@{ ControlType = [Windows.Automation.ControlType]::Button; Name = '전송'; IsEnabled = $true } }
     $button | Add-Member ScriptMethod GetCurrentPattern { param($Pattern) return $global:SafetySend }
+    if ($global:SafetyMutation -ceq 'type_while_checking_button') {
+        $button.Current | Add-Member ScriptProperty Name { $global:SafetyInput.Current.Value = '직원이 새로 쓰는 글'; '전송' } -Force
+    }
     [pscustomobject]@{ room = $Room; members = 2; handle = 1; elements = @($edit, $button) }
 }
 function Get-KakaoUiaValuePattern { param($Element) return $global:SafetyInput }
@@ -85,6 +88,10 @@ switch ($global:SafetyMutation) {
     'batch' { $argsForCore.BatchId = [Guid]::NewGuid().ToString('N') }
     'id' { $argsForCore.ReservationId = [Guid]::NewGuid().ToString('N') }
     'missing' { [IO.File]::Delete($file) }
+    'reused_pid' {
+        $global:SafetyPermit.gate_started_at = [DateTimeOffset]::UtcNow.ToString('o')
+        Write-KakaoAtomic $file (ConvertTo-Json -InputObject $global:SafetyPermit -Depth 8 -Compress)
+    }
     'damaged' { Write-KakaoAtomic $file '{' }
     'expired' {
         $global:SafetyPermit.created_at = [DateTimeOffset]::UtcNow.AddMinutes(-3).ToString('o')
@@ -183,7 +190,7 @@ $receipt
     Assert-Safety $global:SafetyInput.Writes 0 '직원 입력창 쓰기 없음'
     Assert-Safety $global:SafetyInput.Current.Value '직원이 쓰던 글' '직원이 쓰던 입력 보존'
 
-    foreach ($mutation in @('room', 'members', 'text', 'batch', 'id', 'missing', 'damaged', 'expired', 'long_expiry', 'gap')) {
+    foreach ($mutation in @('room', 'members', 'text', 'batch', 'id', 'missing', 'damaged', 'expired', 'long_expiry', 'gap', 'reused_pid')) {
         $case = New-SafetyCase
         $global:SafetyMutation = $mutation
         $result = Invoke-SafetyGuard $case
@@ -193,6 +200,13 @@ $receipt
         Assert-Safety $global:SafetyInput.Writes 0 "$mutation 예약 거부 시 입력 없음"
         Assert-Safety ([IO.File]::Exists($global:SafetyPermitPath)) $false "$mutation 미사용 예약 회수"
     }
+    $case = New-SafetyCase
+    $global:SafetyMutation = 'type_while_checking_button'
+    Assert-Safety (Invoke-SafetyGuard $case).result 'send_unconfirmed' '버튼 확인 중 직원이 입력하면 전송 중단'
+    Assert-Safety $global:SafetyInput.Current.Value '직원이 새로 쓰는 글' 'SetValue 직전 새로 쓴 글 보존'
+    Assert-Safety $global:SafetyInput.Writes 0 '직원 글 덮어쓰기 없음'
+    Assert-Safety $global:SafetyInvokes 0 '전송 버튼 호출 없음'
+
     foreach ($id in @('uia', 'fake')) {
         $case = New-SafetyCase $id
         $global:SafetyMutation = 'replay'

@@ -8,6 +8,7 @@ param(
     [switch]$Org,
     [string]$Session,
     [string]$Work,
+    [string]$BaseDate,
     [string]$Only,
     [string]$Change,
     [string]$Values,
@@ -117,6 +118,9 @@ function Save-NoticeSource {
         }
         $text = $blocks -join "`n=====`n"
     }
+    if ($script:NoticePrivateShape.IsMatch($text)) {
+        Stop-Notice 'source_private_shape' '원본에 연락처나 주민번호처럼 보이는 내용이 있습니다. 해당 글자를 지운 원본을 등록해 주세요.'
+    }
     $sha = Get-NoticeTextHash $text
     $base = "지식/공지/원본/$Bundle"
     $parent = Resolve-NoticePath $base
@@ -157,10 +161,18 @@ function New-NoticeSession {
     })
     $previous = $null
     $original = $null
+    $before = ConvertTo-NoticeDate $BaseDate
+    if ($BaseDate -and $null -eq $before) {
+        Stop-Notice 'session_invalid' '이번 회차의 기준 날짜를 연도-월-일로 알려 주세요.'
+    }
     foreach ($location in $locations) {
+        if ($null -eq $before) { break }
         $definition = Read-NoticeBundleDefinition $location ([Collections.Generic.List[object]]::new())
-        if ($null -eq $original) { $original = $definition.data.source_values }
-        $candidate = Find-NoticePrevious $Work $definition.data.base_date ([datetime]::MaxValue) $Session
+        $sourceDate = ConvertTo-NoticeDate (Get-NoticeField $definition.data.source_values $definition.data.base_date)
+        if ($null -ne $sourceDate -and $sourceDate -lt $before -and ($null -eq $original -or $sourceDate -gt $original.date)) {
+            $original = @{ date = $sourceDate; values = $definition.data.source_values }
+        }
+        $candidate = Find-NoticePrevious $Work $definition.data.base_date $before $Session
         if ($candidate -and (-not $previous -or $candidate.date -gt $previous.date)) { $previous = $candidate }
     }
     $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
@@ -174,7 +186,7 @@ function New-NoticeSession {
         throw
     }
     if ($previous) { $previous = [ordered]@{ id = $previous.id; values = $previous.values } }
-    elseif ($original) { $previous = [ordered]@{ id = $null; values = $original } }
+    elseif ($original) { $previous = [ordered]@{ id = $null; values = $original.values } }
     return [ordered]@{ path = $relative; blanks = $blanks; previous = $previous }
 }
 
@@ -182,6 +194,7 @@ function Get-NoticeBundleRef {
     param($BundleData)
     return [ordered]@{
         id = $BundleData.location.id; place = $BundleData.location.place; source_sha256 = $BundleData.definition.data.source_sha256
+        bundle_sha256 = $BundleData.sha256
     }
 }
 
@@ -209,42 +222,67 @@ function New-NoticeDraftItem {
 function Save-NoticeDrafts {
     param($Drafts, $DraftItems, [string]$Parent, [string]$BaseId)
     $parentPath = Resolve-NoticePath $Parent @('결과')
-    $null = [IO.Directory]::CreateDirectory($parentPath)
-    $stage = Join-Path $parentPath ('.notice-' + [Guid]::NewGuid().ToString('N'))
-    $null = [IO.Directory]::CreateDirectory($stage)
-    try {
-        foreach ($draft in $DraftItems) {
-            [IO.File]::WriteAllText((Join-Path $stage $draft.item.file), ($draft.text + "`n"), $script:NoticeUtf8)
-        }
+    return (Invoke-NoticeLocked $parentPath {
         $Drafts.items = @($DraftItems | ForEach-Object { $_.item })
         $suffix = 1
-        while ($true) {
+        do {
             $id = if ($suffix -eq 1) { $BaseId } else { "$BaseId-$suffix" }
-            $Drafts.id = $id
             $relative = "$Parent/$id"
             $path = Resolve-NoticePath $relative @('결과')
-            if (-not [IO.Directory]::Exists($path)) {
-                Write-NoticeJson (Join-Path $stage '초안묶음.json') $Drafts
-                try {
-                    [IO.Directory]::Move($stage, $path)
-                    return $relative
-                } catch [IO.IOException] {
-                    if (-not [IO.Directory]::Exists($path)) { throw }
+            $suffix++
+        } while ([IO.Directory]::Exists($path))
+        if ([IO.File]::Exists($path)) {
+            Stop-Notice 'path_invalid' '초안 묶음을 저장할 자리에 같은 이름의 파일이 있습니다.'
+        }
+        $Drafts.id = $id
+        $snapshots = @{}
+        foreach ($draft in $DraftItems) {
+            $bytes = $script:NoticeUtf8.GetBytes($draft.text + "`n")
+            $snapshots[[int]$draft.item.no] = $bytes
+        }
+        $result = Get-NoticeCheck $relative -Pending @{ data = $Drafts; bytes = $snapshots }
+
+        $existingParent = $parentPath
+        while (-not [IO.Directory]::Exists($existingParent)) { $existingParent = [IO.Path]::GetDirectoryName($existingParent) }
+        $stage = Join-Path $existingParent ('.notice-' + [Guid]::NewGuid().ToString('N'))
+        $published = $false
+        try {
+            $null = [IO.Directory]::CreateDirectory($stage)
+            foreach ($draft in $DraftItems) {
+                [IO.File]::WriteAllBytes((Join-Path $stage $draft.item.file), $snapshots[[int]$draft.item.no])
+            }
+            Write-NoticeJson (Join-Path $stage '초안묶음.json') $Drafts
+            Write-NoticeCheck $result -Stage $stage
+            $null = [IO.Directory]::CreateDirectory($parentPath)
+            [IO.Directory]::Move($stage, $path)
+            $published = $true
+            return $result
+        } finally {
+            if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
+            if (-not $published) {
+                $unused = $parentPath
+                while ($unused -cne $existingParent) {
+                    try { [IO.Directory]::Delete($unused) } catch [IO.IOException] { }
+                    $unused = [IO.Path]::GetDirectoryName($unused)
                 }
             }
-            $suffix++
         }
-    } finally {
-        if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
-    }
+    })
 }
 
 function Merge-NoticeValues {
     param($SessionValues, $ChangeValues)
     $merged = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    $spellings = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($source in @($SessionValues, $ChangeValues)) {
         if ($null -eq $source) { continue }
-        foreach ($name in $source.PSObject.Properties.Name) { $merged[$name] = Get-NoticeField $source $name }
+        foreach ($name in $source.PSObject.Properties.Name) {
+            if ($spellings.ContainsKey($name) -and $spellings[$name] -cne $name) {
+                Stop-Notice 'blank_name_conflict' "회차 값과 변경 값에서 「$name」의 대소문자를 다르게 적었습니다. 같은 이름으로 맞춰 주세요."
+            }
+            $spellings[$name] = $name
+            $merged[$name] = Get-NoticeField $source $name
+        }
     }
     return ,$merged
 }
@@ -254,6 +292,7 @@ function New-NoticeDrafts {
     $now = [datetimeoffset]::Now
     $workName = $Work
     $sessionData = $null
+    $sessionSha = $null
     $reference = $null
     $changeValues = $null
     $baseId = $now.ToString('yyyyMMdd-HHmmss', $script:NoticeInvariant)
@@ -266,7 +305,7 @@ function New-NoticeDrafts {
         $locations = @(Get-NoticeWorkBundles $Work)
         $types = Get-NoticeWorkBlanks $locations
         if ($Session) {
-            $sessionData = Read-NoticeSession $Session $types
+            $sessionData = Read-NoticeSession $Session $types ([ref]$sessionSha)
             if ($sessionData.work -cne $Work) { Stop-Notice 'session_work_mismatch' '이 업무에 해당하는 회차를 골라 주세요.' }
         }
         if ($Values) {
@@ -313,7 +352,7 @@ function New-NoticeDrafts {
         $data = $verified.definition.data
         $workName = $data.work
         $types = Get-NoticeWorkBlanks @(Get-NoticeWorkBundles $workName)
-        $sessionData = Read-NoticeSession $Session $types
+        $sessionData = Read-NoticeSession $Session $types ([ref]$sessionSha)
         if ($sessionData.work -cne $workName) { Stop-Notice 'session_work_mismatch' '공지 묶음과 회차의 업무 이름이 다릅니다.' }
         $eligible = @($verified.messages | Where-Object { -not $_.change })
         $numbers = @($eligible.no)
@@ -327,18 +366,12 @@ function New-NoticeDrafts {
         $parent = "결과/공지/$Session"
         $reference = Get-NoticeBundleRef $verified
     }
-    # 잘못된 설정은 파일을 만들기 전에 확인한다.
-    $null = Get-NoticeRoomSettings
-    $null = Get-NoticeOptionalTargets $workName
     $drafts = [ordered]@{
         format = 'staff-notice-drafts/1'; id = ''; kind = $(if ($IsChange) { 'change' } else { 'session' })
         work = $workName; bundle = $reference; session = $sessionData.id; change = $(if ($IsChange) { $Change } else { $null })
-        change_values = $changeValues; created_at = $now.ToString('o'); items = @()
+        session_sha256 = $sessionSha; change_values = $changeValues; created_at = $now.ToString('o'); items = @()
     }
-    $relative = Save-NoticeDrafts $drafts $draftItems $parent $baseId
-    $result = Get-NoticeCheck $relative
-    Write-NoticeCheck $result
-    return $result
+    return (Save-NoticeDrafts $drafts $draftItems $parent $baseId)
 }
 
 function Get-NoticeOptionalTargets {
@@ -381,7 +414,7 @@ function Read-NoticeDrafts {
 
 function Get-NoticeEntryContext {
     param($BundleRef, $Item, $FillValues, $SessionData, $Cache, [datetime]$Today)
-    $context = @{ template = $null; data = $null; previous = $null; base = $Today; expected = $null }
+    $context = @{ template = $null; data = $null; previous = $null; base = $Today; expected = $null; expanded = $null; spans = $null }
     if ($null -eq $BundleRef -or $BundleRef.id -cnotmatch $script:NoticeId -or
         $BundleRef.place -cnotin @('지식','기관설정') -or
         -not (Test-NoticeInt $Item.template 1 99)) { return $context }
@@ -397,11 +430,15 @@ function Get-NoticeEntryContext {
         $Cache.Add($key, @{ verified = $verified; data = $data; previous = $previous; base = $base })
     }
     $cached = $Cache[$key]
-    if ($cached.verified.blocked -or $cached.data.source_sha256 -cne $BundleRef.source_sha256) { return $context }
+    if ($cached.verified.blocked -or -not $BundleRef.bundle_sha256 -or
+        $cached.verified.sha256 -cne $BundleRef.bundle_sha256 -or
+        $cached.data.source_sha256 -cne $BundleRef.source_sha256) { return $context }
     $template = $cached.verified.templates[[int]$Item.template]
     if (-not $template) { return $context }
     $context.template = $template
-    $context.expected = Get-NoticeSendText (Expand-NoticeTemplate $template.text $FillValues $template.entry.fills)
+    $context.spans = [Collections.Generic.List[object]]::new()
+    $context.expanded = Expand-NoticeTemplate $template.text $FillValues $template.entry.fills -Spans $context.spans
+    $context.expected = Get-NoticeSendText $context.expanded
     $context.data = $cached.data
     $context.previous = $cached.previous
     $context.base = $cached.base
@@ -413,12 +450,85 @@ function Get-NoticeLine {
     return (1 + [regex]::Matches($Text.Substring(0, $Index), '\n').Count)
 }
 
+function Get-NoticeSlotMatches {
+    param([string]$Text, $Context)
+    $expanded = $Context.expanded
+    foreach ($span in $Context.spans) {
+        $before = $expanded.Substring(0, $span.index)
+        $after = $expanded.Substring($span.index + $span.text.Length)
+        $prefix = ($before -split '\n')[-1]
+        $suffix = ($after -split '\n', 2)[0]
+        $shape = [regex]::Escape($span.text)
+        if ($span.fill.format -and $null -ne $span.date) {
+            $format = $span.fill.format
+            $shape = [Text.StringBuilder]::new()
+            $cursor = 0
+            foreach ($token in $script:NoticeDateTokens.Matches($format)) {
+                $null = $shape.Append([regex]::Escape($format.Substring($cursor, $token.Index - $cursor)))
+                $part = switch -CaseSensitive ($token.Value) {
+                    'yyyy' { '(?<year>\d{4})' }
+                    'yy' { '(?<shortYear>\d{2})' }
+                    { $_ -cin @('MM','M') } { '(?<month>\d{1,2})' }
+                    { $_ -cin @('dd','d') } { '(?<day>\d{1,2})' }
+                    '요일명' { '(?<weekday>[일월화수목금토])요일' }
+                    '요일' { '(?<weekday>[일월화수목금토])' }
+                }
+                $null = $shape.Append($part)
+                $cursor = $token.Index + $token.Length
+            }
+            $null = $shape.Append([regex]::Escape($format.Substring($cursor)))
+            $shape = $shape.ToString()
+        }
+        $pattern = '(?m)^' + [regex]::Escape($prefix) + '(?<slot>' + $shape + ')' + [regex]::Escape($suffix) + '$'
+        foreach ($found in [regex]::Matches($Text, $pattern)) {
+            $slot = $found.Groups['slot']
+            [pscustomobject]@{
+                index = $slot.Index; text = $slot.Value; name = $span.fill.blank
+                expected = $span.text; date = $span.date; groups = $found.Groups
+            }
+        }
+    }
+}
+
 function Get-NoticeDateFindings {
-    param([string]$Text, [datetime]$Base, [datetime]$Today, $Context, $FillValues)
+    param([string]$Text, [datetime]$Base, [datetime]$Today, $Context, $FillValues, $Slots)
     $dateValues = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $covered = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($slot in $Slots) {
+        if ($null -eq $slot.date) { continue }
+        if (-not $covered.Add("$($slot.index):$($slot.text.Length)")) { continue }
+        $groups = $slot.groups
+        $line = Get-NoticeLine $Text $slot.index
+        $year = $slot.date.Year
+        $month = $slot.date.Month
+        $day = $slot.date.Day
+        if ($groups['year'].Success) { $year = ConvertTo-NoticeDateNumber $groups['year'].Value }
+        if ($groups['shortYear'].Success -and (ConvertTo-NoticeDateNumber $groups['shortYear'].Value) -ne ($year % 100)) {
+            Get-NoticeFinding 'year_mismatch' 'block' '두 자리 연도가 기준 날짜의 연도와 다릅니다.' $slot.text $line
+        }
+        if ($groups['month'].Success) { $month = ConvertTo-NoticeDateNumber $groups['month'].Value }
+        if ($groups['day'].Success) { $day = ConvertTo-NoticeDateNumber $groups['day'].Value }
+        $date = ConvertTo-NoticeDate ('{0:0000}-{1:00}-{2:00}' -f $year, $month, $day)
+        if ($null -eq $date) {
+            Get-NoticeFinding 'bad_date' 'block' "「$($slot.text)」은 달력에 없는 날짜입니다." $slot.text $line
+            continue
+        }
+        $weekday = Format-NoticeDate $date '요일'
+        if (@($groups['weekday'].Captures | Where-Object Value -cne $weekday).Count) {
+            Get-NoticeFinding 'weekday_mismatch' 'block' "「$($slot.text)」에 적힌 요일이 달력과 다릅니다." $slot.text $line
+        }
+        if ($date.Date -lt $Today) {
+            $null = $dateValues.Add($slot.text)
+            Get-NoticeFinding 'past_date' 'block' "「$($slot.text)」은 이미 지난 날짜입니다." $slot.text $line
+        }
+    }
     foreach ($match in (Get-NoticeDateMatches $Text)) {
+        if ($covered.Contains("$($match.index):$($match.text.Length)")) { continue }
         $date = Resolve-NoticeDateMatch $match $Base
         $line = Get-NoticeLine $Text $match.index
+        if ($match.short_year -and $match.year -ne ($Base.Year % 100)) {
+            Get-NoticeFinding 'year_mismatch' 'block' '두 자리 연도가 기준 날짜의 연도와 다릅니다.' $match.text $line
+        }
         if ($null -eq $date) {
             Get-NoticeFinding 'bad_date' 'block' "「$($match.text)」은 달력에 없는 날짜입니다." $match.text $line
             continue
@@ -447,52 +557,59 @@ function Get-NoticeDateFindings {
 }
 
 function Get-NoticeStaleFindings {
-    param([string]$Text, $Context, $FillValues)
+    param([string]$Text, $Context, $FillValues, $Slots)
     if (-not $Context.template) { return }
     $oldValues = if ($Context.previous) { $Context.previous.values } else { $Context.data.source_values }
     $current = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $candidates = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $candidates = New-NoticeMap
     foreach ($fill in $Context.template.entry.fills) {
         $now = Get-NoticeField $FillValues $fill.blank
         $old = Get-NoticeField $oldValues $fill.blank
         $currentText = $now
-        if ($fill.format) {
+        $values = @(if ($fill.format) {
             $nowDate = ConvertTo-NoticeDate $now
             $oldDate = ConvertTo-NoticeDate $old
             if ($null -ne $nowDate) {
                 $currentText = Format-NoticeDate $nowDate $fill.format
-                $null = $current.Add((Format-NoticeDate $nowDate 'M월 d일'))
             } else { $currentText = '' }
             if ($null -ne $oldDate -and $oldDate -ne $nowDate) {
-                $null = $candidates.Add((Format-NoticeDate $oldDate 'M월 d일'))
+                Format-NoticeDate $oldDate 'M월 d일'
                 foreach ($entry in $Context.data.messages) {
                     foreach ($variant in $entry.fills) {
                         if ($variant.blank -ceq $fill.blank) {
-                            $null = $candidates.Add((Format-NoticeDate $oldDate $variant.format))
-                            if ($null -ne $nowDate) { $null = $current.Add((Format-NoticeDate $nowDate $variant.format)) }
+                            Format-NoticeDate $oldDate $variant.format
                         }
                     }
                 }
             }
         } elseif ($old -and -not [string]::Equals($old, $now, [StringComparison]::Ordinal)) {
-            $null = $candidates.Add($old)
-        }
+            $old
+        })
         if ($currentText -and $currentText.Length -ge 2) { $null = $current.Add($currentText) }
         if (-not [string]::Equals($fill.original, $currentText, [StringComparison]::Ordinal)) {
-            $null = $candidates.Add($fill.original)
+            $values += $fill.original
+        }
+        foreach ($value in $values) {
+            if ($value.Length -lt 2 -or $value -cmatch '^\d{1,3}\z') { continue }
+            if (-not $candidates.ContainsKey($value)) { $candidates.Add($value, [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)) }
+            $null = $candidates[$value].Add($fill.blank)
         }
     }
-    $mask = $Text.ToCharArray()
-    $orderedCurrent = Get-NoticeSorted @($current | Where-Object { $_.Length -ge 2 })
-    foreach ($value in ($orderedCurrent | Sort-Object -Property @{ Expression = { $_.Length }; Descending = $true })) {
-        foreach ($index in (Get-NoticeMatches $Text $value)) {
-            for ($length = 0; $length -lt $value.Length; $length++) { $mask[$index + $length] = [char]0 }
+    $currentRanges = @(foreach ($value in $current) {
+        foreach ($index in (Get-NoticeMatches $Text $value -Bounded)) {
+            @{ first = $index; end = ($index + $value.Length); length = $value.Length }
         }
-    }
-    $masked = [string]::new($mask)
-    foreach ($value in (Get-NoticeSorted @($candidates))) {
-        if ($value.Length -lt 2 -or $value -cmatch '^\d{1,3}\z') { continue }
-        $positions = @(Get-NoticeMatches $masked $value)
+    })
+    foreach ($value in (Get-NoticeSorted @($candidates.Keys))) {
+        $positions = @(foreach ($index in (Get-NoticeMatches $Text $value -Bounded)) {
+            $end = $index + $value.Length
+            $slot = $Slots | Where-Object { $_.index -le $index -and ($_.index + $_.text.Length) -ge $end } | Select-Object -First 1
+            if ($slot) {
+                if ($slot.text -cne $slot.expected -and $candidates[$value].Contains($slot.name)) { $index }
+            } elseif (-not ($currentRanges | Where-Object { $_.length -gt $value.Length -and $_.first -le $index -and $_.end -ge $end } | Select-Object -First 1)) {
+                $index
+            }
+        })
         if ($positions.Count -gt 0) {
             $finding = Get-NoticeFinding 'stale_value' 'block' "지난 회차 값 「$value」이 남아 있습니다." $value (Get-NoticeLine $Text $positions[0])
             $finding.count = $positions.Count
@@ -525,7 +642,10 @@ function Get-NoticeLineDiff {
             if ([string]::Equals($oldLines[$start + $a], $newLines[$start + $b], [StringComparison]::Ordinal)) {
                 $lcs[$a,$b] = 1 + $lcs[($a + 1),($b + 1)]
             } else {
-                $lcs[$a,$b] = [Math]::Max($lcs[($a + 1),$b], $lcs[$a,($b + 1)])
+                # Windows PowerShell 5.1은 메서드 인수 안의 2차원 인덱스를 해석하지 못한다.
+                $skipOld = $lcs[($a + 1),$b]
+                $skipNew = $lcs[$a,($b + 1)]
+                $lcs[$a,$b] = [Math]::Max($skipOld, $skipNew)
             }
         }
     }
@@ -553,10 +673,24 @@ function Get-NoticeLineDiff {
 function Get-NoticeFirstLine {
     param([string]$Text)
     $first = ($Text -split '\n', 2)[0]
-    if ($first.Length -le 40) { return $first }
-    $end = 40
-    if ([char]::IsHighSurrogate($first[39])) { $end-- }
-    return ($first.Substring(0, $end) + '…')
+    $elements = [Globalization.StringInfo]::GetTextElementEnumerator($first)
+    $count = 0
+    $joinsNext = $false
+    $regionalCount = 0
+    while ($elements.MoveNext()) {
+        $element = $elements.GetTextElement()
+        $code = [char]::ConvertToUtf32($element, 0)
+        $regional = $code -ge 0x1F1E6 -and $code -le 0x1F1FF
+        # Windows PowerShell 5.1의 StringInfo가 따로 읽는 결합 이모지도 붙인다.
+        if (-not ($joinsNext -or $code -eq 0x200D -or ($code -ge 0x1F3FB -and $code -le 0x1F3FF) -or
+            ($code -ge 0xE0020 -and $code -le 0xE007F) -or ($regional -and $regionalCount % 2 -eq 1))) {
+            if ($count -eq 40) { return ($first.Substring(0, $elements.ElementIndex) + '…') }
+            $count++
+        }
+        $joinsNext = $element.EndsWith([string][char]0x200D, [StringComparison]::Ordinal)
+        $regionalCount = if ($regional) { $regionalCount + $element.Length / 2 } else { 0 }
+    }
+    return $first
 }
 
 function Read-NoticeManual {
@@ -572,8 +706,8 @@ function Read-NoticeManual {
 }
 
 function Get-NoticeCheck {
-    param([string]$Relative, [string[]]$KeepValues)
-    $draft = Read-NoticeDrafts $Relative
+    param([string]$Relative, [string[]]$KeepValues, $Pending)
+    $draft = if ($Pending) { @{ relative = $Relative; data = $Pending.data } } else { Read-NoticeDrafts $Relative }
     $relative = $draft.relative
     $data = $draft.data
     $settings = Get-NoticeRoomSettings
@@ -581,17 +715,21 @@ function Get-NoticeCheck {
     $now = [datetimeoffset]::Now
     $today = $now.Date
     $sessionData = $null
+    $sessionChanged = $false
     if ($data.session) {
-        $locations = @(Get-NoticeWorkBundles $data.work)
-        $sessionData = Read-NoticeSession $data.session (Get-NoticeWorkBlanks $locations)
-        if ($sessionData.work -cne $data.work) { Stop-Notice 'session_work_mismatch' '초안에 해당하는 회차 파일을 확인해 주세요.' }
+        $sessionSha = $null
+        try { $sessionData = Read-NoticeSession $data.session $null ([ref]$sessionSha) }
+        catch {
+            if ($_.Exception.Data['notice_code'] -cnotin @('session_missing','session_invalid','path_invalid')) { throw }
+        }
+        $sessionChanged = -not $sessionData -or $sessionData.work -cne $data.work -or $sessionSha -cne $data.session_sha256
     }
     $fillValues = Merge-NoticeValues $sessionData.values $data.change_values
     $cache = New-NoticeMap
     $previousId = $null
     $previousCheck = $null
     $checkPath = Resolve-NoticePath "$relative/점검.json" @('결과')
-    if ([IO.File]::Exists($checkPath)) {
+    if (-not $Pending -and [IO.File]::Exists($checkPath)) {
         try { $previousCheck = Read-NoticeJson $checkPath } catch { $previousCheck = $null }
     }
     if ($previousCheck.format -cne 'staff-notice-check/1' -or $previousCheck.drafts_id -cne $data.id) { $previousCheck = $null }
@@ -606,18 +744,21 @@ function Get-NoticeCheck {
     }
 
     $snapshots = @{}
-    $manual = @(Read-NoticeManual $relative)
+    $manual = @(if (-not $Pending) { Read-NoticeManual $relative })
     $items = @(foreach ($item in $data.items) {
-        $filePath = Resolve-NoticePath "$relative/$($item.file)" @('결과')
-        if (-not [IO.File]::Exists($filePath)) { Stop-Notice 'draft_missing' "$($item.no)번 초안 파일을 찾지 못했습니다." }
         $decodeFailed = $false
-        $bytes = [IO.File]::ReadAllBytes($filePath)
+        $bytes = if ($Pending) { ,$Pending.bytes[[int]$item.no] } else {
+            $filePath = Resolve-NoticePath "$relative/$($item.file)" @('결과')
+            if (-not [IO.File]::Exists($filePath)) { Stop-Notice 'draft_missing' "$($item.no)번 초안 파일을 찾지 못했습니다." }
+            ,([IO.File]::ReadAllBytes($filePath))
+        }
         try { $text = Get-NoticeSendText (ConvertFrom-NoticeBytes $bytes) }
         catch [Text.DecoderFallbackException] { $text = ''; $decodeFailed = $true }
         $fileSha = Get-NoticeHash $bytes
         $hash = if (-not $decodeFailed) { Get-NoticeTextHash $text } else { $null }
-        $snapshots[[int]$item.no] = @{ text = $text; file_sha256 = $fileSha }
+        $snapshots[[int]$item.no] = @{ text = $text; file_sha256 = $fileSha; bytes = $bytes }
         $context = Get-NoticeEntryContext $(if ($item.bundle) { $item.bundle } else { $data.bundle }) $item $fillValues $sessionData $cache $today
+        $slots = @(Get-NoticeSlotMatches $text $context)
         if (-not $previousId -and $context.previous) { $previousId = $context.previous.id }
         $targetType = 'unknown'
         if ($targets.ContainsKey($item.target)) { $targetType = $targets[$item.target].type }
@@ -633,6 +774,9 @@ function Get-NoticeCheck {
             }
         }
         $findings = @(
+            if ($sessionChanged -or ($null -ne $item.template -and -not $context.template)) {
+                Get-NoticeFinding 'draft_basis_changed' 'block' '회차 값이나 기준 템플릿을 확인할 수 없습니다. 초안을 다시 만들어 주세요.'
+            }
             if (-not $text -and -not $decodeFailed) { Get-NoticeFinding 'empty' 'block' '아직 글이 비어 있습니다.' }
             if ($decodeFailed -or (Test-NoticeBadChar $text)) { Get-NoticeFinding 'bad_char' 'block' '읽을 수 없거나 보낼 수 없는 글자가 있습니다.' }
             if ($text.Length -gt $settings.max_chars -or $text.Length -gt 2000) {
@@ -642,10 +786,10 @@ function Get-NoticeCheck {
             if ($text.Contains('{{') -or $text.Contains('}}')) { Get-NoticeFinding 'blank_left' 'block' '회차 값이 채워지지 않은 빈칸이 있습니다.' }
             if ($text.Contains('[직접 입력')) { Get-NoticeFinding 'manual_left' 'block' '직원이 넣어야 할 내용이 남아 있습니다.' }
             if ($text.Contains('[확인 필요')) { Get-NoticeFinding 'check_needed_left' 'block' '확인이 필요한 내용이 남아 있습니다.' }
-            Get-NoticeDateFindings $text $context.base $today $context $fillValues
-            Get-NoticeStaleFindings $text $context $fillValues
-            foreach ($match in [regex]::Matches($text, '(?:\+82|0)\d{1,2}[ .)-]*\d{3,4}[ .-]*\d{4}|[^\s@]+@[^\s@]+\.[^\s@]+|\d{6}[- ]?[1-8]\d{6}')) {
-                Get-NoticeFinding 'private_shape' 'alert' '개인정보처럼 보이는 글자가 있습니다. 넣어도 되는지 확인해 주세요.' '' (Get-NoticeLine $text $match.Index)
+            Get-NoticeDateFindings $text $context.base $today $context $fillValues $slots
+            Get-NoticeStaleFindings $text $context $fillValues $slots
+            foreach ($match in $script:NoticePrivateShape.Matches($text)) {
+                Get-NoticeFinding 'private_shape' 'block' '연락처나 주민번호처럼 보이는 글자가 있습니다. 해당 글자를 지우고 다시 점검해 주세요.' '' (Get-NoticeLine $text $match.Index)
             }
             if ($null -eq $item.template) {
                 Get-NoticeFinding 'ai_written' 'alert' 'AI가 쓴 글입니다. 말투를 확인해 주세요.'
@@ -666,6 +810,11 @@ function Get-NoticeCheck {
                     default { '이 글은 직접 전달용입니다.' }
                 }
                 Get-NoticeFinding 'target_not_sendable' 'alert' $description
+            }
+            if ($state.conflict) {
+                $description = if ($state.type -ceq 'person') { '사람으로 적혀 있는데 같은 이름의 방이 있습니다.' }
+                else { '사람에게 직접 전달하는 항목인데 같은 이름의 방이 있습니다. 알릴 곳의 종류를 확인해 주세요.' }
+                Get-NoticeFinding 'target_kind_conflict' 'alert' $description
             }
         )
         $keepSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -710,7 +859,7 @@ function Format-NoticeCell {
 }
 
 function Write-NoticeCheck {
-    param($Result)
+    param($Result, [string]$Stage, [string]$ListPath, [string]$ListText)
     $relative = $Result.dir
     $report = $Result.check
     $data = $Result.data
@@ -725,7 +874,7 @@ function Write-NoticeCheck {
     if ($report.previous_session) { $details += " · 지난 회차 $($report.previous_session)" }
     $lines.Add($details)
     $lines.Add('')
-    $lines.Add('| 번호 | 알릴 곳 → 카톡 방 | 보낼 때 | 글자 수 | 막음 | 알림 | 보내기 |')
+    $lines.Add('| 번호 | 알릴 곳 → 카톡 방 | 보낼 때 | 글자 수 | 막음 — 보내기 전에 고칠 것 | 살펴볼 것 — 확인하면 됩니다 | 보내기 |')
     $lines.Add('|---|---|---|---|---|---|---|')
     foreach ($item in $report.items) {
         $target = $item.target
@@ -744,7 +893,7 @@ function Write-NoticeCheck {
     }
     foreach ($level in @('block','alert')) {
         $lines.Add('')
-        $lines.Add($(if ($level -ceq 'block') { '## 막음 — 보내기 전에 고칠 것' } else { '## 알림 — 확인하면 됩니다' }))
+        $lines.Add($(if ($level -ceq 'block') { '## 막음 — 보내기 전에 고칠 것' } else { '## 살펴볼 것 — 확인하면 됩니다' }))
         $lines.Add('')
         $hasEntries = $false
         foreach ($item in $report.items) {
@@ -774,10 +923,14 @@ function Write-NoticeCheck {
         $lines.Add($text)
         $lines.Add($fence)
     }
-    $json = Resolve-NoticePath "$relative/점검.json" @('결과')
-    $markdown = Resolve-NoticePath "$relative/점검표.md" @('결과')
-    Write-NoticeJson $json $report
-    Write-NoticeFile $markdown (($lines -join "`n") + "`n")
+    $json = if ($Stage) { Join-Path $Stage '점검.json' } else { Resolve-NoticePath "$relative/점검.json" @('결과') }
+    $markdown = if ($Stage) { Join-Path $Stage '점검표.md' } else { Resolve-NoticePath "$relative/점검표.md" @('결과') }
+    $files = [ordered]@{
+        $json = (ConvertTo-Json -InputObject $report -Depth 24) + "`n"
+        $markdown = ($lines -join "`n") + "`n"
+    }
+    if ($ListPath) { $files.Add($ListPath, $ListText) }
+    Write-NoticeFiles $files -CreateOnly $ListPath
 }
 
 function Get-NoticeCheckOutput {
@@ -787,6 +940,45 @@ function Get-NoticeCheckOutput {
     return $output
 }
 
+function Copy-NoticeDraft {
+    $draft = Read-NoticeDrafts $Dir
+    $path = Resolve-NoticePath $draft.relative @('결과')
+    return (Invoke-NoticeLocked $path {
+        $numbers = @(Get-NoticeNumberList $Items @($draft.data.items.no) -Required)
+        if ($numbers.Count -ne 1) { Stop-Notice 'copy_one_item' '복사할 초안 번호를 하나만 골라 주세요.' }
+        $result = Get-NoticeCheck $draft.relative
+        $number = $numbers[0]
+        $item = $result.check.items | Where-Object no -eq $number
+        if ($item.blocked) { return @{ result = 'blocked'; reason = 'item_blocked'; chars = 0 } }
+        $text = (ConvertFrom-NoticeBytes $result.snapshots[$number].bytes -PreserveText) -replace '\r\n?|\n', "`r`n"
+        try { Set-Clipboard -Value $text }
+        catch { Stop-Notice 'clipboard_unavailable' '클립보드에 넣지 못했습니다. 이 컴퓨터에서 초안을 다시 복사해 주세요.' }
+        return @{ result = 'copied'; reason = $null; chars = $text.Length }
+    })
+}
+
+function Get-NoticeDraftDirectories {
+    $base = '결과/공지'
+    $path = Resolve-NoticePath $base @('결과')
+    if (-not [IO.Directory]::Exists($path)) { return }
+    foreach ($container in (Get-NoticeSorted @((Get-ChildItem -LiteralPath $path -Directory).Name))) {
+        if ($container -cnotmatch $script:NoticeId) { continue }
+        $parent = Resolve-NoticePath "$base/$container" @('결과')
+        foreach ($id in (Get-NoticeSorted @((Get-ChildItem -LiteralPath $parent -Directory).Name))) {
+            if ($id -cmatch '^[0-9]{8}-[0-9]{6}(?:_[0-9A-Za-z가-힣_-]{1,30})?(?:-[0-9]+)?\z') { "$base/$container/$id" }
+        }
+    }
+}
+
+function Get-NoticeManualRoom {
+    param($Entry, $Settings)
+    if ($null -ne $Entry.PSObject.Properties['room']) { return $Entry.room }
+    # 예전 기록에는 방 이름 대신 알릴 곳만 남아 있다.
+    if ($Entry.target -is [string] -and $Settings.rooms.ContainsKey($Entry.target)) {
+        return $Settings.rooms[$Entry.target].name
+    }
+}
+
 function New-NoticeList {
     $result = Get-NoticeCheck $Dir
     $report = $result.check
@@ -794,12 +986,24 @@ function New-NoticeList {
     $resends = @(Get-NoticeNumberList $Resend $numbers)
     $byNumber = @{}
     foreach ($entry in $report.items) { $byNumber[[int]$entry.no] = $entry }
+    $manualTexts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($numbers.Count -gt $resends.Count) {
+        foreach ($directory in (Get-NoticeDraftDirectories)) {
+            foreach ($entry in (Read-NoticeManual $directory)) {
+                $room = Get-NoticeManualRoom $entry $result.settings
+                if ($room) { $null = $manualTexts.Add("$($entry.sha256):$room") }
+            }
+        }
+    }
     $rooms = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $order = 0
     $listItems = @(foreach ($number in $numbers) {
         $item = $byNumber[$number]
         if ($item.blocked) { Stop-Notice 'item_blocked' "$number 번 글에 고칠 곳이 있습니다. 다시 점검해 주세요." }
         if ($item.target_status -cne 'room_ready') { Stop-Notice 'item_not_sendable' "$number 번 글은 복사해 직접 전달해 주세요." }
+        if ($number -notin $resends -and $manualTexts.Contains("$($item.sha256):$($item.room)")) {
+            Stop-Notice 'manual_resend_required' "$number 번 글과 같은 내용이 이 방에 직접 보낸 기록에 있습니다. 다시 보낼지 확인해 주세요."
+        }
         if (-not $rooms.Add($item.room)) { Stop-Notice 'list_duplicate_room' '같은 카톡 방에 보내는 글은 한 목록에 하나만 골라 주세요.' }
         $order++
         $display = [ordered]@{
@@ -823,10 +1027,10 @@ function New-NoticeList {
         format = 'staff-notice-list/1'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
         drafts_id = $report.drafts_id; created_at = $now.ToString('o'); expires_at = $expires; items = $listItems
     }
-    Write-NoticeCheck $result
-    Write-NoticeJson $path $list -CreateOnly
+    $listText = (ConvertTo-Json -InputObject $list -Depth 24) + "`n"
+    Write-NoticeCheck $result -ListPath $path -ListText $listText
     return [ordered]@{
-        list_path = $relative; list_id = $id; list_sha256 = Get-NoticeHash ([IO.File]::ReadAllBytes($path)); expires_at = $expires
+        list_path = $relative; list_id = $id; list_sha256 = Get-NoticeTextHash $listText; expires_at = $expires
         items = @($listItems | ForEach-Object { [ordered]@{ order = $_.order; no = $_.no; target = $_.target; room = $_.room; display = $_.display } })
     }
 }
@@ -835,8 +1039,10 @@ function Add-NoticeManualMark {
     $draft = Read-NoticeDrafts $Dir
     $relative = $draft.relative
     $numbers = @(Get-NoticeNumberList $Items @($draft.data.items.no) -Required)
-    $path = Resolve-NoticePath "$relative/직접보냄.json" @('결과')
-    return (Invoke-NoticeLocked $path {
+    $manualPath = Resolve-NoticePath "$relative/직접보냄.json" @('결과')
+    $settings = Get-NoticeRoomSettings
+    $targets = Get-NoticeOptionalTargets $draft.data.work
+    return (Invoke-NoticeLocked (Resolve-NoticePath $relative @('결과')) {
         $existing = @(Read-NoticeManual $relative)
         $byNumber = @{}
         foreach ($item in $draft.data.items) { $byNumber[[int]$item.no] = $item }
@@ -847,57 +1053,113 @@ function Add-NoticeManualMark {
             try { $hash = Get-NoticeTextHash (Get-NoticeSendText (Read-NoticeText $source)) }
             catch [Text.DecoderFallbackException] { Stop-Notice 'draft_invalid' "$number 번 초안의 글자를 읽지 못했습니다." }
             if (@($existing | Where-Object { $_.no -eq $number -and $_.sha256 -ceq $hash }).Count -eq 0) {
-                [ordered]@{ no = $number; target = $item.target; sha256 = $hash; marked_at = [datetimeoffset]::Now.ToString('o') }
+                $type = if ($targets.ContainsKey($item.target)) { $targets[$item.target].type }
+                $state = Get-NoticeTargetState $type $item.target $settings
+                [ordered]@{ no = $number; target = $item.target; room = $state.room; sha256 = $hash; marked_at = [datetimeoffset]::Now.ToString('o') }
             }
         })
         if ($marked.Count -gt 0) {
-            Write-NoticeJson $path ([ordered]@{ format = 'staff-notice-manual/1'; items = @($existing + $marked) })
+            Write-NoticeJson $manualPath ([ordered]@{ format = 'staff-notice-manual/1'; items = @($existing + $marked) })
         }
         return [ordered]@{ marked = $marked }
     })
 }
 
+function Read-NoticeHistoryLedger {
+    $file = Resolve-NoticePath '.상태/kakao-intake/sent.jsonl' @('.상태')
+    $marker = Resolve-NoticePath '.상태/kakao-intake/send-initialized.json' @('.상태')
+    $groups = New-NoticeMap
+    $valid = $false
+    $lines = @()
+    if ([IO.File]::Exists($file)) {
+        try {
+            $bytes = [IO.File]::ReadAllBytes($file)
+            $lines = @((ConvertFrom-NoticeBytes $bytes) -split '\n' | Where-Object { $_.Trim() })
+            $state = if ([IO.File]::Exists($marker)) { Read-NoticeJson $marker }
+            $valid = $state.version -eq 1 -and $state.count -eq $lines.Count -and $state.sha256 -ceq (Get-NoticeHash $bytes)
+        } catch { $valid = $false }
+        foreach ($line in $lines) {
+            try { $row = ConvertFrom-NoticeJson $line } catch { $valid = $false; continue }
+            if ($row.kind -cne 'notice') { continue }
+            if ($row.list_id -cnotmatch '^[a-f0-9]{32}\z' -or -not (Test-NoticeInt $row.item 1 99) -or
+                $row.room -isnot [string] -or -not $row.room -or -not (Test-NoticeTimestamp $row.time)) {
+                $valid = $false
+                continue
+            }
+            $key = "$($row.list_id):$($row.item)"
+            if (-not $groups.ContainsKey($key)) { $groups.Add($key, [Collections.Generic.List[object]]::new()) }
+            $groups[$key].Add($row)
+        }
+    }
+    return @{ valid = $valid; groups = $groups }
+}
+
 function Get-NoticeHistory {
     if ($Days -lt 1 -or $Days -gt 90) { Stop-Notice 'days_invalid' '보낸 기록은 최근 1일부터 90일까지 볼 수 있습니다.' }
     $since = [datetime]::Today.AddDays(1 - $Days)
-    $relative = '결과/공지'
-    $path = Resolve-NoticePath $relative @('결과')
-    $rows = @(if ([IO.Directory]::Exists($path)) {
-        foreach ($container in (Get-NoticeSorted @((Get-ChildItem -LiteralPath $path -Directory).Name))) {
-            if ($container -cnotmatch $script:NoticeId) { continue }
-            $parent = Resolve-NoticePath "$relative/$container" @('결과')
-            foreach ($id in (Get-NoticeSorted @((Get-ChildItem -LiteralPath $parent -Directory).Name))) {
-                if ($id -cnotmatch '^[0-9]{8}-[0-9]{6}(?:_[0-9A-Za-z가-힣_-]{1,30})?(?:-[0-9]+)?\z') { continue }
-                $draftDir = "$relative/$container/$id"
-                $full = Resolve-NoticePath $draftDir @('결과')
-                foreach ($name in (Get-NoticeSorted @((Get-ChildItem -LiteralPath $full -File -Filter '보낸결과_*.json').Name))) {
-                    if ($name -cnotmatch '^보낸결과_[a-f0-9]{32}\.json\z') { continue }
-                    $record = Read-NoticeJson (Resolve-NoticePath "$draftDir/$name" @('결과'))
-                    if ($record.format -cne 'staff-notice-result/1' -or $record.dir -cne $draftDir) { continue }
-                    foreach ($item in $record.items) {
-                        $stamp = $item.time
-                        if (-not $stamp) { $stamp = $record.finished_at }
-                        if (-not (Test-NoticeTimestamp $stamp) -or ([datetimeoffset]$stamp).LocalDateTime -lt $since) { continue }
-                        $status = switch -CaseSensitive ($item.status) {
-                            'sent' { 'sent' }
-                            'send_unconfirmed' { 'send_unconfirmed' }
-                            'simulated' { 'not_sent' }
-                            'not_attempted' { 'not_sent' }
-                            'not_sent' { 'not_sent' }
-                        }
-                        if ($status) {
-                            [ordered]@{ date = ([datetimeoffset]$stamp).ToString('o'); dir = $draftDir; no = $item.no; target = $item.target; room = $item.room; status = $status }
-                        }
-                    }
+    $ledger = Read-NoticeHistoryLedger
+    $lists = New-NoticeMap
+    $matched = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $rows = @(
+        foreach ($draftDir in (Get-NoticeDraftDirectories)) {
+            $full = Resolve-NoticePath $draftDir @('결과')
+            foreach ($name in (Get-NoticeSorted @((Get-ChildItem -LiteralPath $full -File -Filter '*.json').Name))) {
+                if ($name -cnotmatch '^(보낸결과|보내기목록)_([a-f0-9]{32})\.json\z') { continue }
+                $kind = $Matches[1]
+                $id = $Matches[2]
+                $recordPath = Resolve-NoticePath "$draftDir/$name" @('결과')
+                try { $record = Read-NoticeJson $recordPath } catch { continue }
+                if ($record.dir -cne $draftDir -or $record.list_id -cne $id -or $record.items -isnot [array]) { continue }
+                if ($kind -ceq '보내기목록') {
+                    if ($record.format -ceq 'staff-notice-list/1') { $lists[$id] = $record }
+                    continue
                 }
-                foreach ($item in (Read-NoticeManual $draftDir)) {
-                    if ((Test-NoticeTimestamp $item.marked_at) -and ([datetimeoffset]$item.marked_at).LocalDateTime -ge $since) {
-                        [ordered]@{ date = ([datetimeoffset]$item.marked_at).ToString('o'); dir = $draftDir; no = $item.no; target = $item.target; room = $null; status = 'manual' }
+                if ($record.format -cne 'staff-notice-result/1') { continue }
+                foreach ($item in $record.items) {
+                    $stamp = $item.time
+                    if (-not $stamp) { $stamp = $record.finished_at }
+                    if (-not (Test-NoticeTimestamp $stamp) -or ([datetimeoffset]$stamp).LocalDateTime -lt $since) { continue }
+                    $key = "${id}:$($item.order)"
+                    $attempts = $ledger.groups[$key]
+                    $reservations = @($attempts | Where-Object result -ceq 'reserved')
+                    $finals = @($attempts | Where-Object result -cne 'reserved')
+                    $paired = $ledger.valid -and $reservations.Count -eq 1 -and $finals.Count -eq 1 -and
+                        $reservations[0].reservation_id -cmatch '^[a-f0-9]{32}\z' -and
+                        $finals[0].reservation_id -ceq $reservations[0].reservation_id -and
+                        $finals[0].room -ceq $item.room -and $reservations[0].room -ceq $item.room -and
+                        $finals[0].result -ceq $item.status -and $finals[0].text_sha256 -cmatch '^[a-f0-9]{64}\z' -and
+                        $finals[0].text_sha256 -ceq $reservations[0].text_sha256
+                    $status = switch -CaseSensitive ($item.status) {
+                        'sent' { if ($paired) { 'sent' } else { 'send_unconfirmed' } }
+                        'send_unconfirmed' { 'send_unconfirmed' }
+                        'simulated' { if ($paired) { 'not_sent' } else { 'send_unconfirmed' } }
+                        { $_ -cin @('not_sent','not_attempted') } {
+                            if ($attempts) { 'send_unconfirmed' } else { 'not_sent' }
+                        }
                     }
+                    if (-not $status) { continue }
+                    if ($attempts -and $item.room -cin @($attempts.room)) { $null = $matched.Add($key) }
+                    [ordered]@{ date = ([datetimeoffset]$stamp).ToString('o'); dir = $draftDir; no = $item.no; target = $item.target; room = $item.room; status = $status }
+                }
+            }
+            foreach ($item in (Read-NoticeManual $draftDir)) {
+                if ((Test-NoticeTimestamp $item.marked_at) -and ([datetimeoffset]$item.marked_at).LocalDateTime -ge $since) {
+                    [ordered]@{ date = ([datetimeoffset]$item.marked_at).ToString('o'); dir = $draftDir; no = $item.no; target = $item.target; room = $item.room; status = 'manual' }
                 }
             }
         }
-    })
+        foreach ($key in $ledger.groups.Keys) {
+            if ($matched.Contains($key)) { continue }
+            $attempt = $ledger.groups[$key] | Sort-Object { ([datetimeoffset]$_.time).UtcDateTime } | Select-Object -Last 1
+            if (([datetimeoffset]$attempt.time).LocalDateTime -lt $since) { continue }
+            $list = $lists[$attempt.list_id]
+            $item = $list.items | Where-Object { $_.order -eq $attempt.item -and $_.room -ceq $attempt.room } | Select-Object -First 1
+            [ordered]@{
+                date = ([datetimeoffset]$attempt.time).ToString('o'); dir = $list.dir; no = $item.no
+                target = $item.target; room = $attempt.room; status = 'send_unconfirmed'
+            }
+        }
+    )
     $byTime = $rows | Group-Object { ([datetimeoffset]$_.date).UtcDateTime.Ticks } | Sort-Object -Property { [long]$_.Name } -Descending
     return [ordered]@{ rows = @($byTime | ForEach-Object { $_.Group }) }
 }
@@ -932,6 +1194,11 @@ try {
         }
         'new-session' { New-NoticeSession }
         'targets' { Get-NoticeTargets $Work $Change }
+        'copy' {
+            $copied = Copy-NoticeDraft
+            if ($copied.result -ceq 'blocked') { $exitCode = 1 }
+            $copied
+        }
         { $_ -cin @('draft','change-start','check') } {
             if ($Action -ceq 'check') {
                 $draft = Read-NoticeDrafts $Dir
@@ -971,6 +1238,11 @@ try {
         $reply.error = 'notice_error'
         $reply.message = '공지 작업을 마치지 못했습니다. 업무 폴더와 입력 파일을 확인해 주세요.'
         Write-Verbose "공지 처리 오류 $($_.Exception.GetType().Name), 줄 $($_.InvocationInfo.ScriptLineNumber)"
+    }
+    if ($Action -ceq 'copy') {
+        $reply.result = 'rejected'
+        $reply.reason = $reply.error
+        $reply.chars = 0
     }
 }
 Write-Output (ConvertTo-Json -InputObject $reply -Depth 24)

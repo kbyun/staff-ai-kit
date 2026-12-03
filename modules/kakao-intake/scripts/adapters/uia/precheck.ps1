@@ -6,11 +6,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'window.ps1')
+# 자식 스크립트에서는 부모의 $script: 변수에 의존하지 않는다.
+. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 . (Join-Path $PSScriptRoot 'compose.ps1')
 $result = [ordered]@{
     success = $false; room = $null; members = $null
-    input_empty = $null; same_text_visible = $null; evidence = 'uia_room_unverified'
+    input_empty = $null; same_text_visible = $null; send_ready = $null; evidence = 'uia_room_unverified'
 }
 try {
     $target = Get-KakaoUiaRoom $Room
@@ -20,7 +21,9 @@ try {
         $edits = @(Get-KakaoUiaInput $target)
         if ($edits.Count -ne 1) { throw '카카오톡 입력칸을 확인할 수 없습니다.' }
         $result.input_empty = $edits[0].Current.Value -ceq ''
-        $result.same_text_visible = @(Find-KakaoUiaOwnText $target $Text).Count -gt 0
+        $expected = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+        $result.same_text_visible = @(Find-KakaoUiaOwnText $target $expected).Count -gt 0
+        $result.send_ready = $null -ne (Get-KakaoUiaSendPattern (Get-KakaoUiaSendButton $target))
     }
     $result.evidence = 'uia_exact_title_and_members'
     $result.success = $true

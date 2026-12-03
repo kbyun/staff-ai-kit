@@ -70,7 +70,7 @@ try {
         # 복구 글은 이미 저장됐더라도 이번 처리 후보에 넣는다. 완료 전에는 대기 파일을 지우지 않는다.
         foreach ($row in $pending.messages) {
             $registered = @($settings.rooms | Where-Object { [string]::Equals($_.name, $row.room, [StringComparison]::Ordinal) })
-            if ($registered.Count -eq 1 -and -not (Get-KakaoFlag $registered[0] 'intake' $true)) { continue }
+            if ($registered.Count -ne 1 -or -not (Get-KakaoFlag $registered[0] 'intake' $true)) { continue }
             $msg = ConvertTo-KakaoMessage $row $row.room $row.adapter
             if ($msg.message_hash -cne $row.message_hash) { throw '복구할 글의 식별 정보가 맞지 않습니다.' }
             if ($batchHashes.Add($msg.message_hash)) { $messages.Add($msg); $recovered++ }

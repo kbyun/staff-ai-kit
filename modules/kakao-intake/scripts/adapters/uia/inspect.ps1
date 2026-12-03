@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param([Parameter(Mandatory)][string]$Room)
 
+. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 . (Join-Path $PSScriptRoot 'window.ps1')
 
 try {

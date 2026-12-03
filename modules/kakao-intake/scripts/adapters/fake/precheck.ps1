@@ -9,7 +9,7 @@ param(
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 $result = [ordered]@{
     success = $false; room = $null; members = $null
-    input_empty = $null; same_text_visible = $null; evidence = 'uia_room_unverified'
+    input_empty = $null; same_text_visible = $null; send_ready = $null; evidence = 'uia_room_unverified'
 }
 $fixture = Read-KakaoJson $InputPath
 $observed = Get-KakaoField $fixture 'observed' @()
@@ -30,6 +30,7 @@ if ($missing) {
     $result.success = $true
     $result.room = $observed[0].room
     $result.members = $observed[0].members
+    $result.send_ready = Get-KakaoFlag $fixture 'send_ready' $true
     $result.input_empty = Get-KakaoFlag $fixture 'input_empty' $true
     $ownTexts = Get-KakaoField $fixture 'own_texts' @()
     $result.same_text_visible = @($ownTexts | Where-Object {

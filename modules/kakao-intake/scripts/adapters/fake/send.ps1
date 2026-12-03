@@ -25,7 +25,10 @@ if (-not (Test-KakaoSendText $permit $Text)) {
 
 $observed = ConvertFrom-KakaoJson (& (Join-Path $PSScriptRoot 'inspect.ps1') -Room $Room -InputPath $InputPath)
 if (-not $observed.success -or -not [string]::Equals($observed.room, $Room, [StringComparison]::Ordinal) -or $observed.members -ne $ExpectMembers) {
-    [ordered]@{ success = $false; evidence = 'fake_room_changed' } | ConvertTo-Json -Compress
+    $evidence = 'fake_room_changed'
+    if ($observed.success -and [string]::Equals($observed.room, $Room, [StringComparison]::Ordinal) -and
+        $observed.members -ne $ExpectMembers) { $evidence = 'members_changed' }
+    [ordered]@{ success = $false; evidence = $evidence } | ConvertTo-Json -Compress
     return
 }
 
@@ -40,6 +43,10 @@ if ($permit.kind -ceq 'notice' -and (-not (Get-KakaoFlag $fixture 'input_empty' 
         $_ -is [string] -and [string]::Equals($_.Replace("`r`n", "`n").Replace("`r", "`n"), $Text, [StringComparison]::Ordinal)
     }).Count -gt 0)) {
     [ordered]@{ success = $false; evidence = 'fake_room_changed' } | ConvertTo-Json -Compress
+    return
+}
+if (-not (Test-KakaoPermitActive $permit)) {
+    [ordered]@{ success = $false; evidence = 'send_reservation_rejected' } | ConvertTo-Json -Compress
     return
 }
 $ownTexts = @($ownTexts) + @($Text.Replace("`r`n", "`n").Replace("`r", "`n"))

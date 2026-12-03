@@ -8,6 +8,20 @@ param(
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 
+function Get-KakaoExistingNoticeListIds {
+    param([string]$Directory)
+    if (-not [IO.Directory]::Exists($Directory)) { return }
+    Assert-KakaoPathAttributes $Directory ([IO.File]::GetAttributes($Directory))
+    foreach ($file in [IO.Directory]::EnumerateFiles($Directory, '보내기목록_*.json')) {
+        if ([IO.Path]::GetFileName($file) -cmatch '\A보내기목록_([a-f0-9]{32})\.json\z') { $Matches[1] }
+    }
+    foreach ($child in [IO.Directory]::EnumerateDirectories($Directory)) {
+        try { Assert-KakaoPathAttributes $child ([IO.File]::GetAttributes($child)) }
+        catch { continue } # 공지 발신도 이 경로를 거부한다.
+        Get-KakaoExistingNoticeListIds $child
+    }
+}
+
 $paths = Get-KakaoPaths $WorkDir
 $lock = Enter-KakaoLock $paths
 try {
@@ -41,6 +55,14 @@ try {
     Add-KakaoJournal $auditPath $audit
     # 예전 회차의 남은 글은 재개 직후 발신하지 않는다. 새로 수집한 글부터 검사한다.
     [IO.File]::Delete((Join-Path $paths.State 'current-intake.json'))
+    # 뒤로 고친 시계에서는 지난 목록의 생성 시각이 지금보다 클 수도 있다.
+    $oldRecovery = Get-KakaoField $history.state 'notice_recovery'
+    $oldIds = Get-KakaoField $oldRecovery 'lists' @()
+    $noticeDir = Resolve-KakaoFile $paths.Root '결과/공지' @('결과') -AllowMissing
+    $listIds = @($oldIds + @(Get-KakaoExistingNoticeListIds $noticeDir) | Sort-Object -Unique)
+    $history.state | Add-Member -NotePropertyName notice_recovery -NotePropertyValue ([ordered]@{
+        id = $audit.id; time = $now.ToString('o'); lists = $listIds
+    }) -Force
     $history.state.clock = $clock
     $history.state.clock_blocked = $false
     Write-KakaoAtomic (Join-Path $paths.State 'send-initialized.json') (ConvertTo-Json -InputObject $history.state -Depth 6 -Compress)
@@ -48,7 +70,7 @@ try {
     Add-KakaoJournal $auditPath $audit
     [ordered]@{
         result = 'clock_recovery_completed'
-        notice = '시계 점검 차단을 해제했습니다. 기존 발신 기록과 시험 모드, 기관·방 스위치는 그대로입니다. 새 글을 수집한 뒤 기존 기준으로 검사합니다.'
+        notice = '시계 점검 차단을 해제했습니다. 기존 발신 기록과 시험 모드, 기관·방 스위치는 그대로입니다. 새 글을 수집해 검사하고, 공지는 새 목록을 만들어 다시 점검합니다.'
         audit_path = $auditPath
         ledger_count = $history.state.count
     } | ConvertTo-Json -Depth 4 -Compress

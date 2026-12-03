@@ -1,4 +1,6 @@
-﻿function ConvertFrom-KakaoUiaItem {
+﻿. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
+
+function ConvertFrom-KakaoUiaItem {
     param($Item)
     $name = $Item.name
     if ($name -cmatch '^(?<year>[0-9]{4})년\s*(?<month>[0-9]{1,2})월\s*(?<day>[0-9]{1,2})일\s+[월화수목금토일]요일$') {

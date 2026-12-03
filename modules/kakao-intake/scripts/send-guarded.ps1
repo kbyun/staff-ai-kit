@@ -127,7 +127,9 @@ function Invoke-KakaoGuard {
         if ($block -cne 'ok') { return $block }
     }
     $reservationId = [Guid]::NewGuid().ToString('N')
+    $gateStarted = Get-KakaoProcessStart $PID
     $attempt = [ordered]@{
+        gate_pid = $PID; gate_started_at = $gateStarted
         kind = 'auto_reply'
         time = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
         room = $room.name
@@ -157,6 +159,7 @@ function Invoke-KakaoGuard {
         id = $reservationId; kind = 'auto_reply'; work_dir = $Paths.Root; adapter = $id; room = $room.name; members = $room.members
         text_sha256 = Get-KakaoHash $room.name '' '' $log.reply_text 'send-reservation'
         message_hash = $MessageHash; batch_id = $BatchId; day = $Day
+        gate_pid = $PID; gate_started_at = $gateStarted
         collected_at = Get-KakaoField $msg 'collected_at'
         created_at = $issued.ToString('o'); expires_at = $issued.AddMinutes(2).ToString('o')
     }
@@ -203,6 +206,7 @@ try {
         result = 'guard_error'
     }
     try {
+        Clear-KakaoUnusedPermits $paths
         $log.result = Invoke-KakaoGuard $paths $log
     } catch {
         $log.result = 'guard_error'

@@ -67,6 +67,16 @@ try {
     Write-FlowJson '기관설정/카톡/방목록.json' @{
         rooms = $rooms; notice_send_enabled = $true; notice_hours = '00:00-23:59'
     }
+    Write-FlowFile '기관설정/연쇄순서.md' @'
+## 업무: ○○캠프
+
+### 알릴 곳
+
+| 알릴 곳 | 종류 |
+|---|---|
+| 조장방 | 방 |
+| 강사방 | 방 |
+'@
 
     $draft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차' }
     $checked = Invoke-Flow $draftScript @{ Action = 'check'; Dir = $draft.dir }
@@ -83,9 +93,20 @@ try {
     Assert-Flow ($ready.items.no -join ',') '4,2' '목록을 고른 차례'
     Assert-Flow $ready.items[0].room $rooms[0].name '정확한 방 이름'
     Assert-Flow $ready.items[0].members_seen 5 '화면의 합성 인원'
+    Assert-Flow $ready.items[0].members_used 5 '확인할 인원'
+    Assert-Flow $ready.items[0].text $text '직원이 확인할 여러 줄 본문 전체'
+    Assert-Flow $ready.items[0].text_chars $text.Length '확인할 글자 수'
     Assert-Flow $ready.items[0].display.first_line $list.items[0].display.first_line '요약 첫 줄'
+    Assert-Flow ($ready.check_id -cmatch '^[a-f0-9]{32}\z') $true '확인 영수증 번호'
+    $receiptPath = Join-Path $root ".상태/kakao-intake/notice-checks/$($ready.check_id).json"
+    $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Flow $receipt.list_id $list.list_id '영수증의 목록 번호'
+    Assert-Flow $receipt.list_sha256 $list.list_sha256 '영수증의 목록 해시'
+    Assert-Flow (([datetimeoffset]$receipt.expires_at - [datetimeoffset]$receipt.created_at).TotalMinutes) 10 '확인 유효 시간'
 
     $send.Mode = 'Send'
+    Assert-Flow (Invoke-Flow $sendScript $send 2).reason 'check_missing' '확인 없이 보내기 거부'
+    $send.CheckId = $ready.check_id
     $sent = Invoke-Flow $sendScript $send
     Assert-Flow $sent.result 'all_sent' '모의 보내기 완료'
     Assert-Flow ($sent.items.status -join ',') 'simulated,simulated' '두 방 모두 모의 전송'
@@ -97,7 +118,14 @@ try {
     Assert-Flow $saved.list_id $list.list_id '같은 목록 id'
     Assert-Flow ($saved.items.status -join ',') 'simulated,simulated' '저장한 결과 두 건'
     $retry = Invoke-Flow $sendScript $send 2
-    Assert-Flow $retry.reason 'list_already_used' '목록을 두 번 쓰지 않음'
+    Assert-Flow $retry.reason 'check_missing' '확인 영수증을 두 번 쓰지 않음'
+    Assert-Flow ([IO.File]::Exists($receiptPath)) $false '쓴 영수증 파일 삭제'
+    $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
+    Assert-Flow ($history.rows.status -join ',') 'not_sent,not_sent' '발신 기록과 모의 결과 대조'
+    [IO.File]::Delete($resultFile)
+    $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
+    Assert-Flow ($history.rows.status -join ',') 'send_unconfirmed,send_unconfirmed' '결과 파일 유실 두 방을 확인 안 됨으로 표시'
+    Assert-Flow (($history.rows.no | Sort-Object) -join ',') '2,4' '남은 목록에서 초안 번호 찾기'
     Write-Output "공지 두 모듈 연결 시험 ${checks}개 확인 통과"
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }

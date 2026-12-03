@@ -280,9 +280,14 @@ $tests = [ordered]@{
         $arg = @{ Action = 'new-session'; Session = '새_회차'; Work = $workName }
         $result = Invoke-NoticeTest $arg
         Assert-NoticeEqual $result.blanks.Count 4 '빈칸 합침'
-        Assert-NoticeEqual $result.previous.id $sessionId '마지막 회차'
-        Assert-NoticeEqual $result.previous.values.장소 '○○수련원 별관' '지난 값'
+        Assert-NoticeEqual $result.previous $null '기준 날짜를 모르면 지난 회차를 고르지 않음'
         $null = Invoke-NoticeTest $arg 2 'session_exists'
+        $arg.Session = '날짜를_아는_회차'
+        $arg.BaseDate = $baseDate.ToString('yyyy-MM-dd')
+        Set-FixtureSession -Id '미래_예정' -Date $baseDate.AddDays(30)
+        $result = Invoke-NoticeTest $arg
+        Assert-NoticeEqual $result.previous.id $previousId '기준 날짜 당일과 미래 예정 제외'
+        Assert-NoticeEqual $result.previous.values.장소 '본관' '지난 값'
         [IO.File]::Delete((Join-Path $root "지식/공지/회차/$sessionId.json"))
         [IO.File]::Delete((Join-Path $root "지식/공지/회차/$previousId.json"))
         $arg.Session = '처음_실습'
@@ -336,12 +341,14 @@ $tests = [ordered]@{
         Assert-NoticeFinding (Get-FixtureCheck $result 1) 'bad_char'
         $testDate = [datetime]::new(2027,1,8)
         Set-FixtureSession -Date $testDate
+        $result = Get-FixtureDraft '1' $(if ($testDate -lt $today) { 1 } else { 0 })
         Update-FixtureDraft $result '2027년 1월 8일(토) / 1월 8일(금)~10일(토) / 12월 28일(월)'
         $checked = Get-FixtureCheck $result 1
         $wrong = @($checked.items[0].findings | Where-Object code -ceq 'weekday_mismatch')
         Assert-NoticeEqual $wrong.Count 2 '요일 오류 두 건'
         Assert-NoticeEqual ($wrong.text -join '|') '2027년 1월 8일(토)|10일(토)' '범위 뒤와 연도 추정'
         Set-FixtureSession
+        $result = Get-FixtureDraft
         Update-FixtureDraft $result "$(Format-NoticeDate $previousDate 'M월 d일(요일)') / 본관"
         $checked = Get-FixtureCheck $result 1
         Assert-NoticeFinding $checked 'past_date'
@@ -379,13 +386,15 @@ $tests = [ordered]@{
         $privateShapes = @('010','0000','0000') -join '-'
         $privateShapes += ' help@example.com ' + ('999999','1999999' -join '-')
         Update-FixtureDraft $result "$emoji`n   ~~~~`n$privateShapes"
-        $checked = Get-FixtureCheck $result 0
+        $checked = Get-FixtureCheck $result 1
         Assert-NoticeFinding $checked 'changed_from_template'
         $findings = $checked.items[0].findings
         Assert-NoticeEqual @($findings | Where-Object code -ceq 'private_shape').Count 3 '세 가지 개인정보 꼴'
+        Assert-NoticeEqual (($findings | Where-Object code -ceq 'private_shape').level -join ',') 'block,block,block' '개인정보 꼴 막음'
         Assert-NoticeEqual (($findings | Where-Object code -ceq 'changed_from_template').diff -ccontains "+ $emoji") $true '줄 단위 확인'
         Assert-NoticeEqual ($findings.code -ccontains 'bad_char') $false '합자 이모지'
         Assert-NoticeEqual ([IO.File]::ReadAllText((Join-Path $root $checked.report_path)).Contains('~~~~~text')) $true '울타리 확장'
+        Assert-NoticeEqual ([IO.File]::ReadAllText((Join-Path $root $checked.report_path)).Contains('## 살펴볼 것 — 확인하면 됩니다')) $true '점검표 낱말'
         $change = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '인원 변동' } 1
         Assert-NoticeFinding $change 'ai_written'
     }
@@ -485,7 +494,7 @@ $tests = [ordered]@{
                       @{ no = 3; target = '행정 담당'; room = '○○ 행정 시험방'; status = 'not_attempted'; time = $null })
         }
         $history = Invoke-NoticeTest @{ Action = 'history'; Days = 1 }
-        Assert-NoticeEqual (($history.rows.status | Sort-Object) -join ',') 'manual,not_sent,sent' '보낸 기록과 직접 보냄'
+        Assert-NoticeEqual (($history.rows.status | Sort-Object) -join ',') 'manual,not_sent,send_unconfirmed' '발신 기록부가 없는 보낸 결과는 확인 안 됨'
         Assert-NoticeEqual (Get-FixtureCheck $result 0).items[0].manual.Count 1 '점검표의 직접 보냄'
     }
     N19 = {
@@ -519,6 +528,197 @@ $tests = [ordered]@{
         try {
             $null = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = '지식/받은자료/연결/시험.txt' } 2 'path_invalid'
         } finally { [IO.Directory]::Delete($link) }
+        Assert-NoticeEqual (Test-NoticeCloudReparseTag 2415919130) $true 'OneDrive 구름 자리표시자 허용'
+        Assert-NoticeEqual (Test-NoticeCloudReparseTag 2415976474) $true 'OneDrive 구름 변형 허용'
+        Assert-NoticeEqual (Test-NoticeCloudReparseTag 2147483681) $true '이전 OneDrive 자리표시자 허용'
+        Assert-NoticeEqual (Test-NoticeCloudReparseTag 2684354572) $false '심볼릭 링크 태그 제외'
+    }
+    C3 = {
+        $draft = Get-FixtureDraft
+        $saved = Read-NoticeJson (Join-Path $root "$($draft.dir)/초안묶음.json")
+        Assert-NoticeEqual $saved.session_sha256.Length 64 '회차 값 파일 해시 저장'
+        Assert-NoticeEqual $saved.bundle.bundle_sha256.Length 64 '템플릿 묶음 해시 저장'
+        Set-FixtureSession -Location '신관'
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1 @('1=본관')) 'draft_basis_changed'
+        $null = Invoke-NoticeTest @{ Action = 'make-list'; Dir = $draft.dir; Items = '1' } 2 'item_blocked'
+        $draft = Get-FixtureDraft
+        New-FixtureFile $fixture.path ((Get-Content -LiteralPath (Join-Path $root $fixture.path) -Raw -Encoding UTF8) + "`n")
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'draft_basis_changed'
+        $draft = Get-FixtureDraft
+        [IO.File]::Delete((Join-Path $root $fixture.origin))
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'draft_basis_changed'
+        [IO.File]::Delete((Join-Path $root "지식/공지/회차/$sessionId.json"))
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'draft_basis_changed'
+    }
+    C4 = {
+        $date = [datetime]::new($today.Year + 1, 1, 8)
+        Set-FixtureSession -Date $date
+        $draft = Get-FixtureDraft
+        $year = $date.Year
+        $previousYear = ($year - 1) % 100
+        $wrong = Format-NoticeDate $date.AddDays(1) '요일'
+        foreach ($case in @(
+            @("$year-01-08($wrong)", 'weekday_mismatch'),
+            @("$year-02-30", 'bad_date'),
+            @("$year.02.30", 'bad_date'),
+            @("${previousYear}년 1월 8일", 'year_mismatch'),
+            @('２월 ３０일', 'bad_date')
+        )) {
+            $script:testName = "C4 $($case[0])"
+            Update-FixtureDraft $draft $case[0]
+            Assert-NoticeFinding (Get-FixtureCheck $draft 1) $case[1]
+        }
+        $draft = Get-FixtureDraft
+        $text = [IO.File]::ReadAllText((Join-Path $root "$($draft.dir)/$($draft.items[0].file)"))
+        $script:testName = 'C4 요일명'
+        Update-FixtureDraft $draft $text.Replace((Format-NoticeDate $date '요일명'), "$($wrong)요일")
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'weekday_mismatch'
+
+        $pattern = 'yy년MM월dd일 요일명'
+        $value = Format-NoticeDate $originalDate $pattern
+        $origin = $fixture.text.Replace('강사 안내', "강사 안내 $value")
+        New-FixtureFile $fixture.origin $origin
+        $fixture.data.source_sha256 = Get-NoticeTextHash $origin
+        $fixture.data.messages[1].fills = @(@{ blank = '시작날짜'; format = $pattern; original = $value; occurrence = 'all' })
+        New-FixtureJson $fixture.path $fixture.data
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        $draft = Get-FixtureDraft '2'
+        $script:testName = 'C4 날짜 형식의 전각 숫자'
+        Update-FixtureDraft $draft ("강사 안내 " + (Format-NoticeDate $date $pattern).Replace('08일', '３２일')) 2
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'bad_date' 2
+    }
+    C5 = {
+        Set-FixtureSession -Id $previousId -Location '12차' -Date $previousDate
+        Set-FixtureSession -Location '2차'
+        $draft = Get-FixtureDraft
+        Update-FixtureDraft $draft '12차 안내'
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'stale_value'
+        Set-FixtureSession -Id $previousId -Location '2차' -Date $previousDate
+        Set-FixtureSession -Location '3차'
+        $draft = Get-FixtureDraft
+        Update-FixtureDraft $draft '12차 회의실'
+        Assert-NoticeEqual ((Get-FixtureCheck $draft 0).items[0].findings.code -ccontains 'stale_value') $false '숫자 내부는 지난 회차 값이 아님'
+
+        $origin = $fixture.text.Replace("첫 글 $emoji", "첫 글 $emoji — 차수")
+        New-FixtureFile $fixture.origin $origin
+        $fixture.data.source_sha256 = Get-NoticeTextHash $origin
+        $fixture.data.messages[0].fills += @{ blank = '차수'; original = '차수'; occurrence = 'all' }
+        New-FixtureJson $fixture.path $fixture.data
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        $sessionPath = "지식/공지/회차/$sessionId.json"
+        $session = Read-NoticeJson (Join-Path $root $sessionPath)
+        $session.values.차수 = '2차'
+        New-FixtureJson $sessionPath $session
+        $draft = Get-FixtureDraft
+        $text = [IO.File]::ReadAllText((Join-Path $root "$($draft.dir)/$($draft.items[0].file)"))
+        Update-FixtureDraft $draft ($text + '2차 안내')
+        $finding = (Get-FixtureCheck $draft 1).items[0].findings | Where-Object { $_.code -ceq 'stale_value' -and $_.text -ceq '2차' }
+        Assert-NoticeEqual $finding.count 1 '다른 빈칸의 현재 값은 빼고 본문에 남은 값만 막음'
+    }
+    C6 = {
+        foreach ($private in @(('010','0000','0000' -join '-'), 'help@example.com', ('999999','1999999' -join '-'))) {
+            New-FixtureFile '지식/받은자료/개인정보_시험.txt' "합성 공지 $private"
+            $null = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = '개인정보_시험'; From = '지식/받은자료/개인정보_시험.txt' } 2 'source_private_shape'
+        }
+        Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '지식/공지/원본/개인정보_시험'))) $false '거부된 원본 등록으로 폴더를 만들지 않음'
+        $origin = $fixture.text.Replace('강사 안내', '강사 안내 help@example.com')
+        New-FixtureFile $fixture.origin $origin
+        $fixture.data.source_sha256 = Get-NoticeTextHash $origin
+        New-FixtureJson $fixture.path $fixture.data
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId } 1) 'source_private_shape'
+    }
+    C8_C9 = {
+        $settings.rooms += @(
+            @{ name = '○○ 사람 겹침 시험방'; members = 5; notice = $true; notice_name = '행정 담당' }
+            @{ name = '○○ 종류 겹침 시험방'; members = 5; notice = $true; notice_name = '뜻 모를 곳' }
+        )
+        try {
+            New-FixtureJson '기관설정/카톡/방목록.json' $settings
+            $fixture.data.messages += (New-FixtureMessage 8 '뜻 모를 곳' 7 7)
+            New-FixtureJson $fixture.path $fixture.data
+            $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+            $draft = Get-FixtureDraft '1,3,8'
+            foreach ($number in 3,8) {
+                Assert-NoticeFinding $draft 'target_kind_conflict' $number
+                $null = Invoke-NoticeTest @{ Action = 'make-list'; Dir = $draft.dir; Items = "$number" } 2 'item_not_sendable'
+            }
+            $null = Invoke-NoticeTest @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '1' }
+            $again = Get-FixtureDraft '1,2'
+            $arg = @{ Action = 'make-list'; Dir = $again.dir; Items = '1' }
+            $null = Invoke-NoticeTest $arg 2 'manual_resend_required'
+            $arg.Resend = '1'
+            $null = Invoke-NoticeTest $arg
+            $arg.Remove('Resend')
+            Update-FixtureDraft $again '내용이 다른 공지'
+            $null = Invoke-NoticeTest $arg
+        } finally { $settings.rooms = @($settings.rooms[0..2]) }
+    }
+    C17 = {
+        $fixture.data.messages[0].when = 'D-2147483648'
+        New-FixtureJson $fixture.path $fixture.data
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        $null = Invoke-NoticeTest @{ Action = 'draft'; Bundle = $bundleId; Session = $sessionId; Only = '1' } 2 'bundle_invalid'
+        Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '결과'))) $false '초안과 부모 폴더 모두 생기지 않음'
+        $draft = Get-FixtureDraft '2'
+        $path = Join-Path $root $draft.report_path
+        [IO.File]::Delete($path)
+        $null = [IO.Directory]::CreateDirectory($path)
+        $checkPath = Join-Path $root $draft.check_path
+        $previousCheckHash = Get-NoticeHash ([IO.File]::ReadAllBytes($checkPath))
+        $null = Invoke-NoticeTest @{ Action = 'make-list'; Dir = $draft.dir; Items = '2' } 2 'path_invalid'
+        Assert-NoticeEqual (Get-NoticeHash ([IO.File]::ReadAllBytes($checkPath))) $previousCheckHash '두 번째 출력 경로가 막히면 원래 점검 파일 유지'
+        Assert-NoticeEqual @(Get-ChildItem -LiteralPath (Join-Path $root $draft.dir) -File).Count 3 '거부된 목록과 임시 파일을 남기지 않음'
+    }
+    C18_C21 = {
+        $jsonPath = Join-Path $root '지식/받은자료/유니코드.json'
+        $valid = '{"emoji":"\uD83D\uDE00","literal":"\\uD800","replacement":"\uFFFD"}'
+        New-FixtureFile '지식/받은자료/유니코드.json' $valid
+        $parsed = Read-NoticeJson $jsonPath
+        Assert-NoticeEqual $parsed.emoji '😀' '짝 맞는 서로게이트'
+        Assert-NoticeEqual $parsed.literal '\uD800' '글로 적은 이스케이프'
+        Assert-NoticeEqual $parsed.replacement ([string][char]0xFFFD) '실제 대체 문자는 유효한 유니코드'
+        foreach ($invalid in @('{"bad":"\uD800"}','{"bad":"\uDC00"}','{"bad":"\uD800\uD800"}','{"\uD800":"bad"}')) {
+            New-FixtureFile '지식/받은자료/유니코드.json' $invalid
+            $rejected = $false
+            try { $null = Read-NoticeJson $jsonPath } catch { $rejected = $true }
+            Assert-NoticeEqual $rejected $true '짝 없는 유니코드 거부'
+        }
+        [IO.File]::WriteAllBytes($jsonPath, [byte[]]@(123,34,192,175,34,58,48,125))
+        $rejected = $false
+        try { $null = Read-NoticeJson $jsonPath } catch { $rejected = $true }
+        Assert-NoticeEqual $rejected $true '잘못 인코딩된 바이트 거부'
+        $fixture.data.blanks += @(@{ name = 'PLACE'; type = 'text' }, @{ name = 'place'; type = 'text' })
+        $fixture.data.source_values['PLACE'] = '시험용 값'
+        New-FixtureJson $fixture.path $fixture.data
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'verify'; Bundle = $bundleId } 1) 'bundle_invalid'
+    }
+    C22_D1 = {
+        $draft = Get-FixtureDraft '1,2'
+        foreach ($grapheme in @('👨‍👩‍👧','🇰🇷','👍🏽',"q$([char]0x0301)")) {
+            $edge = ('가' * 39) + $grapheme
+            Update-FixtureDraft $draft ($edge + '끝')
+            Assert-NoticeEqual (Get-FixtureCheck $draft 0).items[0].first_line ($edge + '…') '문자소를 나누지 않고 40자 요약'
+        }
+        $clipboardFixture = @{ value = '' }
+        function Set-Clipboard {
+            param([string]$Value)
+            $clipboardFixture.value = $Value
+        }
+        try {
+            $exact = "`n  복사 😀  `r`n`n`t$([char]0x1100)$([char]0x1161) `n"
+            $expected = $exact -replace '\r\n?|\n', "`r`n"
+            Update-FixtureDraft $draft $exact
+            $arg = @{ Action = 'copy'; Dir = $draft.dir; Items = '1' }
+            $reply = Invoke-NoticeTest $arg
+            Assert-NoticeEqual $reply.result 'copied' '복사 결과'
+            Assert-NoticeEqual $reply.chars $expected.Length '복사한 글자 수'
+            Assert-NoticeEqual (Get-NoticeTextHash $clipboardFixture.value) (Get-NoticeTextHash $expected) '공백, 이모지, 분해 한글과 CRLF 보존'
+            Update-FixtureDraft $draft '[직접 입력: 이름]'
+            Assert-NoticeEqual (Invoke-NoticeTest $arg 1).result 'blocked' '막음이 있는 글 복사 금지'
+            Assert-NoticeEqual (Get-NoticeTextHash $clipboardFixture.value) (Get-NoticeTextHash $expected) '막힌 글은 클립보드를 바꾸지 않음'
+            $arg.Items = '1,2'
+            Assert-NoticeEqual (Invoke-NoticeTest $arg 2 'copy_one_item').result 'rejected' '여러 번호 복사 거부'
+        } finally { Remove-Item Function:\Set-Clipboard }
     }
 }
 

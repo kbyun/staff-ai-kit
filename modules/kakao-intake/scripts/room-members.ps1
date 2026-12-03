@@ -19,6 +19,7 @@ function Invoke-KakaoRoomMembers {
         if ($Action -eq 'Show') { return 0 }
         return 1
     }
+    $id = Get-KakaoAdapterId $roomConfig
     $Output.members_registered = $roomConfig.members
     $Output.members_expected = $roomConfig.members
     $membersHash = Get-KakaoOptionalHash $Paths.Members
@@ -29,16 +30,18 @@ function Invoke-KakaoRoomMembers {
         $Output.confirmation_reason = 'confirmation_invalid'
         $Output.message = '이 PC의 인원 확인 파일을 읽을 수 없습니다. 방 인원을 확인하고 다시 알려 주세요.'
     } elseif ($null -ne $confirmation) {
-        if ($confirmation.registered -eq $roomConfig.members) {
-            $Output.confirmation_used = $true
-            $Output.members_expected = $confirmation.members
-        } else {
+        if ($confirmation.registered -ne $roomConfig.members) {
             $Output.confirmation_reason = 'registered_members_changed'
             $Output.message = '관리자가 등록 인원을 바꿔 이 PC의 확인은 쓰지 않습니다.'
+        } elseif ((Get-KakaoField $confirmation 'adapter') -cne $id) {
+            $Output.confirmation_reason = 'confirmation_source_changed'
+            $Output.message = '예전 확인의 출처가 다르거나 기록되어 있지 않습니다. 지금 방 인원을 다시 확인해 주세요.'
+        } else {
+            $Output.confirmation_used = $true
+            $Output.members_expected = $confirmation.members
         }
     }
     try {
-        $id = Get-KakaoAdapterId $roomConfig
         if ($id -cin @('uia', 'fake')) {
             $adapter = Get-KakaoAdapter $id
             $inspectArgs = @{ Room = $Room }
@@ -58,9 +61,11 @@ function Invoke-KakaoRoomMembers {
         $Output.message = '다른 방일 수 있습니다. 관리자에게 등록 인원을 고쳐 달라고 하세요.'
         return 1
     }
+    $evidence = 'uia_exact_title_and_members'
+    if ($id -ceq 'fake') { $evidence = 'fake_simulated_confirmation' }
     $entry = [ordered]@{
         room = $Room; registered = $roomConfig.members; members = $Members
-        confirmed_at = [DateTimeOffset]::Now.ToString('o'); evidence = 'uia_exact_title_and_members'
+        confirmed_at = [DateTimeOffset]::Now.ToString('o'); adapter = $id; evidence = $evidence
     }
     $updated = [ordered]@{
         format = 'staff-kakao-members/1'
@@ -85,6 +90,7 @@ function Invoke-KakaoRoomMembers {
     $Output.confirmation_used = $true
     $Output.confirmation_reason = $null
     $Output.message = '이 PC의 공지에 쓸 방 인원을 확인했습니다.'
+    if ($id -ceq 'fake') { $Output.message = '시험 자료에서 공지에 쓸 방 인원을 확인했습니다.' }
     $Output.members_expected = $Members
     $Output.result = 'confirmed'
     return 0

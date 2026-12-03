@@ -54,7 +54,11 @@ function Get-KakaoNoticeMembersFile {
             if ($row.room -isnot [string] -or [string]::IsNullOrWhiteSpace($row.room) -or -not $names.Add($row.room) -or
                 -not (Test-KakaoInteger $row.registered 1) -or -not (Test-KakaoInteger $row.members 1) -or
                 -not (Test-KakaoMemberChange $row.registered $row.members) -or
-                $row.evidence -cne 'uia_exact_title_and_members') { throw '인원 확인 형식 오류' }
+                $row.evidence -cnotin @('uia_exact_title_and_members', 'fake_simulated_confirmation')) { throw '인원 확인 형식 오류' }
+            $adapter = Get-KakaoField $row 'adapter'
+            if (($null -ne $adapter -and $adapter -cnotin @('uia', 'fake')) -or
+                ($row.evidence -ceq 'fake_simulated_confirmation' -and $adapter -cne 'fake') -or
+                ($row.evidence -ceq 'uia_exact_title_and_members' -and $adapter -ceq 'fake')) { throw '인원 확인 출처 오류' }
             $null = ConvertTo-KakaoTime $row.confirmed_at
         }
         return [pscustomobject]@{ Rooms = $saved.rooms; Invalid = $false }

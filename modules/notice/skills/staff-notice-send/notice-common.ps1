@@ -5,6 +5,8 @@ $script:NoticeStringDate = (Get-Command ConvertFrom-Json).Parameters.ContainsKey
 $script:NoticeId = '^[0-9A-Za-z가-힣][0-9A-Za-z가-힣_-]{0,39}\z'
 $script:NoticeBlank = '^[0-9A-Za-z가-힣_]{1,20}\z'
 $script:NoticeWhen = '^(?<base>D|끝)(?<offset>0|[+-][0-9]+)(?: (?:[01][0-9]|2[0-3]):[0-5][0-9])?\z'
+$script:NoticeDateTokens = [regex]'yyyy|yy|MM|dd|요일명|요일|M|d|[A-Za-z]'
+$script:NoticePrivateShape = [regex]'(?:\+82|0)\d{1,2}[ .)-]*\d{3,4}[ .-]*\d{4}|[^\s@]+@[^\s@]+\.[^\s@]+|\d{6}[- ]?[1-8]\d{6}'
 
 function Stop-Notice {
     param([string]$Code, [string]$Message)
@@ -63,6 +65,59 @@ function Get-NoticeFileNamePart {
     return $safe.Substring(0, [Math]::Min(30, $safe.Length))
 }
 
+function Test-NoticeCloudReparseTag {
+    param([uint32]$Tag)
+    # IO_REPARSE_TAG_CLOUD ... CLOUD_F와 이전 OneDrive 태그.
+    return (($Tag -band 4294905855) -eq 2415919130 -or $Tag -eq 2147483681)
+}
+
+function Get-NoticeReparseTag {
+    param([string]$Path)
+    if ($null -eq ('StaffNoticeFileTag' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class StaffNoticeFileTag {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FindData {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, AccessTime, WriteTime;
+        public uint SizeHigh, SizeLow, ReparseTag, Reserved;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string ShortName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr FindFirstFileW(string path, out FindData data);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool FindClose(IntPtr handle);
+
+    public static uint Read(string path) {
+        FindData data;
+        IntPtr handle = FindFirstFileW(path, out data);
+        if (handle == new IntPtr(-1)) throw new IOException("Cannot read reparse tag.");
+        try {
+            return (data.Attributes & 0x400) != 0 ? data.ReparseTag : 0;
+        } finally {
+            FindClose(handle);
+        }
+    }
+}
+'@
+    }
+    return [StaffNoticeFileTag]::Read($Path)
+}
+
+function Assert-NoticePathAttributes {
+    param([string]$Path, [IO.FileAttributes]$Attributes)
+    if (-not ($Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    if ($env:OS -eq 'Windows_NT' -and (Test-NoticeCloudReparseTag (Get-NoticeReparseTag $Path))) { return }
+    Stop-Notice 'path_invalid' '바로가기 대신 업무 폴더 안에 있는 파일이나 폴더를 골라 주세요.'
+}
+
 function Resolve-NoticePath {
     param([string]$Relative, [string[]]$AllowedRoots = @('지식','기관설정','내설정','결과'))
     $parts = $Relative -split '[\\/]'
@@ -70,6 +125,7 @@ function Resolve-NoticePath {
         Stop-Notice 'path_invalid' '업무 폴더 안에서 지정된 파일이나 폴더를 골라 주세요.'
     }
     $path = $script:NoticeRoot
+    Assert-NoticePathAttributes $path ([IO.File]::GetAttributes($path))
     foreach ($part in $parts) {
         if ($part -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{Cc}]' -or $part -cne $part.Trim() -or
             $part.EndsWith('.') -or $part -match '^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|\z)') {
@@ -79,9 +135,7 @@ function Resolve-NoticePath {
         try { $attributes = [IO.File]::GetAttributes($path) }
         catch [IO.FileNotFoundException] { continue }
         catch [IO.DirectoryNotFoundException] { continue }
-        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
-            Stop-Notice 'path_invalid' '바로가기 대신 업무 폴더 안에 있는 파일이나 폴더를 골라 주세요.'
-        }
+        Assert-NoticePathAttributes $path $attributes
     }
     return $path
 }
@@ -92,7 +146,7 @@ function Read-NoticeText {
 }
 
 function ConvertFrom-NoticeBytes {
-    param([byte[]]$Bytes, [switch]$AllowCp949)
+    param([byte[]]$Bytes, [switch]$AllowCp949, [switch]$PreserveText)
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) {
         $value = $script:NoticeUtf8.GetString($bytes, 3, $bytes.Length - 3)
     } elseif ($bytes.Length -ge 2 -and (($bytes[0] -eq 255 -and $bytes[1] -eq 254) -or
@@ -110,6 +164,7 @@ function ConvertFrom-NoticeBytes {
             $value = $encoding.GetString($bytes)
         }
     }
+    if ($PreserveText) { return $value }
     return (ConvertTo-NoticeNormalizedText $value)
 }
 
@@ -127,8 +182,17 @@ function Update-NoticeValueText {
 
 function Read-NoticeJson {
     param([string]$Path)
-    $value = Read-NoticeText $Path
+    ConvertFrom-NoticeJson (Read-NoticeText $Path)
+}
+
+function ConvertFrom-NoticeJson {
+    param([string]$Value)
     if ($value -notmatch '^\s*\{') { throw 'JSON 파일의 첫 글자는 { 이어야 합니다.' }
+    # JSON 변환기가 잘못된 서로게이트를 대체 문자로 바꾸기 전에 검사한다.
+    $escapes = '(?i)\\(?:uD[89AB][0-9A-F]{2}\\uD[CDEF][0-9A-F]{2}|u(?<unpaired>D[89A-F][0-9A-F]{2})|u[0-9A-F]{4}|[^u])'
+    foreach ($escape in [regex]::Matches($Value, $escapes)) {
+        if ($escape.Groups['unpaired'].Success) { throw 'JSON 파일에 짝이 맞지 않는 유니코드 글자가 있습니다.' }
+    }
     if ($script:NoticeStringDate) { return (ConvertFrom-Json -InputObject $value -DateKind String) }
     return (ConvertFrom-Json -InputObject $value)
 }
@@ -146,6 +210,42 @@ function Write-NoticeFile {
     } finally {
         [IO.File]::Delete($temp)
         [IO.File]::Delete("$temp.bak")
+    }
+}
+
+function Write-NoticeFiles {
+    param($Files, [string]$CreateOnly)
+    $batch = [Collections.Generic.List[object]]::new()
+    $completed = $false
+    try {
+        foreach ($file in $Files.Keys) {
+            if ([IO.Directory]::Exists($file)) {
+                Stop-Notice 'path_invalid' '결과 파일을 저장할 자리에 같은 이름의 폴더가 있습니다.'
+            }
+            $temp = "$file.$([Guid]::NewGuid().ToString('N')).tmp"
+            $batch.Add(@{ path = $file; temp = $temp; backup = "$temp.bak"; committed = $false; replaced = $false })
+            [IO.File]::WriteAllText($temp, $Files[$file], $script:NoticeUtf8)
+        }
+        foreach ($entry in $batch) {
+            if ($entry.path -cne $CreateOnly -and [IO.File]::Exists($entry.path)) {
+                [IO.File]::Replace($entry.temp, $entry.path, $entry.backup)
+                $entry.replaced = $true
+            } else {
+                [IO.File]::Move($entry.temp, $entry.path)
+            }
+            $entry.committed = $true
+        }
+        $completed = $true
+    } finally {
+        for ($index = $batch.Count - 1; $index -ge 0; $index--) {
+            $entry = $batch[$index]
+            if (-not $completed -and $entry.committed) {
+                if ($entry.replaced) { [IO.File]::Replace($entry.backup, $entry.path, $entry.temp) }
+                else { [IO.File]::Delete($entry.path) }
+            }
+            [IO.File]::Delete($entry.temp)
+            [IO.File]::Delete($entry.backup)
+        }
     }
 }
 
@@ -202,8 +302,7 @@ function ConvertTo-NoticeDate {
 
 function Format-NoticeDate {
     param([datetime]$Date, [string]$Pattern)
-    $tokens = [regex]'yyyy|yy|MM|dd|요일명|요일|M|d|[A-Za-z]'
-    return $tokens.Replace($Pattern, {
+    return $script:NoticeDateTokens.Replace($Pattern, {
         param($match)
         switch -CaseSensitive ($match.Value) {
             '요일명' { $script:NoticeKorean.DateTimeFormat.GetDayName($Date.DayOfWeek) }
@@ -215,17 +314,33 @@ function Format-NoticeDate {
     })
 }
 
+function ConvertTo-NoticeDateNumber {
+    param([string]$Text)
+    if (-not $Text) { return 0 }
+    $number = 0
+    foreach ($digit in $Text.ToCharArray()) {
+        $number = $number * 10 + [Globalization.CharUnicodeInfo]::GetDecimalDigitValue($digit)
+    }
+    return $number
+}
+
 function Get-NoticeDateMatches {
     param([string]$Text)
-    $weekday = '(?:(?<y>\d{4})\s*[년./-]\s*)?(?<m>\d{1,2})\s*(?:월|[./])\s*(?<d>\d{1,2})\s*(?:일|\.)?\s*[(（]\s*(?<w>[일월화수목금토])(?:요일)?\s*[)）]'
-    $ending = [regex]'\G\s*[~∼～-]\s*(?<tail>(?<d>\d{1,2})\s*일?\s*[(（]\s*(?<w>[일월화수목금토])(?:요일)?\s*[)）])'
-    foreach ($match in [regex]::Matches($Text, "$weekday|(?:(?<y>\d{4})\s*년\s*)?(?<m>\d{1,2})\s*월\s*(?<d>\d{1,2})\s*일")) {
-        $month = [int]$match.Groups['m'].Value
-        $day = [int]$match.Groups['d'].Value
-        $year = [int]$match.Groups['y'].Value
+    $digits = '\d{1,2}'
+    $yearPattern = '(?<y>\d{4}|\d{2})'
+    $weekday = '\s*[(（]\s*(?<w>[일월화수목금토])(?:요일)?\s*[)）]'
+    $korean = "(?:${yearPattern}\s*년\s*)?(?<m>$digits)\s*월\s*(?<d>$digits)\s*일"
+    $numeric = "${yearPattern}\s*(?<sep>[./-])\s*(?<m>$digits)\s*\k<sep>\s*(?<d>$digits)"
+    $shortDate = "(?<m>$digits)\s*[./-]\s*(?<d>$digits)\.?$weekday"
+    $ending = [regex]"\G\s*[~∼～-]\s*(?<tail>(?<d>$digits)\s*일?$weekday)"
+    foreach ($match in [regex]::Matches($Text, "(?<!\d)(?:$korean(?:$weekday)?|$numeric(?!\d)(?:\.?(?:$weekday)|\.)?|$shortDate)")) {
+        $month = ConvertTo-NoticeDateNumber $match.Groups['m'].Value
+        $day = ConvertTo-NoticeDateNumber $match.Groups['d'].Value
+        $year = ConvertTo-NoticeDateNumber $match.Groups['y'].Value
         $date = [pscustomobject]@{
             text = $match.Value; index = $match.Index; year = $year; month = $month; day = $day
             explicit_year = $match.Groups['y'].Success
+            short_year = $match.Groups['y'].Length -eq 2
             weekday = $match.Groups['w'].Value; start = $null
         }
         $date
@@ -234,8 +349,8 @@ function Get-NoticeDateMatches {
             if ($tail.Success) {
                 [pscustomobject]@{
                     text = $tail.Groups['tail'].Value; index = $tail.Groups['tail'].Index
-                    year = $year; month = $month; day = [int]$tail.Groups['d'].Value
-                    explicit_year = $date.explicit_year
+                    year = $year; month = $month; day = ConvertTo-NoticeDateNumber $tail.Groups['d'].Value
+                    explicit_year = $date.explicit_year; short_year = $false
                     weekday = $tail.Groups['w'].Value; start = $date
                 }
             }
@@ -255,6 +370,8 @@ function Resolve-NoticeDateMatch {
         if ($Match.day -lt $begin.Day) {
             if ($month -eq 12) { $month = 1; $year++ } else { $month++ }
         }
+    } elseif ($Match.short_year) {
+        $year = $Base.Year - ($Base.Year % 100) + $year
     } elseif (-not $Match.explicit_year) {
         $year = $Base.Year
     }
@@ -274,13 +391,18 @@ function Get-NoticeFinding {
 }
 
 function Get-NoticeMatches {
-    param([string]$Text, [string]$Value)
+    param([string]$Text, [string]$Value, [switch]$Bounded)
     if (-not $Value) { return }
     $start = 0
     while ($start -le ($Text.Length - $Value.Length)) {
         $index = $Text.IndexOf($Value, $start, [StringComparison]::Ordinal)
         if ($index -lt 0) { break }
-        $index
+        $end = $index + $Value.Length
+        if (-not $Bounded -or
+            (-not ($index -gt 0 -and [char]::IsDigit($Value[0]) -and [char]::IsDigit($Text[$index - 1])) -and
+             -not ($end -lt $Text.Length -and [char]::IsDigit($Value[$Value.Length - 1]) -and [char]::IsDigit($Text[$end])))) {
+            $index
+        }
         $start = $index + $Value.Length
     }
 }
@@ -334,7 +456,10 @@ function Get-NoticeBundleLocations {
 function Read-NoticeBundleDefinition {
     param($Location, $Findings)
     $path = Resolve-NoticePath "$($Location.rel)/묶음.json"
-    try { $data = Read-NoticeJson $path }
+    try {
+        $definitionBytes = [IO.File]::ReadAllBytes($path)
+        $data = ConvertFrom-NoticeJson (ConvertFrom-NoticeBytes $definitionBytes)
+    }
     catch { Stop-Notice 'bundle_invalid' '묶음.json을 읽지 못했습니다. 공지 묶음의 설명 파일을 확인해 주세요.' }
 
     foreach ($name in @('format','id','name','work','source','source_sha256','created','source_values','blanks','messages')) {
@@ -354,10 +479,11 @@ function Read-NoticeBundleDefinition {
     Add-NoticeUnknownFields $data @('format','id','name','work','source','source_sha256','created','source_values','base_date','end_date','blanks','messages') '' $Findings
 
     $types = New-NoticeMap
+    $blankNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($blank in $data.blanks) {
         $name = Get-NoticeField $blank 'name'
         $type = Get-NoticeField $blank 'type'
-        Assert-NoticeBundle ($name -is [string] -and $name -cmatch $script:NoticeBlank -and -not $types.ContainsKey($name)) 'blanks.name'
+        Assert-NoticeBundle ($name -is [string] -and $name -cmatch $script:NoticeBlank -and $blankNames.Add($name)) 'blanks.name'
         Assert-NoticeBundle ($type -cin @('date','text')) 'blanks.type'
         $types.Add($name, $type)
         $value = Get-NoticeField $data.source_values $name
@@ -420,7 +546,7 @@ function Read-NoticeBundleDefinition {
             Add-NoticeUnknownFields $fill @('blank','format','original','occurrence') "$no.fills." $Findings
         }
     }
-    return @{ data = $data; types = $types }
+    return @{ data = $data; types = $types; sha256 = Get-NoticeHash $definitionBytes }
 }
 
 function Test-NoticeTimestamp {
@@ -440,24 +566,29 @@ function Get-NoticeTemplateSlot {
 }
 
 function Expand-NoticeTemplate {
-    param([string]$Text, $Values, $Fills, [switch]$Preview)
+    param([string]$Text, $Values, $Fills, [switch]$Preview, $Spans)
     if (-not $Fills) { return $Text }
     $slots = New-NoticeMap
     foreach ($fill in $Fills) { $slots[(Get-NoticeTemplateSlot $fill)] = $fill }
     $tokens = @($slots.Keys | Sort-Object -Property { $_.Length } -Descending | ForEach-Object { [regex]::Escape($_) })
+    $offset = @{ delta = 0 }
     return [regex]::Replace($Text, ($tokens -join '|'), {
         param($match)
         $fill = $slots[$match.Value]
         $name = $fill.blank
         if ($Preview) { return "【$name】" }
         $value = Get-NoticeField $Values $name
-        if ($null -eq $value -or $value -ceq '') { return ('{{' + $name + '}}') }
-        if ($fill.format) {
+        $date = $null
+        if ($null -eq $value -or $value -ceq '') { $rendered = '{{' + $name + '}}' }
+        elseif ($fill.format) {
             $date = ConvertTo-NoticeDate $value
-            if ($null -eq $date) { return ('{{' + $name + '}}') }
-            return (Format-NoticeDate $date $fill.format)
+            $rendered = if ($null -eq $date) { '{{' + $name + '}}' } else { Format-NoticeDate $date $fill.format }
+        } else { $rendered = $value }
+        if ($null -ne $Spans) {
+            $Spans.Add(@{ index = $match.Index + $offset.delta; text = $rendered; fill = $fill; date = $date })
+            $offset.delta += $rendered.Length - $match.Length
         }
-        return $value
+        return $rendered
     })
 }
 
@@ -498,6 +629,11 @@ function New-NoticeTemplate {
     }
     $outside.Add($Original.Substring($cursor))
     $null = $builder.Append($outside[$outside.Count - 1])
+    foreach ($match in $script:NoticePrivateShape.Matches($Original)) {
+        if (-not ($slots | Where-Object { $_.index -le $match.Index -and ($_.index + $_.length) -ge ($match.Index + $match.Length) } | Select-Object -First 1)) {
+            Stop-Notice 'source_private_shape' "$($Entry.no)번 원본에 연락처나 주민번호처럼 보이는 내용이 있습니다. 해당 글자 전체를 빈칸으로 지정하거나 원본에서 지워 주세요."
+        }
+    }
     $template = $builder.ToString()
     if (-not [string]::Equals((Expand-NoticeTemplate $template $Values $Entry.fills), $Original, [StringComparison]::Ordinal)) {
         Stop-Notice 'roundtrip_mismatch' "$($Entry.no)번 글의 빈칸을 원래 값으로 채운 결과가 원본과 다릅니다."
@@ -581,16 +717,25 @@ function Get-NoticeBundle {
     }
     $blocked = 'block' -cin @($findings | ForEach-Object { $_.level })
     if ($Build -and -not $blocked) {
+        $files = [ordered]@{}
         foreach ($message in $messages) {
             $template = $templates[$message.no]
             if (-not [IO.File]::Exists($template.path) -or
                 (Get-NoticeHash ([IO.File]::ReadAllBytes($template.path))) -cne (Get-NoticeTextHash $template.text)) {
-                Write-NoticeFile $template.path $template.text
+                $files.Add($template.path, $template.text)
             }
         }
+        Write-NoticeFiles $files
         return (Get-NoticeBundle $Location)
     }
-    return @{ definition = $definition; templates = $templates; findings = $findings.ToArray(); messages = $messages.ToArray(); blocked = $blocked; location = $Location }
+    $hash = if (-not $blocked) {
+        $hashes = @($definition.sha256, $definition.data.source_sha256)
+        foreach ($no in ($templates.Keys | Sort-Object)) {
+            $hashes += Get-NoticeTextHash $templates[$no].text
+        }
+        Get-NoticeTextHash ($hashes -join "`n")
+    }
+    return @{ definition = $definition; templates = $templates; findings = $findings.ToArray(); messages = $messages.ToArray(); blocked = $blocked; location = $Location; sha256 = $hash }
 }
 
 function Get-NoticeWorkBundles {
@@ -606,9 +751,14 @@ function Get-NoticeWorkBundles {
 function Get-NoticeWorkBlanks {
     param($Locations)
     $types = New-NoticeMap
+    $spellings = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($location in $Locations) {
         $definition = Read-NoticeBundleDefinition $location ([Collections.Generic.List[object]]::new())
         foreach ($name in $definition.types.Keys) {
+            if ($spellings.ContainsKey($name) -and $spellings[$name] -cne $name) {
+                Stop-Notice 'blank_name_conflict' "여러 묶음에서 「$name」의 영문 대소문자를 다르게 적었습니다. 같은 이름으로 맞춰 주세요."
+            }
+            $spellings[$name] = $name
             if ($types.ContainsKey($name) -and $types[$name] -cne $definition.types[$name]) {
                 Stop-Notice 'blank_type_conflict' "「$name」을 한 공지에서는 날짜로, 다른 공지에서는 글로 등록했습니다. 빈칸 종류를 맞춰 주세요."
             }
@@ -619,11 +769,15 @@ function Get-NoticeWorkBlanks {
 }
 
 function Read-NoticeSession {
-    param([string]$Id, $Types)
+    param([string]$Id, $Types, [ref]$Sha256)
     if ($Id -cnotmatch $script:NoticeId) { Stop-Notice 'session_invalid' '회차 이름을 확인해 주세요.' }
     $path = Resolve-NoticePath "지식/공지/회차/$Id.json"
     if (-not [IO.File]::Exists($path)) { Stop-Notice 'session_missing' '회차 값 파일을 찾지 못했습니다.' }
-    try { $data = Read-NoticeJson $path }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $data = ConvertFrom-NoticeJson (ConvertFrom-NoticeBytes $bytes)
+        if ($null -ne $Sha256) { $Sha256.Value = Get-NoticeHash $bytes }
+    }
     catch { Stop-Notice 'session_invalid' '회차 값 파일을 읽을 수 없습니다.' }
     if ($data.format -cne 'staff-notice-session/1' -or $data.id -cne $Id -or
         $data.work -isnot [string] -or -not $data.work.Trim() -or -not (Test-NoticeObject $data.values) -or
@@ -703,9 +857,11 @@ function Get-NoticeTargetState {
     $room = $null
     $members = $null
     $status = 'person'
+    if ($TargetType -cne 'room') {
+        return @{ type = $TargetType; status = $status; room = $null; members = $null; conflict = $Settings.rooms.ContainsKey($Name) }
+    }
     if ($Settings.rooms.ContainsKey($Name)) {
         $entry = $Settings.rooms[$Name]
-        $TargetType = 'room'
         $room = $entry.name
         $members = $entry.members
         $status = if ($entry.allowed -and $Settings.enabled) { 'room_ready' } else { 'room_not_allowed' }

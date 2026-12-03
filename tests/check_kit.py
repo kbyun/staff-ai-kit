@@ -91,7 +91,7 @@ foreach ($path in (ConvertFrom-Json $env:STAFF_KIT_CHECK_PS1_PATHS)) {
     $nodes = $ast.FindAll({ param($node)
         $kind = $node.GetType().Name
         return $kind -in @('TernaryExpressionAst', 'PipelineChainAst', 'BinaryExpressionAst',
-            'AssignmentStatementAst', 'CommandAst')
+            'AssignmentStatementAst', 'CommandAst', 'IndexExpressionAst')
     }, $true)
     foreach ($node in $nodes) {
         $reason = $null
@@ -101,6 +101,21 @@ foreach ($path in (ConvertFrom-Json $env:STAFF_KIT_CHECK_PS1_PATHS)) {
         elseif ($kind -in @('BinaryExpressionAst', 'AssignmentStatementAst')) {
             if ([string]$node.Operator -in @('QuestionQuestion', 'QuestionQuestionEquals')) {
                 $reason = 'null 병합 연산자'
+            }
+        } elseif ($kind -eq 'IndexExpressionAst' -and
+            $node.Index -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+            # 5.1은 메서드 인수 안의 다차원 인덱스 쉼표를 인수 구분자로
+            # 해석합니다. 괄호·식 블록으로 구분된 경우는 사용할 수 있습니다.
+            $child = $node
+            for ($parent = $node.Parent; $null -ne $parent; $parent = $parent.Parent) {
+                if ($parent.GetType().Name -in @('ParenExpressionAst', 'ArrayExpressionAst',
+                    'SubExpressionAst', 'ScriptBlockExpressionAst', 'HashtableAst')) { break }
+                if ($parent -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                    $child -in $parent.Arguments) {
+                    $reason = '메서드 인수의 다차원 배열 인덱스'
+                    break
+                }
+                $child = $parent
             }
         } elseif ($kind -eq 'CommandAst') {
             $command = $node.GetCommandName()
