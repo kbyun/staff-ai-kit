@@ -80,6 +80,18 @@ function Invoke-Feedback([int]$ExitCode, [string[]]$Options, [string]$RunWork = 
     return @{ json = $json; raw = $raw }
 }
 
+function Assert-NoPrivateOutput($Outcome, [string[]]$Secrets) {
+    $public = $Outcome.raw
+    $manifest = Join-Path $feedback '자료목록.json'
+    if ([IO.File]::Exists($manifest)) { $public += [IO.File]::ReadAllText($manifest, $utf8) }
+    foreach ($item in @($Outcome.json.files) + @($Outcome.json.tabs)) {
+        if ($item.copy) { $public += Get-Copy $item }
+    }
+    foreach ($secret in $Secrets) {
+        Assert-True ($public.IndexOf($secret, [StringComparison]::Ordinal) -lt 0) "AI용 결과에 가려야 할 시험 값이 있습니다. ($secret)"
+    }
+}
+
 function Assert-CleanFailure([string]$Code, [string[]]$Options, [string]$RunWork = $work, [string]$RunSession = $session) {
     $before = Get-FileSnapshot $work
     $outcome = Invoke-Feedback 2 $Options $RunWork $RunSession
@@ -143,7 +155,9 @@ try {
         Assert-Equal $result.files[0].empty_rows 1 '빈 기록 수가 다릅니다.'
         Assert-Contains $copy "쉼표, `"따옴표`"`n  둘째 줄`n  셋째 줄" '인용 칸 내용 또는 들여쓰기가 다릅니다.'
         Assert-Contains $copy "## 4행`n" '빈 기록 뒤의 행 번호가 다릅니다.'
-        Assert-Contains $copy '[D] 열 D: 끝' '끝의 빈 머리글 자리 또는 열 번호를 잃었습니다.'
+        Assert-Equal $result.files[0].columns[3].letter 'D' '비어 있는 머리글의 열 번호를 잃었습니다.'
+        Assert-Equal $result.files[0].columns[3].filled 1 '머리글 없는 열에서 채운 수를 잃었습니다.'
+        Assert-True (-not $copy.Contains('[D] 열 D: 끝')) '머리글 없는 열의 값이 남았습니다.'
         Assert-Contains (Get-Copy $result.files[1]) "탭`t안" 'TSV 인용 칸의 탭이 다릅니다.'
     }
 
@@ -161,7 +175,9 @@ try {
         Assert-Equal $result.files[0].header_row 3 '머리글 행이 다릅니다.'
         Assert-Contains $copy '## 1행 (머리글 위)' '머리글 위 기록이 빠졌습니다.'
         Assert-Contains $copy '[A] 좋았던 점:' '머리글 줄바꿈이 공백으로 바뀌지 않았습니다.'
-        Assert-Contains $copy '[C] 열 C:' '빈 머리글의 열 글자가 없습니다.'
+        Assert-Equal $result.files[0].columns[2].letter 'C' '빈 머리글의 열 글자가 없습니다.'
+        Assert-Equal $result.files[0].dropped[0].why 'no_header' '머리글 없는 열의 지운 이유가 다릅니다.'
+        Assert-True (-not $copy.Contains('연습')) '빈 머리글 열의 값을 내보냈습니다.'
         Assert-Contains $copy '[D] 의견 (2):' '같은 머리글에 번호가 없습니다.'
         Assert-Equal $result.files[1].header_row 1 '한 열 표의 첫 기록을 머리글로 잡지 못했습니다.'
     }
@@ -187,15 +203,18 @@ try {
         $updated = (Invoke-Feedback 0 @('-DropColumns', '조장')).json
         Assert-Equal $updated.files[0].dropped[1].why 'org' '기관 지정 열이 지워지지 않았습니다.'
         $again = (Invoke-Feedback 0 @()).json
-        Assert-Equal ($again.settings.drop_columns -join '|') '조장' '지울 열 설정을 잃었습니다.'
-        Assert-Equal ($again.settings.keep_columns -join '|') '프로그램 이름' '남길 열 설정을 잃었습니다.'
-        Assert-Equal ($again.files[0].dropped.name -join ',') '이름,조장' '이전 실행의 지울 열을 적용하지 않았습니다.'
+        $registry = ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $originals '_기록.json'), $utf8))
+        Assert-Equal ($registry.drop_columns -join '|') '조장' '지울 열 설정을 잃었습니다.'
+        Assert-Equal ($registry.keep_columns -join '|') '프로그램 이름' '남길 열 설정을 잃었습니다.'
+        Assert-Equal ($again.files[0].dropped.letter -join ',') 'A,C' '이전 실행의 지울 열을 적용하지 않았습니다.'
     }
 
     Test-Case F7 {
-        $csv = Write-Sample (Join-Path $inbox '칸.csv') "의견,추가`n참고: $phone,메일: $email`n참고: $rrn,안내`n"
+        $csv = Write-Sample (Join-Path $inbox '칸.csv') "의견,추가`n참고: $phone,참고 자료 $email`n참고: $rrn,안내`n"
         $txt = Write-Sample (Join-Path $inbox '줄.txt') "이름: 가상인`n질문 $phone $email $rrn`n이메일:$email`n"
         $result = (Invoke-Feedback 0 @('-Kind', '기타', '-From', "$csv|$txt")).json
+        $output = Invoke-Feedback 0 @('-Action', 'list')
+        Assert-NoPrivateOutput $output @($phone, $email, $rrn, '가상인', '칸.csv', '줄.txt')
         foreach ($file in $result.files) {
             $copy = Get-Copy $file
             foreach ($token in @('[연락처 지움]', '[메일 지움]', '[주민번호 지움]')) {
@@ -209,7 +228,7 @@ try {
                 Assert-Contains $copy '이름: [지움]' '이름표 줄이 가려지지 않았습니다.'
                 Assert-Contains $copy '이메일: [지움]' '공백 없는 이메일 이름표를 잃었습니다.'
                 Assert-Equal $file.masked.label 2 '이름표를 가린 횟수가 다릅니다.'
-                Assert-Equal $file.masked.email 2 '글에서 메일을 가린 횟수가 다릅니다.'
+                Assert-Equal $file.masked.email 1 '이름표로 이미 가린 메일을 또 셌습니다.'
             } else { Assert-Equal $file.masked.email 1 '표에서 메일을 가린 횟수가 다릅니다.' }
         }
     }
@@ -223,8 +242,9 @@ try {
         Assert-Equal ($first.json.files.name -join ',') '소감문-01,소감문-02,소감문-03' '소감문 자료 이름이 다릅니다.'
         $team = Write-Sample (Join-Path $inbox '진행팀.txt') "좋았음`n"
         $result = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $team)
-        $combined = $first.raw + $result.raw + [IO.File]::ReadAllText((Join-Path $feedback '자료목록.json'), $utf8) +
-            [IO.File]::ReadAllText((Join-Path $feedback '자료목록.md'), $utf8)
+        $combined = $first.raw + $result.raw + [IO.File]::ReadAllText((Join-Path $feedback '자료목록.json'), $utf8)
+        $staffList = [IO.File]::ReadAllText((Join-Path $feedback '자료목록.md'), $utf8)
+        foreach ($name in $essayNames) { Assert-Contains $staffList $name '직원용 목록에 원래 파일 이름이 없습니다.' }
         foreach ($file in $result.json.files) {
             $copy = Get-Copy $file
             $combined += $copy
@@ -278,7 +298,9 @@ try {
         $upper = Write-Sample (Join-Path $inbox 'Z 문서.txt') '두 번째 원본.'
         $lower = Write-Sample (Join-Path $inbox 'a 문서.txt') '세 번째 원본.'
         $result = (Invoke-Feedback 0 @('-Kind', '설문', '-From', "$lower|$upper")).json
-        Assert-Equal ($result.files.source -join ',') '중간.txt,Z 문서.txt,a 문서.txt' '기존 이름 보존 또는 원래 이름의 서수 정렬이 다릅니다.'
+        foreach ($leaf in @('설문__중간.txt', '설문-2__Z 문서.txt', '설문-3__a 문서.txt')) {
+            Assert-True ([IO.File]::Exists((Join-Path $originals "설문/$leaf"))) '기존 이름 보존 또는 원래 이름의 서수 정렬이 다릅니다.'
+        }
         Assert-Equal ($result.files.name -join ',') '설문,설문-2,설문-3' '자료 번호가 다릅니다.'
         [IO.File]::Delete((Join-Path $originals '설문/설문-3__a 문서.txt'))
         $next = Write-Sample (Join-Path $inbox '그 다음.txt') '네 번째 원본.'
@@ -303,7 +325,8 @@ try {
         try {
             $result = (Invoke-Feedback 1 @('-Kind', '기타', '-From', $inbox)).json
             Assert-Equal ($result.skipped.reason -join ',') 'csv_broken,empty,xlsx_not_supported,link_refused,too_large,unsupported_type' '각각의 건너뜀 사유가 다릅니다.'
-            Assert-Equal ($result.files.source -join ',') '정상.txt' '못 읽은 파일이 섞였거나 정상 파일을 놓쳤습니다.'
+            Assert-Equal ($result.files.name -join ',') '기타' '못 읽은 파일이 섞였거나 정상 파일을 놓쳤습니다.'
+            Assert-Contains (Get-Copy $result.files[0]) '정상인 자료입니다.' '정상 파일을 놓쳤습니다.'
             Assert-Equal @(Get-ChildItem -LiteralPath (Join-Path $originals '기타') -File).Count 1 '못 읽은 파일이 원본 폴더에 들어갔습니다.'
             $linkedFile = (Invoke-Feedback 1 @('-Kind', '기타', '-From', (Join-Path $link '연결 안.txt'))).json
             Assert-Equal $linkedFile.skipped[0].reason 'link_refused' '연결 폴더 아래 경로를 직접 넘겼을 때 따라갔습니다.'
@@ -427,7 +450,7 @@ try {
         $options = @('-Action', 'manual', '-Manual', $manualName, '-From', $file)
         $first = (Invoke-Feedback 0 $options).json
         Assert-Equal $first.tabs[0].tab '시설 점검' '다운로드 파일에서 탭 이름을 찾지 못했습니다.'
-        Assert-Contains (Get-Copy $first.tabs[0]) "## 1행 (머리글 위)`n- [A] ○○ 점검" '매뉴얼 제목 줄의 행·열을 보존하지 못했습니다.'
+        Assert-Contains (Get-Copy $first.tabs[0]) "## 1행 (머리글 위, 구역 제목 후보)`n- [A] ○○ 점검" '매뉴얼 제목 줄의 행·열을 보존하지 못했습니다.'
         Assert-Contains (Get-Copy $first.tabs[0]) "## 3행`n- [A] 항목: 조명" '매뉴얼의 행과 열을 찾을 수 없습니다.'
         [void](Write-Sample $file "○○ 점검,`n항목,설명`n조명,켜기`n")
         $second = (Invoke-Feedback 0 $options).json
@@ -444,7 +467,7 @@ try {
     }
 
     Test-Case F20 {
-        $file = Write-Sample (Join-Path $inbox "한글 $emoji.csv") "의견,응답`n$emoji,좋음`n"
+        $file = Write-Sample (Join-Path $inbox "한글 $emoji.csv") "의견,응답`n$emoji,좋음`n$emoji,보통`n"
         $start = [Diagnostics.ProcessStartInfo]::new()
         $start.FileName = $engine
         $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $tool +
@@ -467,7 +490,10 @@ try {
         }
         Assert-True ($raw -cmatch '\A\{[^\r\n]*\}\n\z') 'stdout에 UTF-8 JSON 객체 하나만 나와야 합니다.'
         $result = ConvertFrom-Json $raw
-        Assert-Equal $result.files[0].source "한글 $emoji.csv" 'UTF-8 stdout의 한글이나 이모지가 깨졌습니다.'
+        Assert-Contains $result.message '자료를 정리했습니다.' 'UTF-8 stdout의 한글이 깨졌습니다.'
+        Assert-Equal $result.files[0].columns[0].counts[0].value $emoji 'UTF-8 stdout의 이모지가 깨졌습니다.'
+        Assert-Contains (Get-Copy $result.files[0]) $emoji '사본의 이모지가 깨졌습니다.'
+        Assert-NoPrivateOutput @{ raw = $raw; json = $result } @("한글 $emoji.csv")
     }
 
     Test-Case F21 {
@@ -476,43 +502,46 @@ try {
 반영 완료,반영하지 않음,검토 중,
 지난 회차 의견,,,
 여기부터 아래를 읽으세요,,,
-모듈,피드백,결과 및 대책,실행 일자
+주제,의견,조치,언제
 안내,순서를 바꿔 주세요,검토,다음 회차
 시설 전달 의견,,,
-모듈,피드백,결과 및 대책,실행 일자
+주제,의견,조치,언제
 시설,표시를 더해 주세요,다음에 반영,다음 회차
 '@
         $default = (Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file)).json
         Assert-Equal $default.files[0].header_row 2 '기본 머리글이 첫 다중 칸 기록을 잡지 못했습니다.'
         $anotherSession = '2027-01_○○캠프_2차'
-        $nfd = '모듈'.Normalize([Text.NormalizationForm]::FormD)
+        $nfd = '주제'.Normalize([Text.NormalizationForm]::FormD)
         $exact = (Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file, '-HeaderHas', " $nfd ") $work $anotherSession).json
         $item = $exact.files[0]
         Assert-Equal $item.header_row 5 '공백과 NFC를 맞춘 -HeaderHas가 5행을 찾지 못했습니다.'
-        Assert-Equal $item.header_has " $nfd " '받은 HeaderHas 값이 기록되지 않았습니다.'
+        $registryPath = Join-Path ([IO.Path]::Combine($work, '지식', '행사', $anotherSession, '피드백', '원본')) '_기록.json'
+        $registry = ConvertFrom-Json ([IO.File]::ReadAllText($registryPath, $utf8))
+        Assert-Equal $registry.files[0].header_has " $nfd " '받은 HeaderHas 값이 기록되지 않았습니다.'
+        Assert-True ($null -eq $item.header_has) 'AI용 목록에 머리글 찾을 글이 남았습니다.'
         Assert-Equal ($item.section_rows -join ',') '8' '구역 머리글의 행 번호가 다릅니다.'
         Assert-Equal $item.records 3 '구역 머리글을 본문 의견 수에 넣었거나 칸 하나 기록을 뺐습니다.'
         $copy = Get-Copy $item
-        Assert-Contains $copy "## 8행 (구역 머리글)`n- [A] 모듈" '구역 머리글 사본 표시가 빠졌습니다.'
-        Assert-Contains $copy "## 7행 (칸 하나)`n- [A] 모듈: 시설 전달 의견" '칸 하나 구역 제목을 보존하지 않았습니다.'
+        Assert-Contains $copy "## 8행 (구역 머리글)`n- [A] 주제" '구역 머리글 사본 표시가 빠졌습니다.'
+        Assert-Contains $copy "## 7행 (칸 하나)`n- [A] 주제: 시설 전달 의견" '칸 하나 구역 제목을 보존하지 않았습니다.'
         $again = (Invoke-Feedback 0 @() $work $anotherSession).json
         Assert-Equal $again.files[0].header_row 5 '기존 원본의 머리글 기준이 다음 실행에서 사라졌습니다.'
-        $miss = (Invoke-Feedback 1 @('-Kind', '설문', '-From', $file, '-HeaderHas', '모듈은') $work '2027-01_○○캠프_3차').json
+        $miss = (Invoke-Feedback 1 @('-Kind', '설문', '-From', $file, '-HeaderHas', '주제는') $work '2027-01_○○캠프_3차').json
         Assert-Equal $miss.skipped[0].reason 'no_header' '일부만 같은 머리글을 받아들였습니다.'
-        $manual = (Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '○○ 매뉴얼', '-From', $file, '-HeaderHas', '모듈')).json
+        $manual = (Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '○○ 매뉴얼', '-From', $file, '-HeaderHas', '주제')).json
         Assert-Contains (Get-Copy $manual.tabs[0]) '머리글이 5행' 'manual에서 -HeaderHas를 쓰지 않았습니다.'
     }
     Test-Case F22 {
         $file = Write-Sample (Join-Path $inbox '세로 회의록.csv') @'
 담당자,가상인,
 항목,값,제출시각
-주제,첫 회의,
+안건,첫 회의,
 날짜,2027-01-10,
-미팅참석자,나상인,다상인
+참석자,나상인,다상인
 내용,안내 순서 검토,
-주제,둘째 회의,
+안건,둘째 회의,
 날짜,2027-01-11,
-미팅 참석자,나상인,다상인
+참석자,나상인,다상인
 내용,시설 점검 검토,
 , 이름 ,라상인
  NAME ,마상인,
@@ -534,7 +563,7 @@ try {
             Assert-Contains $copy $value '일반 회의록 값이 지워졌습니다.'
         }
         Assert-Contains $copy "## 1행 (머리글 위)`n- [A] 담당자`n- [B] [지움]" '머리글 위 세로 머리글의 값이 가려지지 않았습니다.'
-        Assert-Contains $copy "## 5행`n- [A] 항목: 미팅참석자`n- [B] 값: [지움]`n- [C] 제출시각: [지움]" '세로 머리글 뒤의 여러 칸이 가려지지 않았습니다.'
+        Assert-Contains $copy "## 5행`n- [A] 항목: 참석자`n- [B] 값: [지움]`n- [C] 제출시각: [지움]" '세로 머리글 뒤의 여러 칸이 가려지지 않았습니다.'
         Assert-Contains $copy '[C] 제출시각: [지움]' '처음 빈칸 아닌 칸 뒤의 값이 가려지지 않았습니다.'
         Assert-Contains $md '세로 머리글 5행' '자료 목록에 가린 행 수가 없습니다.'
         Assert-Equal (ConvertFrom-Json $json).files[0].masked.row_label 5 '저장한 목록의 가린 행 수가 다릅니다.'
@@ -547,8 +576,468 @@ try {
         }
         Assert-Contains $manualCopy '시설 점검 검토' '매뉴얼의 일반 기록이 지워졌습니다.'
     }
+
+    Test-Case F23 {
+        $secrets = @('가상응답값', '가상담당값', '가상참석값', '가상작성값', '가상대표값', '가상신청값',
+            '가상보호값', '가상영문갑', '가상영문을', '가상영문병', '가상영문정', '빈열비공개값')
+        $header = '응답자,담당자,참석자,작성자,대표자,신청자,보호자,Full_Name,FirstName,user_email,last-name,의견,'
+        $row = (($secrets[0..10] + @('공개 의견', $secrets[11])) -join ',')
+        $name = '응답자 비공개 파일.csv'
+        $file = Write-Sample (Join-Path $inbox $name) "$header`n$row`n$row`n"
+        $result = Invoke-Feedback 0 @('-Kind', '설문', '-From', $file)
+        Assert-NoPrivateOutput $result ($secrets + $name)
+        $item = $result.json.files[0]
+        Assert-Equal ($item.dropped.why -join ',') 'core,core,core,core,core,core,core,word:name,word:name,word:email,word:name,no_header' '기본 개인정보 판정이 다릅니다.'
+        Assert-Equal ($item.columns[1].PSObject.Properties.Name -join ',') 'letter,filled' '빈 머리글에는 글자와 채운 수만 있어야 합니다.'
+        Assert-Equal $item.columns[1].filled 2 '빈 머리글의 채운 수가 다릅니다.'
+        Assert-Equal $item.columns[0].counts[0].value '공개 의견' '공개로 남긴 통계가 달라졌습니다.'
+        [void](Assert-CleanFailure 'keep_refused' @('-KeepColumns', '보호자'))
+        $kept = Invoke-Feedback 0 @('-KeepColumns', '열 M')
+        Assert-Contains (Get-Copy $kept.json.files[0]) '[M] 열 M: 빈열비공개값' '기관이 지정한 빈 머리글 열을 남기지 않았습니다.'
+        Assert-Equal $kept.json.files[0].columns[1].counts[0].value '빈열비공개값' '남긴 열이 통계와 다릅니다.'
+        Assert-NoPrivateOutput $kept ($secrets[0..10] + $name)
+    }
+
+    Test-Case F24 {
+        $file = Write-Sample (Join-Path $inbox '구역별 정보.csv') @'
+개요,머리글전비공개,,
+1,담당자,머리글전담당값,
+의견,이름,비고,상태
+기록,첫구역비공개,검토,진행
+의견,점수,이름(구역비공개제목),상태
+내용,5,다음구역비공개,진행
+내용,5,다음구역비공개,진행
+의견,점수,비고,상태
+공개 내용,4,다시 공개,완료
+'@
+        $result = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file, '-HeaderHas', '의견')
+        $item = $result.json.files[0]
+        Assert-Equal ($item.section_rows -join ',') '5,8' '바뀐 구역의 반복 머리글을 찾지 못했습니다.'
+        Assert-Equal $item.records 4 '구역 머리글을 기록에 포함했습니다.'
+        Assert-NoPrivateOutput $result @('머리글전비공개', '머리글전담당값', '첫구역비공개', '다음구역비공개', '구역비공개제목')
+        $copy = Get-Copy $item
+        Assert-Contains $copy "## 1행 (머리글 위)`n- [A] 개요`n- [B] [지움]" '머리글 위 지운 열의 값을 가리지 않았습니다.'
+        Assert-Contains $copy '## 5행 (구역 머리글)' '구역 머리글 표시가 없습니다.'
+        Assert-Contains $copy '- [C] [지움]' '구역 머리글의 개인정보 열 칸을 가리지 않았습니다.'
+        Assert-Contains $copy '[B] 점수: 5' '바뀐 구역에 새 열 판정을 적용하지 않았습니다.'
+        Assert-Contains $copy '[C] 비고: 다시 공개' '다음 구역의 열 판정을 적용하지 않았습니다.'
+    }
+
+    Test-Case F25 {
+        $file = Write-Sample (Join-Path $inbox '익명 세로.csv') @'
+항목,값,비고
+1,담당자,번호뒤가상값
+담당자: 붙은가상값,,
+성명／슬래시가상값,같이숨길값,
+연락처：전각가상값,,
+보호자/반각가상값,,
+2,의견,정상 내용
+'@
+        $result = Invoke-Feedback 0 @('-Kind', '회의록', '-From', $file)
+        $item = $result.json.files[0]
+        Assert-Equal $item.masked.row_label 5 '번호나 구분자가 든 세로 머리글을 모두 가리지 않았습니다.'
+        Assert-NoPrivateOutput $result @('번호뒤가상값', '붙은가상값', '슬래시가상값', '같이숨길값', '전각가상값', '반각가상값')
+        $copy = Get-Copy $item
+        foreach ($prefix in @('담당자:', '성명／', '연락처：', '보호자/')) { Assert-Contains $copy "$prefix [지움]" '값을 가리면서 이름표와 구분자를 보존하지 않았습니다.' }
+        Assert-Contains $copy '정상 내용' '번호로 시작하는 일반 기록을 가렸습니다.'
+    }
+
+    Test-Case F26 {
+        $leaf = '가상원본명.csv'
+        $file = Write-Sample (Join-Path $inbox $leaf) "이름(숨길머리글),숨길설정값,의견`n가상응답,가상추가,좋아요`n"
+        $options = @('-Kind', '설문', '-From', $file, '-DropColumns', '숨길설정값', '-HeaderHas', '숨길설정값')
+        $first = Invoke-Feedback 0 $options
+        $secrets = @($leaf, '숨길머리글', '숨길설정값', '가상응답', '가상추가')
+        Assert-NoPrivateOutput $first $secrets
+        $staff = [IO.File]::ReadAllText((Join-Path $feedback '자료목록.md'), $utf8)
+        foreach ($value in $secrets[0..2]) { Assert-Contains $staff $value '직원용 목록에 원래 파일·머리글이 없습니다.' }
+        Assert-NoPrivateOutput (Invoke-Feedback 0 $options) $secrets
+        Assert-NoPrivateOutput (Invoke-Feedback 0 @('-Action', 'list')) $secrets
+        [void](Write-Sample $file "이름(숨길머리글),숨길설정값,의견`n가상응답,가상추가,반대`n")
+        Assert-NoPrivateOutput (Invoke-Feedback 2 $options) $secrets
+        $skip = Write-Sample (Join-Path $inbox '가상건너뜀.pdf') '읽지 않을 합성 파일'
+        Assert-NoPrivateOutput (Invoke-Feedback 1 @('-Kind', '회의록', '-From', $skip)) @('가상건너뜀.pdf')
+        $manual = Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-Tab', '시설', '-From', $file, '-DropColumns', '숨길설정값')
+        Assert-NoPrivateOutput $manual $secrets
+    }
+
+    Test-Case F27 {
+        $file = Write-Sample (Join-Path $inbox '다시 잡을 머리글.csv') "범례,설명`n이름,의견`n가상머리글수정값,좋음`n"
+        [void](Invoke-Feedback 0 @('-Kind', '설문', '-From', $file))
+        $fixed = Invoke-Feedback 0 @('-Kind', '설문', '-From', $file, '-HeaderHas', '의견')
+        Assert-Equal $fixed.json.added[0].result 'header_updated' '같은 바이트에서 달라진 머리글 기준을 적용하지 않았습니다.'
+        Assert-Equal $fixed.json.files[0].name '설문' '머리글을 다시 찾다가 자료 이름을 바꿨습니다.'
+        Assert-Equal $fixed.json.files[0].header_row 2 '수정한 머리글 행이 기록되지 않았습니다.'
+        Assert-NoPrivateOutput $fixed @('가상머리글수정값')
+        $missing = Invoke-Feedback 1 @('-Kind', '설문', '-From', $file, '-HeaderHas', '없는머리글')
+        Assert-Equal $missing.json.skipped[0].reason 'no_header' '찾을 수 없는 기준을 그대로 받았습니다.'
+        Assert-Equal $missing.json.files[0].header_row 2 '실패한 머리글 기준을 기록했습니다.'
+        Assert-NoPrivateOutput $missing @('가상머리글수정값', '없는머리글')
+    }
+
+    Test-Case F28 {
+        $file = Write-Sample (Join-Path $inbox '해시 확인.txt') '사본 검사 시험'
+        $prepared = Invoke-Feedback 0 @('-Kind', '기타', '-From', $file)
+        $item = $prepared.json.files[0]
+        $copyPath = Join-Path $work $item.copy
+        $originalCopy = Get-Copy $item
+        Assert-Equal $item.copy_sha256 (Get-FileHash -LiteralPath $copyPath).Hash.ToLowerInvariant() '사본 해시가 틀립니다.'
+        [void](Write-Sample $copyPath '바꾼 시험 사본')
+        $list = Invoke-Feedback 0 @('-Action', 'list')
+        Assert-True $list.json.stale '바꾼 사본을 최신으로 보았습니다.'
+        Assert-Equal $list.json.files.Count 0 '바뀐 사본을 읽을 경로로 돌려주었습니다.'
+        [IO.File]::Delete($copyPath)
+        Assert-True (Invoke-Feedback 0 @('-Action', 'list')).json.stale '없어진 사본을 최신으로 보았습니다.'
+        [void](Write-Sample $copyPath $originalCopy)
+        $copyFolder = [IO.Path]::GetDirectoryName($copyPath)
+        $otherFolder = Join-Path $work '다른 사본 폴더'
+        [IO.Directory]::Move($copyFolder, $otherFolder)
+        $linkType = if ($windows) { 'Junction' } else { 'SymbolicLink' }
+        [void](New-Item -ItemType $linkType -Path $copyFolder -Value $otherFolder)
+        try {
+            Assert-True (Invoke-Feedback 0 @('-Action', 'list')).json.stale '연결된 사본 폴더를 일반 폴더로 보았습니다.'
+        } finally {
+            if ($windows) { [IO.Directory]::Delete($copyFolder) }
+            else { [IO.File]::Delete($copyFolder) }
+        }
+        [IO.Directory]::Move($otherFolder, $copyFolder)
+        $manifest = Join-Path $feedback '자료목록.json'
+        $outside = Write-Sample (Join-Path $work '다른 사본.txt') $originalCopy
+        $content = ConvertFrom-Json ([IO.File]::ReadAllText($manifest, $utf8))
+        $content.files[0].copy = [IO.Path]::GetFileName($outside)
+        [IO.File]::WriteAllText($manifest, (ConvertTo-Json $content -Depth 16), $utf8)
+        Assert-True (Invoke-Feedback 0 @('-Action', 'list')).json.stale '같은 해시의 다른 폴더 파일을 읽을 사본으로 보았습니다.'
+    }
+
+    Test-Case F29 {
+        $survey = Write-Sample (Join-Path $inbox '허용 조정 설문.csv') "질문,응답`n주제,설문고유선택지`n안건,설문고유선택지`n"
+        $team = Write-Sample (Join-Path $inbox '허용 조정 기록.txt') '진행팀 허용 값'
+        [void](Invoke-Feedback 0 @('-Kind', '설문', '-From', $survey, '-Allow', '설문|진행팀'))
+        [void](Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $team, '-Allow', '설문|진행팀'))
+        $list = Invoke-Feedback 0 @('-Action', 'list', '-Allow', '진행팀')
+        Assert-True (-not $list.json.stale) '허용하지 않은 원본 때문에 목록이 오래됐다고 판정했습니다.'
+        Assert-Equal ($list.json.files.name -join ',') '진행팀' 'list에서 철회한 종류가 남았습니다.'
+        Assert-NoPrivateOutput $list @('설문고유선택지', '허용 조정 설문.csv')
+        Assert-True (-not [IO.File]::Exists((Join-Path $feedback '정리용/설문.md'))) '철회한 설문 사본이 남았습니다.'
+        $storedOriginal = Join-Path $originals '설문/설문__허용 조정 설문.csv'
+        Assert-Equal (Get-FileHash -LiteralPath $storedOriginal).Hash (Get-FileHash -LiteralPath $survey).Hash '철회하면서 원본을 바꿨습니다.'
+        $direct = Write-Sample (Join-Path $originals '소감문/가상직접원본.txt') '가상직접원본비공개'
+        $restored = Invoke-Feedback 0 @('-Action', 'list', '-Allow', '진행팀|설문')
+        Assert-Equal ($restored.json.files.name -join ',') '설문,진행팀' '다시 허용한 설문 사본을 복원하지 않았습니다.'
+        Assert-Contains (Get-Copy $restored.json.files[0]) '설문고유선택지' '복원한 사본에 설문 내용이 없습니다.'
+        $prep = Invoke-Feedback 0 @('-Kind', '기타', '-From', $direct, '-Allow', '기타|진행팀')
+        Assert-Equal ($prep.json.files.name -join ',') '진행팀' 'prep에서 철회한 종류가 남았거나 원본 종류가 바뀌었습니다.'
+        Assert-True ([IO.File]::Exists($direct)) '허용하지 않은 직접 원본이 움직였습니다.'
+        Assert-NoPrivateOutput $prep @('가상직접원본', '설문고유선택지')
+        $empty = Invoke-Feedback 0 @('-Action', 'list', '-Allow', '|')
+        Assert-Equal $empty.json.files.Count 0 '허용 종류가 하나도 없을 때 목록이 비지 않았습니다.'
+        Assert-Equal (Invoke-Feedback 0 @('-Action', 'list')).json.files.Count 0 '허용 인수를 생략했을 때 철회된 자료를 다시 냈습니다.'
+    }
+
+    Test-Case F30 {
+        $file = Write-Sample (Join-Path $inbox '되돌릴 설문.csv') "주제,응답`n안내,원래 의견`n"
+        [void](Invoke-Feedback 0 @('-Kind', '설문', '-From', $file))
+        $incoming = Write-Sample (Join-Path $feedback '되돌릴 설문.csv') "주제,응답`n안내,바뀐 의견`n"
+        $before = Get-FileSnapshot $work
+        $original = Join-Path $originals '설문/설문__되돌릴 설문.csv'
+        $archiveFolder = [IO.Path]::Combine($originals, '_이전', '시험 보관', '설문')
+        [void][IO.Directory]::CreateDirectory($archiveFolder)
+        $archive = Join-Path $archiveFolder ([IO.Path]::GetFileName($original))
+        $stage = Join-Path $originals ('.feedback-' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($stage)
+        $copyRoot = Join-Path $feedback '정리용'
+        $backup = Join-Path $stage 'backup-2'
+        $stagedCopy = Join-Path $stage '정리용'
+        [void](Write-Sample (Join-Path $stagedCopy '설문.md') '아직 발표하지 않은 사본')
+        $steps = @(
+            @{ old = $original; new = $archive; directory = $false },
+            @{ old = $incoming; new = $original; directory = $false },
+            @{ old = $copyRoot; new = $backup; directory = $true },
+            @{ old = $stagedCopy; new = $copyRoot; directory = $true }
+        )
+        $journal = @{ stage = $stage; undo = $steps; directories = @(
+            $stage, $stagedCopy, (Join-Path $originals '_이전'), [IO.Path]::GetDirectoryName($archiveFolder), $archiveFolder
+        ) }
+        [void](Write-Sample (Join-Path $originals '_작업중.json') (ConvertTo-Json $journal -Depth 8))
+        [IO.File]::Move($original, $archive)
+        [IO.File]::Move($incoming, $original)
+        [IO.Directory]::Move($copyRoot, $backup)
+        # 마지막 교체는 작업 기록에만 남고, 옮기기 전에 중간 종료된 상태다.
+        $list = Invoke-Feedback 0 @('-Action', 'list')
+        Assert-True (-not $list.json.stale) '중간 종료 복구 뒤 사본과 목록이 맞지 않습니다.'
+        Assert-Contains (Get-Copy $list.json.files[0]) '원래 의견' '복구에서 이전 사본을 살리지 못했습니다.'
+        Assert-Equal (Get-FileSnapshot $work) $before '복구에서 원본·사본·목록 또는 임시 폴더를 제자리로 돌리지 못했습니다.'
+        $orphan = Join-Path $originals ('.feedback-' + [Guid]::NewGuid().ToString('N'))
+        [void](Write-Sample (Join-Path $orphan '임시 파일.txt') '중간 종료 때 남은 파일')
+        [void](Invoke-Feedback 0 @('-Action', 'list'))
+        Assert-Equal (Get-FileSnapshot $work) $before '작업 기록 생성 전에 중단된 임시 폴더가 남았습니다.'
+    }
+
+    Test-Case F31 {
+        $file = Write-Sample (Join-Path $inbox '받은 탭.csv') "항목,값`n조명,첫 값`n"
+        $options = @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-From', $file)
+        [void](Invoke-Feedback 0 ($options + @('-Tab', 'Room')))
+        [void](Write-Sample $file "항목,값`n조명,바꾼 값`n")
+        $second = Invoke-Feedback 0 ($options + @('-Tab', 'room'))
+        Assert-Equal $second.json.tabs[0].tab 'Room' '대소문자만 다른 탭에서 기존 이름을 잃었습니다.'
+        $manual = [IO.Path]::Combine($work, '지식', '매뉴얼', '시험 매뉴얼')
+        $manualOriginal = Join-Path $manual '원본/Room.csv'
+        $receiptPath = Join-Path $manual '읽은때.json'
+        Assert-Equal (ConvertFrom-Json ([IO.File]::ReadAllText($receiptPath, $utf8))).tabs.Count 1 '같은 탭이 읽은때에 두 건 생겼습니다.'
+        Assert-Equal ([IO.Directory]::GetFiles((Join-Path $manual '원본'), '*.csv').Length) 1 '같은 탭 원본이 두 개 생겼습니다.'
+        Assert-Equal ([IO.Directory]::GetFiles((Join-Path $manual '정리용'), '*.md').Length) 1 '같은 탭 사본이 두 개 생겼습니다.'
+        Assert-True (Get-Copy $second.json.tabs[0]).Contains('바꾼 값') '대소문자만 바꿔 받았을 때 내용을 갱신하지 않았습니다.'
+        Assert-NoPrivateOutput $second @('받은 탭.csv')
+        $archives = Join-Path $manual '원본/_이전'
+        $before = Get-FileSnapshot $archives
+        [IO.File]::Delete($manualOriginal)
+        [void](Write-Sample $file "항목,값`n조명,복원 값`n")
+        $restored = Invoke-Feedback 0 ($options + @('-Tab', 'ROOM'))
+        Assert-Equal (Get-FileSnapshot $archives) $before '없는 원본의 이전본이 생겼습니다.'
+        Assert-Equal (Get-FileHash -LiteralPath $manualOriginal).Hash (Get-FileHash -LiteralPath $file).Hash '현재 원본이 복원되지 않았습니다.'
+        Assert-Contains (Get-Copy $restored.json.tabs[0]) '복원 값' '매뉴얼 사본이 복원되지 않았습니다.'
+    }
+
+    Test-Case F32 {
+        $file = Write-Sample (Join-Path $inbox '줄바꿈 머리글.csv') "`"숨길`n열`",`"프로그램`n이름`",의견`n줄바꿈비공개값,산책,일반 의견`n"
+        $result = Invoke-Feedback 0 @('-Kind', '설문', '-From', $file, '-DropColumns', "숨길`r`n열", '-KeepColumns', "프로그램`n이름")
+        Assert-Equal $result.json.files[0].dropped[0].why 'org' '줄바꿈을 맞춘 지울 열을 처리하지 못했습니다.'
+        Assert-Contains (Get-Copy $result.json.files[0]) '프로그램 이름: 산책' '줄바꿈을 맞춘 남길 열을 처리하지 못했습니다.'
+        Assert-NoPrivateOutput $result @('줄바꿈비공개값', '숨길 열')
+    }
+
+    Test-Case F33 {
+        $sample = "Question,Response`r`nExample,Value`r`n"
+        foreach ($bigEndian in @($false, $true)) {
+            $utf16 = [Text.UnicodeEncoding]::new($bigEndian, $false, $true)
+            $path = Write-Sample (Join-Path $inbox "BOM 없는 $bigEndian.csv") ($sample + "$bigEndian,Value`r`n") $utf16
+            $result = Invoke-Feedback 0 @('-Kind', '설문', '-From', $path)
+            Assert-Equal $result.json.files[-1].rows 3 'BOM 없는 UTF-16의 행 수가 달라졌습니다.'
+            Assert-Equal $result.json.files[-1].encoding $(if ($bigEndian) { 'utf-16be' } else { 'utf-16le' }) 'UTF-16의 바이트 순서가 다릅니다.'
+            $utf32 = [Text.UTF32Encoding]::new($bigEndian, $true, $true)
+            $bad = Write-Sample (Join-Path $inbox "UTF32 $bigEndian.csv") $sample $utf32
+            $skipped = Invoke-Feedback 1 @('-Kind', '설문', '-From', $bad)
+            Assert-Equal $skipped.json.skipped[0].reason 'encoding_unknown' 'UTF-32 BOM을 다른 인코딩으로 읽었습니다.'
+            Assert-NoPrivateOutput $skipped @([IO.Path]::GetFileName($bad))
+        }
+    }
+
+    Test-Case F34 {
+        $multi = Write-Sample (Join-Path $inbox '01 반복 표.csv') "항목,값,,,`n안내,설명,,,`n항목,값,,,`n준비,점검,,,`n"
+        $single = Write-Sample (Join-Path $inbox '02 한 열 반복.csv') "의견`n먼저`n의견`n다음`n"
+        $result = Invoke-Feedback 0 @('-Kind', '설문', '-From', "$multi|$single")
+        foreach ($item in $result.json.files) {
+            Assert-Equal ($item.section_rows -join ',') '3' '빈 칸이 많거나 한 열인 표에서 반복 머리글을 놓쳤습니다.'
+            Assert-Equal $item.records 2 '반복 머리글을 의견으로 셌습니다.'
+            Assert-Contains (Get-Copy $item) '## 3행 (구역 머리글)' '반복 머리글 표시가 없습니다.'
+        }
+        $contacts = Write-Sample (Join-Path $inbox '03 지운 연락처.csv') "이메일 주소,의견`n$email,정상 의견`n$email,정상 의견`n"
+        $masked = Invoke-Feedback 0 @('-Kind', '설문', '-From', $contacts)
+        Assert-Equal $masked.json.files[2].masked.email 0 '통째로 뺀 열의 이메일을 masked에 셌습니다.'
+        Assert-NoPrivateOutput $masked @($email, '이메일 주소')
+    }
+
+    Test-Case F35 {
+        $profile = [Environment]::GetFolderPath('UserProfile')
+        $safe = Write-Sample (Join-Path $inbox '안전한 폴더/하나.txt') '이번 회차만 든 폴더'
+        $options = @('-Kind', '소감문', '-From', "$safe|$profile")
+        $result = Invoke-Feedback 2 $options
+        Assert-Equal $result.json.error 'folder_too_broad' '사용자 홈을 통째로 받았습니다.'
+        Assert-Equal $result.json.message '이 폴더에는 다른 파일도 있어 통째로 받지 않습니다. 파일을 하나씩 알려 주시거나 이번 자료만 든 폴더를 만들어 주세요.' '넓은 폴더 안내가 다릅니다.'
+        Assert-NoPrivateOutput $result @('하나.txt')
+        Assert-True (-not [IO.Directory]::Exists($feedback)) '넓은 폴더를 거부하면서 업무 폴더가 바뀌었습니다.'
+        foreach ($folder in @($profile.ToUpperInvariant(), (Join-Path $profile 'Downloads'),
+                              [Environment]::GetFolderPath('DesktopDirectory'), [Environment]::GetFolderPath('MyDocuments'))) {
+            if ($folder -and [IO.Directory]::Exists($folder)) {
+                [void](Assert-CleanFailure 'folder_too_broad' @('-Kind', '소감문', '-From', $folder))
+                [void](Assert-CleanFailure 'folder_too_broad' @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-From', $folder))
+            }
+        }
+        $valid = Invoke-Feedback 0 @('-Kind', '기타', '-From', ([IO.Path]::GetDirectoryName($safe)), '-Allow', '기타')
+        Assert-Contains (Get-Copy $valid.json.files[0]) '이번 회차만 든 폴더' '이번 자료만 든 폴더를 받지 못했습니다.'
+    }
+    Test-Case F36 {
+        $csv = @'
+항목,설명,비고
+배정,"홍길동-성춘향 101호
+이몽룡 – 심청이 102호",기록
+안내,"홍길동님, 성춘향님 / 이몽룡님",정상
+자리,"홍길동/성춘향
+이몽룡·심청이",정상
+묶음,"홍길동 성춘향
+이몽룡,심청이",정상
+역할,도움님 조장님 강사님 선생님 참가자님 팀장님 원장님 회원님 진행자님 명상전문가님 상담사님 부모님 보호자님,정상
+한줄,장길산-임꺽정,정상
+두사람,장길산님 임꺽정님,정상
+'@
+        $file = Write-Sample (Join-Path $inbox '시험 배정.csv') $csv
+        $marker = '[이름 목록으로 보여 가림]'
+        $secrets = @('홍길동', '성춘향', '이몽룡', '심청이', '101호', '102호')
+        $team = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file)
+        $manual = Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-From', $file)
+        foreach ($result in @($team, $manual)) {
+            Assert-NoPrivateOutput $result $secrets
+            $item = if ($result.json.action -ceq 'manual') { $result.json.tabs[0] } else { $result.json.files[0] }
+            Assert-Equal $item.masked.name_list 4 '이름 목록으로 가린 칸 수가 다릅니다.'
+            Assert-Equal ($item.name_list_cells -join ',') 'B2,B3,B4,B5' '이름 목록 칸 주소가 다릅니다.'
+            $copy = Get-Copy $item
+            Assert-Equal ([regex]::Matches($copy, [regex]::Escape($marker)).Count) 4 '이름 목록이 든 칸 전체를 바꾸지 않았습니다.'
+            foreach ($word in @('조장님 강사님', '명상전문가님 상담사님', '장길산-임꺽정', '장길산님 임꺽정님')) {
+                Assert-Contains $copy $word '역할 낱말 또는 기준 미만인 기록을 가렸습니다.'
+            }
+        }
+        $list = ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $feedback '자료목록.json'), $utf8))
+        Assert-Equal ($list.files[0].name_list_cells -join ',') 'B2,B3,B4,B5' '자료 목록 JSON에 칸 주소가 없습니다.'
+        Assert-Contains ([IO.File]::ReadAllText((Join-Path $feedback '자료목록.md'), $utf8)) 'B2, B3, B4, B5' '직원용 자료 목록에 칸 주소가 없습니다.'
+        $receiptPath = [IO.Path]::Combine($work, '지식', '매뉴얼', '시험 매뉴얼', '읽은때.json')
+        $receipt = [IO.File]::ReadAllText($receiptPath, $utf8)
+        Assert-Equal ((ConvertFrom-Json $receipt).tabs[0].name_list_cells -join ',') 'B2,B3,B4,B5' '매뉴얼 읽은때 기록에 칸 주소가 없습니다.'
+        foreach ($secret in $secrets) { Assert-True (-not $receipt.Contains($secret)) '매뉴얼 읽은때 기록에 가린 글을 남겼습니다.' }
+
+        $txt = Write-Sample (Join-Path $inbox '시험 글 목록.txt') "일반 진행 의견을 적습니다.`n홍길동-성춘향 301호`n이몽룡 심청이 302호`n조장님 강사님 팀장님`n홍길동님 성춘향님 이몽룡님`n"
+        $text = Invoke-Feedback 0 @('-Kind', '기타', '-From', $txt)
+        Assert-NoPrivateOutput $text $secrets
+        $item = @($text.json.files | Where-Object { $_.type -ceq 'text' })[0]
+        Assert-Equal $item.masked.name_list 3 '글 목록에서 가린 줄 수가 다릅니다.'
+        Assert-Equal (Get-Copy $item) "일반 진행 의견을 적습니다.`n$marker`n$marker`n조장님 강사님 팀장님`n$marker`n" '글의 일반 의견이나 줄 배치를 잃었습니다.'
+    }
+
+    Test-Case F37 {
+        $file = Write-Sample (Join-Path $inbox '의견 오탐 시험.csv') @'
+담당자 연락 정보,가상머리글위값,,
+주제,항목,의견,조치
+연락처 안내,일반,연락처 문구를 고쳐 주세요,공개 조치 하나
+휴대폰 관리: 개선,일반,휴대폰 보관 안내 필요,공개 조치 둘
+안내,담당자,공개 의견 셋,공개 조치 셋
+1,핸드폰 보관,공개 의견 넷,공개 조치 넷
+2,담당자,번호뒤가상값,번호뒤가상조치
+,참석자,빈칸뒤가상값,빈칸뒤가상조치
+작성자/붙은가상값,,,
+회의참석자,가상회의값,,
+'@
+        $result = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file, '-HeaderHas', '주제')
+        $item = $result.json.files[0]
+        Assert-Equal $item.masked.row_label 5 '정확한 행 라벨과 머리글 위 라벨 가리기 수가 다릅니다.'
+        Assert-NoPrivateOutput $result @('가상머리글위값', '번호뒤가상값', '번호뒤가상조치', '빈칸뒤가상값', '빈칸뒤가상조치', '붙은가상값', '가상회의값')
+        $copy = Get-Copy $item
+        foreach ($value in @('연락처 문구를 고쳐 주세요', '휴대폰 보관 안내 필요', '공개 의견 셋', '공개 의견 넷', '공개 조치 하나', '공개 조치 둘', '공개 조치 셋', '공개 조치 넷')) {
+            Assert-Contains $copy $value '머리글이 있는 표에서 개인정보 낱말을 담은 일반 의견을 잘못 가렸습니다.'
+        }
+        Assert-Contains $copy '작성자/ [지움]' '값이 붙은 정확한 라벨을 가리지 않았습니다.'
+    }
+
+    Test-Case F38 {
+        $file = Write-Sample (Join-Path $inbox '구역 머리글 변화.csv') @'
+주제,의견,조치,언제,,,
+안내,안내 의견,첫 조치,오늘,,,
+주제,내용,대책,,,,,
+시설,두번째 내용,두번째 대책,,,,,
+분류,내용,상태,,,,,
+식당,세번째 내용,완료,,,,,
+'@
+        $result = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file, '-HeaderHas', '주제')
+        $item = $result.json.files[0]
+        Assert-Equal ($item.section_rows -join ',') '3' '첫 칸이 기준 글과 같은 새 구역 머리글을 찾지 못했습니다.'
+        $copy = Get-Copy $item
+        Assert-Contains $copy '[B] 내용: 두번째 내용' '첫 칸으로 찾은 새 머리글을 본문에 쓰지 않았습니다.'
+        # 머리글의 찬 칸 세 개 중 두 개가 일치(넓이는 일곱 칸).
+        [void](Write-Sample $file ([IO.File]::ReadAllText($file, $utf8).Replace('분류,내용,상태', '분류,내용,대책')))
+        $replaced = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file, '-HeaderHas', '주제', '-OnSameName', 'replace')
+        $item = $replaced.json.files[0]
+        Assert-Equal ($item.section_rows -join ',') '3,5' '찬 칸만을 분모로 한 절반 판정을 놓쳤습니다.'
+        Assert-Equal $item.records 3 '구역 머리글이 의견 기록에 섞였습니다.'
+        $copy = Get-Copy $item
+        Assert-Contains $copy '[A] 분류: 식당' '다음 구역의 첫 열 이름을 반영하지 않았습니다.'
+        Assert-Contains $copy '[C] 대책: 완료' '다음 구역의 열 이름을 반영하지 않았습니다.'
+    }
+
+    Test-Case F39 {
+        $file = Write-Sample (Join-Path $inbox '세로 표.csv') @'
+주제,첫 회의,
+회의 참석 명단,홍길동,성춘향
+내용,안내 순서 검토,
+,,
+주제,둘째 회의,
+담당자: 홍길동,성춘향,
+내용,시설 점검 검토,공개 참고
+'@
+        $result = Invoke-Feedback 0 @('-Kind', '회의록', '-From', $file, '-HeaderHas', '(세로)')
+        $item = $result.json.files[0]
+        Assert-True ($null -eq $item.header_row) '세로 표의 첫 기록을 머리글로 삼았습니다.'
+        Assert-Equal $item.section_rows.Count 0 '세로 표의 항목을 구역 머리글로 바꿨습니다.'
+        Assert-Equal $item.columns.Count 0 '세로 표에 열 통계를 붙였습니다.'
+        Assert-Equal $item.rows 7 '세로 표의 행 수가 달라졌습니다.'
+        Assert-Equal $item.records 6 '세로 표의 모든 찬 행을 기록으로 세지 않았습니다.'
+        Assert-Equal $item.empty_rows 1 '세로 표의 빈 행을 세지 않았습니다.'
+        Assert-Equal $item.masked.row_label 2 '세로 표의 라벨 가림이 다릅니다.'
+        Assert-NoPrivateOutput $result @('홍길동', '성춘향')
+        $copy = Get-Copy $item
+        Assert-Contains $copy "## 1행`n- [A] 주제: 첫 회의" '세로 표의 첫 항목이 빠졌습니다.'
+        Assert-Contains $copy "## 5행`n- [A] 주제: 둘째 회의" '둘째 회의 주제를 독립 항목으로 보존하지 않았습니다.'
+        Assert-Contains $copy "## 2행`n- [A] 회의 참석 명단: [지움]`n- [C] [지움]" '세로 표의 라벨과 값 가림이 다릅니다.'
+        Assert-Contains $copy "## 7행`n- [A] 내용: 시설 점검 검토`n- [C] 공개 참고" '세로 표에 이전 회의의 열 이름이 붙거나 뒤 칸을 잃었습니다.'
+        Assert-Equal (Get-Copy (Invoke-Feedback 0 @()).json.files[0]) $copy '세로 모드를 다음 prep에서 잃었습니다.'
+        $manual = Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-Tab', '세로 탭', '-From', $file, '-HeaderHas', '(세로)')
+        Assert-Contains (Get-Copy $manual.json.tabs[0]) "## 7행`n- [A] 내용: 시설 점검 검토" '매뉴얼에 세로 표 모드를 적용하지 않았습니다.'
+        foreach ($entry in @(@('A7', '내용'), @('B7', '시설 점검 검토'), @('B2', '[지움]'))) {
+            $cell = Invoke-Feedback 0 @('-Action', 'cell', '-Manual', '시험 매뉴얼', '-Tab', '세로 탭', '-Cell', $entry[0])
+            Assert-Equal $cell.json.value $entry[1] '세로 표의 칸 글이 다릅니다.'
+        }
+    }
+
+    Test-Case F40 {
+        $manual = '시험 매뉴얼'
+        $tab = '시설 점검'
+        $value = "  첫줄:  인사`n`n  ## 9행`n  - [B] $emoji`n  `"끝`"  "
+        $escaped = '"' + $value.Replace('"', '""') + '"'
+        $sample = "항목,설명: 참고,이름,할 일`n조명,$escaped,홍길동,확인`n연락 안내,참고,,`"$phone`"`n배정,`"홍길동-성춘향 101호`n이몽룡-심청이 102호`",,완료`n"
+        $source = Write-Sample (Join-Path $inbox '시험 탭.csv') $sample
+        $options = @('-Manual', $manual, '-Tab', $tab)
+        $prepared = Invoke-Feedback 0 (@('-Action', 'manual', '-From', $source) + $options)
+        $manualRoot = [IO.Path]::Combine($work, '지식', '매뉴얼', $manual)
+        $copyPath = Join-Path $work $prepared.json.tabs[0].copy
+        $savedText = Get-Copy $prepared.json.tabs[0]
+        Assert-Contains $savedText ('[B] 설명: 참고: ' + $value.Replace("`n", "`n  ")) '사본에 칸의 공백과 줄바꿈이 달라졌습니다.'
+        $cellOptions = @('-Action', 'cell') + $options
+        # 원본 내용이 달라져도 칸 읽기는 정리용 사본에 있는 글만 읽는다.
+        [void](Write-Sample (Join-Path $manualRoot '원본/시설 점검.csv') "항목,설명`n다른원본,원본비공개값`n")
+        $before = Get-FileSnapshot $work
+        foreach ($entry in @(@('b2', $value), @('C2', '[지움]'), @('D3', '[연락처 지움]'), @('B4', '[이름 목록으로 보여 가림]'))) {
+            $result = Invoke-Feedback 0 ($cellOptions + @('-Cell', $entry[0]))
+            Assert-Equal $result.json.cell $entry[0].ToUpperInvariant() '칸 주소가 다릅니다.'
+            Assert-Equal $result.json.value $entry[1] '정리용 사본의 칸을 글자 그대로 꺼내지 않았습니다.'
+            Assert-NoPrivateOutput $result @('홍길동', '성춘향', '원본비공개값', $phone)
+        }
+        Assert-Equal (Get-FileSnapshot $work) $before '칸 보기에서 업무 폴더를 바꿨습니다.'
+        [void](Assert-CleanFailure 'cell_invalid' ($cellOptions + @('-Cell', 'D0')))
+        [void](Assert-CleanFailure 'cell_missing' ($cellOptions + @('-Cell', 'A99')))
+        [void](Assert-CleanFailure 'manual_copy_missing' @('-Action', 'cell', '-Manual', $manual, '-Tab', '없는 탭', '-Cell', 'A2'))
+        [void](Write-Sample $copyPath ($savedText + '바뀐 사본'))
+        $changed = Assert-CleanFailure 'manual_copy_changed' ($cellOptions + @('-Cell', 'B2'))
+        Assert-True ($null -eq $changed.value) '달라진 사본의 칸을 출력했습니다.'
+        [IO.File]::Delete($copyPath)
+        [void](Assert-CleanFailure 'manual_copy_missing' ($cellOptions + @('-Cell', 'B2')))
+    }
+
+    Test-Case F41 {
+        $file = Write-Sample (Join-Path $inbox '첫 구역 제목.csv') @'
+전체 제목,,,
+범례,완료,대기,
+시설에 전달할 의견,,,
+주제,의견,조치,언제
+시설,난방 점검,검토,다음 회차
+'@
+        $result = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file, '-HeaderHas', '주제')
+        $item = $result.json.files[0]
+        Assert-Equal $item.header_row 4 '머리글 행 번호가 달라졌습니다.'
+        Assert-Equal $item.records 1 '머리글 위 구역 제목 후보를 의견으로 셌습니다.'
+        $copy = Get-Copy $item
+        Assert-Contains $copy "## 1행 (머리글 위)`n- [A] 전체 제목" '머리글에서 떨어진 제목까지 구역 제목 후보로 바꿨습니다.'
+        Assert-Contains $copy "## 2행 (머리글 위)" '칸 여럿인 범례를 잘못 표시했습니다.'
+        Assert-Contains $copy "## 3행 (머리글 위, 구역 제목 후보)`n- [A] 시설에 전달할 의견" '바로 위 한 칸짜리 제목 후보를 표시하지 않았습니다.'
+    }
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
 }
 if ($failed.Count) { throw "피드백 시험 실패 ($($failed.Count)개) — $($failed -join ', ')" }
-Write-Host '피드백 준비 시험 F1~F22 모두 통과.'
+Write-Host '피드백 준비 시험 F1~F41 모두 통과.'

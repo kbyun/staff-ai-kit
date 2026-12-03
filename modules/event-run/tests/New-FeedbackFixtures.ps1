@@ -117,8 +117,9 @@ $orgWork = @'
 | 사후설문 응답 | 설문 | 구글 설문 「○○캠프 사후설문」의 응답 시트 | 응답 시트를 CSV 로 내려받기 | | 만족도: 「전체 만족도」, 「식사 만족도」 / 글: 「좋았던 점」, 「아쉬운 점」 | 무기명 |
 | 소감문 | 소감문 | 내려받기 폴더의 회차 소감문 폴더 | TXT 그대로 | | | 글 속 이름 있을 수 있음 |
 | 진행팀 피드백 | 진행팀 | 진행팀이 보낸 글 파일 | TXT 그대로 | | | |
-| 지난 회차 의견 | 진행팀 | 「○○ 의견 모음」 시트의 회차별 탭 | 탭을 CSV 로 | 모듈 | 「결과 및 대책」 | |
+| 지난 회차 의견 | 진행팀 | 「○○ 의견 모음」 시트의 회차별 탭 | 탭을 CSV 로 | 주제 | 「조치」 | |
 | 피드백 회의록 | 회의록 | 회의록 파일 | MD 그대로 | | | |
+| 세로 회의록 (추가 시험) | 회의록 | 추가 시험 폴더의 세로 표 | CSV 로 | (세로) | | 이름표가 있는 행은 가림 |
 
 ### 지우지 않을 열
 - 없음
@@ -416,19 +417,34 @@ $manualRows = @(
     @('항목', '시점', '하는 일', '담당'),
     @('강의장 난방', '당일', '강의장 난방은 당일 아침에 켠다', '시설 담당'),
     @('숙소 온수', '전날', '숙소 온수가 나오는지 확인한다', '시설 담당'),
-    @('계단', '당일', '계단과 현관을 쓸어 둔다', '시설 담당')
+    @('계단', '당일', '계단과 현관을 쓸어 둔다', '시설 담당'),
+    @('배정 예시', '전날', "홍길동-성춘향 101호`n이몽룡 – 심청이 102호", ''),
+    @('글 안내', '전날', "  안내합니다.`n`n  끝  ", '시설 담당'),
+    @('도움 역할', '당일', '조장님 강사님 팀장님', '시설 담당')
 )
 Write-Csv $downloads '○○ 운영 매뉴얼 - 시설 점검.csv' $manualRows
+
+# 머리글 없는 세로 회의록은 기존 MD 자료와 별도로 시험한다.
+$extra = Join-Path $root '내려받기_추가시험'
+Write-Csv $extra '15차 세로 회의록.csv' @(
+    @('주제', '첫 회의', ''),
+    @('회의 참석 명단', '홍길동', '성춘향'),
+    @('내용', '안내 순서를 검토함', ''),
+    @('', '', ''),
+    @('주제', '둘째 회의', ''),
+    @('담당자: 이몽룡', '', ''),
+    @('내용', '시설 점검을 검토함', '추가 기록')
+)
 
 # ---- 지난 회차 탭(처음 목록 시작하기) ----
 $past = Join-Path $root '내려받기_지난회차'
 Write-Csv $past '○○ 의견 모음 - 12차.csv' @(
     @('○○캠프 12차 의견 모음', '', '', ''),
     @('반영 완료', '반영하지 않음', '검토 중', ''),
-    @('모듈', '피드백', '결과 및 대책', '실행 일자'),
     @('시설에 전달할 의견', '', '', ''),
+    @('주제', '의견', '조치', '언제'),
     @('강의장', '아침 강의장이 추웠다', '다음 회차부터 전날 오후에 난방을 켜기로 하고 실행함', '2025. 11. 14'),
-    @('모듈', '피드백', '결과 및 대책', '실행 일자'),
+    @('주제', '내용', '대책', '날짜'),
     @('식당에 전달할 의견', '', '', ''),
     @('배식', '저녁 배식 줄이 길었다', '', ''),
     @('간식', '밤에 야식을 주면 좋겠다', '반영하지 않음', '')
@@ -437,31 +453,65 @@ Write-Csv $past '○○ 의견 모음 - 13차.csv' @(
     @('○○캠프 13차 의견 모음', '', '', ''),
     @('진행팀 자체 의견', '', '', ''),
     @('반영 완료', '반영하지 않음', '검토 중', ''),
-    @('모듈', '피드백', '결과 및 대책', '실행 일자'),
+    @('주제', '의견', '조치', '언제'),
     @('강의장', '아침에 강의장이 다시 추웠다', '', ''),
     @('숙소', '방충망이 찢어져 모기가 들어왔다', '시설 담당에게 전달함', '2025. 11. 30'),
-    @('배식', '배식 줄이 길어 강의가 늦었다', '', '')
+    @('배식', '배식 줄이 길어 강의가 늦었다', '', ''),
+    @('연락처 안내', '문의 전화 안내 문구를 고쳐 주세요', '검토', '')
 )
 
 if ($selfCheck) {
-    $expected = @(
-        '업무폴더/지식/행사/개선항목_목록.md',
-        '업무폴더_빈칸/지식/행사/개선항목_목록.md',
-        '업무폴더_목록빈/지식/행사/개선항목_목록.md',
-        '내려받기/15차 사후설문.csv',
-        '내려받기_다시/15차 사후설문.csv',
-        '내려받기_지난회차/○○ 의견 모음 - 12차.csv'
-    )
-    $missing = @($expected | Where-Object { !(Test-Path -LiteralPath (Join-Path $root $_)) })
-    Remove-Item -LiteralPath $root -Recurse -Force
-    if ($missing.Count -gt 0) {
-        Write-Host ('시험 자료가 만들어지지 않았습니다: ' + ($missing -join ', '))
-        exit 1
+    $listPath = '지식/행사/개선항목_목록.md'
+    $existing = [IO.File]::ReadAllText((Join-Path $root "업무폴더/$listPath"), $utf8)
+    $noPermissionList = [IO.File]::ReadAllText((Join-Path $root "업무폴더_빈칸/$listPath"), $utf8)
+    $blankList = [IO.File]::ReadAllText((Join-Path $root "업무폴더_목록빈/$listPath"), $utf8)
+    if (-not $existing.Contains('| 1 | ○○캠프 |') -or $existing -cne $noPermissionList -or $blankList.Contains('| 1 |')) {
+        throw '시험용 개선 항목 목록의 기존 항목과 빈 양식이 다릅니다.'
     }
+    $rulePath = '기관설정/개인정보_규칙.md'
+    foreach ($profile in @('업무폴더', '업무폴더_빈칸')) {
+        $rules = [IO.File]::ReadAllText((Join-Path $root "$profile/$rulePath"), $utf8)
+        $allow = if ($profile -eq '업무폴더') { 4 } else { 1 }
+        if ([regex]::Matches($rules, '\| 허용 \|').Count -ne $allow) { throw '시험용 개인정보 규칙의 허용 예시가 다릅니다.' }
+    }
+
+    $first = @(ConvertFrom-Csv -InputObject ([IO.File]::ReadAllText((Join-Path $downloads '15차 사후설문.csv'), $utf8)))
+    $newerPath = Join-Path $root '내려받기_다시/15차 사후설문.csv'
+    $newer = @(ConvertFrom-Csv -InputObject ([IO.File]::ReadAllText($newerPath, $utf8)))
+    if ($first.Count -ne 18 -or $newer.Count -ne 20 -or
+        -not $first[0].'이메일 주소'.EndsWith('example.com') -or -not $first[8].'좋았던 점'.Contains("`n## 9행") -or
+        $newer[18].'아쉬운 점' -cne '오전에 강의장이 추웠어요.' -or $newer[19].'좋았던 점' -cne '산책이 좋았어요.') {
+        throw '시험 설문의 개인정보 열, 칸 안 줄바꿈 또는 추가 응답이 다릅니다.'
+    }
+    $firstRows = ($first | ConvertTo-Csv -NoTypeInformation) -join "`n"
+    $existingRows = ($newer[0..17] | ConvertTo-Csv -NoTypeInformation) -join "`n"
+    if ($firstRows -cne $existingRows) { throw '나중에 받은 시험 설문에서 기존 응답이 바뀌었습니다.' }
+
+    $pastHeader = '(?m)^"주제","의견","조치","언제"$'
+    $past12 = [IO.File]::ReadAllText((Join-Path $past '○○ 의견 모음 - 12차.csv'), $utf8)
+    $past13 = [IO.File]::ReadAllText((Join-Path $past '○○ 의견 모음 - 13차.csv'), $utf8)
+    if ([regex]::Matches($past12, $pastHeader).Count -ne 1 -or [regex]::Matches($past13, $pastHeader).Count -ne 1 -or
+        -not $past12.Contains(('"시설에 전달할 의견","","",""' + "`n" + '"주제","의견","조치","언제"')) -or
+        -not $past12.Contains('"주제","내용","대책","날짜"') -or
+        -not $past12.Contains('실행함') -or -not $past13.Contains('아침에 강의장이 다시 추웠다') -or
+        -not $past13.Contains('"연락처 안내","문의 전화 안내 문구를 고쳐 주세요","검토",""')) {
+        throw '지난 회차 시험 탭의 구역 머리글 또는 실행·다시 생김 예시가 빠졌습니다.'
+    }
+    $manualText = [IO.File]::ReadAllText((Join-Path $downloads '○○ 운영 매뉴얼 - 시설 점검.csv'), $utf8)
+    if (-not $manualText.Contains("홍길동-성춘향 101호`n이몽룡 – 심청이 102호") -or
+        -not $manualText.Contains("  안내합니다.`n`n  끝  ") -or -not $manualText.Contains('조장님 강사님 팀장님')) {
+        throw '매뉴얼 시험 탭에 이름 목록 또는 정확한 칸 글 시험이 빠졌습니다.'
+    }
+    $verticalText = [IO.File]::ReadAllText((Join-Path $extra '15차 세로 회의록.csv'), $utf8)
+    if (-not $verticalText.StartsWith('"주제","첫 회의",""') -or
+        -not $verticalText.Contains('"주제","둘째 회의",""') -or -not $verticalText.Contains('"회의 참석 명단","홍길동","성춘향"')) {
+        throw '세로 표의 첫 기록 또는 다음 회의 기록이 빠졌습니다.'
+    }
+    Remove-Item -LiteralPath $root -Recurse -Force
     Write-Host '시험 자료 생성기 자체 점검 통과(임시 폴더에 만들고 지웠습니다).'
     exit 0
 }
 
 Write-Host "시험 폴더를 만들었습니다: $root"
-Write-Host '  업무폴더(허용) · 업무폴더_빈칸 · 업무폴더_목록빈 · 내려받기 · 내려받기_다시 · 내려받기_지난회차'
+Write-Host '  업무폴더(허용) · 업무폴더_빈칸 · 업무폴더_목록빈 · 내려받기 · 내려받기_다시 · 내려받기_지난회차 · 내려받기_추가시험'
 exit 0
