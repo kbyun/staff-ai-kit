@@ -103,7 +103,7 @@ Claude에게 「직원 AI 업무 도우미에서 aside-browser 모듈을 제거�
 | 설치가 「서명 확인 실패」(`UnknownError`)로 멈춤 | 기관에서 관리하는 컴퓨터에서 날 수 있습니다. 보안을 끄지 말고, 오류 글자를 전산 담당자에게 전합니다(Aside 공식 안내는 `Microsoft Identity Verification Root Certificate Authority 2020` 인증서를 신뢰 목록에 넣어 달라고 하라고 합니다) |
 | 「실행할 수 없다」, 「스크립트를 실행할 수 없으므로」 | 「서명 확인은 그대로 두고, 상자 1번의 2번 방법으로 이번 한 번만 실행해 줘」라고 보냅니다. 기관 정책으로 막혀 있으면 전산 담당자에게 문의합니다 |
 | `Cannot open Windows installation key aside.install.sig` | Windows 정품 인증 문제가 아닙니다. Aside를 켠 사람과 명령을 실행한 쪽의 Windows 계정이 다를 때 납니다. **다시 설치하거나 로그아웃하지 않습니다.** 일반 PowerShell 창에서 `aside account list`가 되는지 Claude에게 비교 방법을 물어보고, 오류 글자를 담당자에게 전합니다 |
-| `fetch failed`, `Aside isn't running` | 먼저 Aside 창이 켜져 있는지 봅니다. 켜져 있는데도 같으면 로그인 문제라고 단정하지 않습니다. 다른 AI 앱(ChatGPT의 Codex)에서는 Windows의 보호된 실행 공간 때문에 이 오류가 난 적이 있습니다. **Claude 앱에서 같은 일이 나는지는 아직 확인하지 않았습니다.** 입력창 아래 권한 버튼이 「권한 무시」인지 보고, 오류 글자를 그대로 담당자에게 전합니다 |
+| `fetch failed`, `Aside isn't running` | 먼저 Aside 창이 켜져 있는지 봅니다. 켜져 있는데도 같으면 로그인 문제라고 단정하지 않습니다. 다른 AI 앱(ChatGPT의 Codex)에서는 Windows의 보호된 실행 공간 때문에 이 오류가 난 적이 있습니다. Windows Claude 앱(권한 무시)에서는 이 오류 없이 연결되는 것을 확인했습니다(2026-12-03). 입력창 아래 권한 버튼이 「권한 무시」인지 보고, 오류 글자를 그대로 담당자에게 전합니다 |
 | Aside는 로그인돼 있는데 사이트가 로그인 안 됨 | Aside 계정 로그인과 업무 사이트 로그인은 따로입니다. Aside 창에서 그 사이트에 직접 로그인합니다 |
 | AI가 비밀번호를 알려 달라고 한다 | 알려 주지 않습니다. 「내가 Aside에서 직접 로그인할게」라고 합니다 |
 | AI가 마우스를 움직이거나 보던 화면을 바꾼다 | 「화면 조작을 멈추고 aside repl로 뒤에서 해 줘」라고 합니다 |
@@ -113,4 +113,4 @@ Claude에게 「직원 AI 업무 도우미에서 aside-browser 모듈을 제거�
 ## 확인한 것과 확인 못 한 것
 
 - 설치 명령은 Aside 공식 개발자 안내(https://docs.aside.com/help/developers)에서 2026-12-02에 확인한 것과 같습니다.
-- Windows의 Claude 앱에서 이 설치와 연결을 처음부터 끝까지 해 보는 시험은 아직 하지 않았습니다.
+- Windows의 Claude 앱에서 설치 안내서 상자 1번으로 Aside 명령 설치(서명 확인), `aside account list`, 스킬 설치, Aside로 구글 드라이브 로그인 확인까지 해 봤습니다(2026-12-03 Windows 11 Claude 앱, Pro 계정). AI가 쓴 명령 창은 PowerShell이었습니다.
