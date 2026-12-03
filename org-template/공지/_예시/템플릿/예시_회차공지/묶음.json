@@ -1,0 +1,65 @@
+{
+  "format": "staff-notice-bundle/1",
+  "id": "예시_회차공지",
+  "name": "○○캠프 회차 공지(예시)",
+  "work": "○○센터 직원 캠프(예시업무)",
+  "source": "원본/예시_회차공지/20260101-090000.txt",
+  "source_sha256": "e17a8304010d661ea677e1421319313b78a2213199e9770d22a1d479379384ac",
+  "source_values": {
+    "차수": "2차",
+    "시작날짜": "2026-01-16",
+    "끝날짜": "2026-01-17",
+    "장소": "○○수련원 본관",
+    "모이는시각": "오후 2시"
+  },
+  "base_date": "시작날짜",
+  "end_date": "끝날짜",
+  "blanks": [
+    {"name": "차수", "type": "text"},
+    {"name": "시작날짜", "type": "date"},
+    {"name": "끝날짜", "type": "date"},
+    {"name": "장소", "type": "text"},
+    {"name": "모이는시각", "type": "text"}
+  ],
+  "messages": [
+    {
+      "no": 1,
+      "title": "일주일 전 안내",
+      "target": "조장방",
+      "when": "D-7 10:00",
+      "lines": [1, 11],
+      "fills": [
+        {"blank": "차수", "original": "2차", "occurrence": "all"},
+        {"blank": "시작날짜", "format": "M월 d일(요일)", "original": "1월 16일(금)", "occurrence": "all"},
+        {"blank": "끝날짜", "format": "M월 d일(요일)", "original": "1월 17일(토)", "occurrence": "all"},
+        {"blank": "장소", "original": "○○수련원 본관", "occurrence": "all"},
+        {"blank": "모이는시각", "original": "오후 2시", "occurrence": "all"}
+      ]
+    },
+    {
+      "no": 2,
+      "title": "하루 전 안내",
+      "target": "진행팀방",
+      "when": "D-1 15:00",
+      "lines": [13, 23],
+      "fills": [
+        {"blank": "차수", "original": "2차", "occurrence": "all"},
+        {"blank": "장소", "original": "○○수련원 본관", "occurrence": "all"},
+        {"blank": "모이는시각", "original": "오후 2시", "occurrence": "all"}
+      ]
+    },
+    {
+      "no": 3,
+      "title": "당일 아침 인사",
+      "target": "강사방",
+      "when": "D0 08:00",
+      "lines": [25, 31],
+      "fills": [
+        {"blank": "차수", "original": "2차", "occurrence": "all"},
+        {"blank": "장소", "original": "○○수련원 본관", "occurrence": "all"},
+        {"blank": "모이는시각", "original": "오후 2시", "occurrence": "all"}
+      ]
+    }
+  ],
+  "created": "2026-01-01T09:05:00+09:00"
+}

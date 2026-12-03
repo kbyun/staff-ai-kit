@@ -9,7 +9,7 @@ param(
 )
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 
-if (-not (Use-KakaoSendReservation $WorkDir $ReservationId $BatchId 'clipboard' $Room $ExpectMembers $Text)) {
+if ($null -eq (Use-KakaoSendReservation $WorkDir $ReservationId $BatchId 'clipboard' $Room $ExpectMembers $Text)) {
     [ordered]@{ success = $false; evidence = 'send_reservation_rejected' } | ConvertTo-Json -Compress
     return
 }

@@ -110,6 +110,7 @@ function Update-KakaoUiaRoom {
 
 function Receive-KakaoUiaRoom {
     param($Paths, $Inbox, $Room, $Adapter)
+    if (-not (Get-KakaoFlag $Room 'intake' $true)) { return }
     $existing = @($Inbox.rooms | Where-Object { [string]::Equals($_.room, $Room.name, [StringComparison]::Ordinal) })
     $state = $null
     if ($existing.Count -eq 1 -and $existing[0].members -eq $Room.members) { $state = $existing[0] }

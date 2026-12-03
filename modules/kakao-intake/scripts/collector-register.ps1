@@ -19,7 +19,7 @@ $task = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyCon
 if ($Action -eq 'Register') {
     $paths = Get-KakaoPaths $root
     $settings = Read-KakaoSettings $paths
-    if (@($settings.rooms | Where-Object { (Get-KakaoAdapterId $_) -ceq 'uia' }).Count -eq 0) {
+    if (@($settings.rooms | Where-Object { (Get-KakaoFlag $_ 'intake' $true) -and (Get-KakaoAdapterId $_) -ceq 'uia' }).Count -eq 0) {
         throw '먼저 화면으로 읽을 카카오톡 방을 기관 방 목록에 등록해 주세요.'
     }
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'

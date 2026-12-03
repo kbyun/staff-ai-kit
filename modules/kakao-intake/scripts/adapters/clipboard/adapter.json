@@ -1,6 +1,7 @@
 {
   "name": "clipboard",
   "can_read": false,
+  "can_precheck": false,
   "can_send": false,
   "user_disruption": "전경 창·대화 선택·클립보드에 영향을 줄 수 있음. 텍스트 복원으로 이력·동기화를 되돌릴 수 없음",
   "status": "가설",

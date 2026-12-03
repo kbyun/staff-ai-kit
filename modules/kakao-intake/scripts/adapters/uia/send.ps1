@@ -10,27 +10,29 @@ param(
 
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 
-if (-not (Use-KakaoSendReservation $WorkDir $ReservationId $BatchId 'uia' $Room $ExpectMembers $Text)) {
+. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'notice-common.ps1')
+
+$permit = Use-KakaoSendReservation $WorkDir $ReservationId $BatchId 'uia' $Room $ExpectMembers $Text
+if ($null -eq $permit) {
     [ordered]@{ success = $false; evidence = 'send_reservation_rejected' } | ConvertTo-Json -Compress
     return
 }
+if (-not (Test-KakaoSendText $permit $Text)) {
+    [ordered]@{ success = $false; evidence = 'text_rule_rejected' } | ConvertTo-Json -Compress
+    return
+}
+
 
 . (Join-Path $PSScriptRoot 'window.ps1')
+. (Join-Path $PSScriptRoot 'compose.ps1')
 
 function Send-KakaoUiaMessage {
     $expected = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
-    if (-not $expected.StartsWith("[AI가 답변드립니다]`n", [StringComparison]::Ordinal)) { return }
     $target = Get-KakaoUiaRoom $Room
     if ($target.members -ne $ExpectMembers) { return }
-    $prior = @(Get-KakaoUiaRows $target | Where-Object { $_.message_type -ceq 'self' -and [string]::Equals($_.text, $expected, [StringComparison]::Ordinal) })
     # 같은 문구가 이미 보이면 새 글 하나를 확인할 수 없다.
-    if ($prior.Count -ne 0) { return }
-
-    $edit = @(foreach ($element in $target.elements) {
-        if ($element.Current.ControlType -ne [Windows.Automation.ControlType]::Edit) { continue }
-        $value = Get-KakaoUiaValuePattern $element
-        if ($null -ne $value -and -not $value.Current.IsReadOnly) { $value }
-    })
+    if (@(Find-KakaoUiaOwnText $target $expected).Count -ne 0) { return }
+    $edit = @(Get-KakaoUiaInput $target)
     $send = @($target.elements | Where-Object {
         $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.Name -ceq '전송'
     })
@@ -42,11 +44,13 @@ function Send-KakaoUiaMessage {
     if ($same.handle -ne $target.handle -or $same.members -ne $ExpectMembers -or
         -not [string]::Equals($inputText, $expected, [StringComparison]::Ordinal)) { return }
     $send[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    for ($i = 0; $i -lt 4; $i++) {
+    $checks = 4
+    if ($permit.kind -ceq 'notice') { $checks = 12 }
+    for ($i = 0; $i -lt $checks; $i++) {
         Start-Sleep -Milliseconds 900
         $after = Get-KakaoUiaRoom $Room
         if ($after.handle -ne $target.handle -or $after.members -ne $ExpectMembers) { return }
-        $matches = @(Get-KakaoUiaRows $after | Where-Object { $_.message_type -ceq 'self' -and [string]::Equals($_.text, $expected, [StringComparison]::Ordinal) })
+        $matches = @(Find-KakaoUiaOwnText $after $expected)
         if ($matches.Count -gt 1) { return }
         if ($matches.Count -eq 1 -and $edit[0].Current.Value -ceq '') {
             return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }

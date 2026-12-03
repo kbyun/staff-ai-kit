@@ -5,16 +5,20 @@
 ## 결정
 - 저장소 `kbyun/staff-ai-kit`(공개). push 전 `python3 tests/check_kit.py --release` 통과가 조건이다.
 - 직원 PC에 Git·Python 가정 없음 → GitHub zip + Windows PowerShell 5.1 스크립트(`install/staffkit.ps1`). `.ps1` 은 UTF-8 BOM.
-- 형식 약속은 `docs/모듈_규격.md`. 모듈 8개(work-folder, writing, aside-browser, scheduled-tasks, meeting-notes, roster-check, event-run, kakao-intake), 추천 묶음은 `edu-ops`(교육 운영) 하나.
+- 형식 약속은 `docs/모듈_규격.md`. 모듈 9개(work-folder, writing, aside-browser, scheduled-tasks, meeting-notes, roster-check, event-run, kakao-intake, notice), 추천 묶음은 `edu-ops`(교육 운영) 하나.
+- 공지 보내기(0.3.0)의 경로·필드·결과 코드·시험은 `docs/공지_명세.md`, 이유는 `docs/설계서.md` 7-1절. 개인톡 발신은 만들지 않는다.
 - 기관 설정은 기관 안에만 둔다. 이 저장소에는 빈 틀(`org-template/`)만 있다.
 - 직원에게 보이는 이름: 「직원 AI 업무 도우미」(줄여 「업무 도우미」).
 
-## 지금 상태 (2026-12-02)
+## 지금 상태 (2026-12-03)
 - 0.1.0 공개(GitHub `kbyun/staff-ai-kit`). 독립 검수 2회(스크립트·글)와 재검수에서 치명·높음 미해결 0건(그림 내용은 사람 승인 목록으로 닫음).
 - Windows PowerShell 5.1 실기(Windows 11): 실제 GitHub 내려받기 → 교육 운영 묶음 설치 → 내려받기 업데이트 → 상태 → 제거 통과, 모듈 시험 전부 통과.
 - 0.2.0(카톡): 화면 요소(UIA) 어댑터. 시험 방에서 읽기·보내기가 실측됨(카카오톡 26.10, 창 최소화·원격 끊김에서도). 최근 약 22건만 읽혀 선택형 2분 수집기와 놓친 글 표시를 둔다. 자동 답장은 기본 꺼짐.
+- 0.3.0(공지 보내기): `notice` 모듈(원본 등록 → 템플릿, 회차 공지 초안·점검표, 변동 알림 초안, 보내기 목록)과 kakao-intake 의 공지 발신 관문·방 인원 확인. 기관 틀에 알릴 곳 종류·「변경 종류별 알릴 곳」 표와 지어낸 공지 예시(`org-template/공지/_예시/`), 설치 안내서 5단계. 공지 스위치는 기본 꺼짐이고, 켜기 전에는 초안을 복사해 직접 보낸다. 합성 시험(명세 10-1~10-3)은 `tests/check_kit.py` 가 모듈 시험으로 돌린다. 윈도우 실제 시험(명세 10-4)은 아직.
 
 ## 남은 것
+- 공지: 윈도우 실제 시험(명세 10-4 W1~W10, 특히 여러 줄·이모지·긴 글의 입력과 확인, 셸 종류). W1~W3 통과 전에는 운영 기관 설정의 공지 스위치를 켜지 않는다. W4 결과로 긴 글 확인 규칙과 `notice_max_chars` 기본값을 다시 정한다.
+- 공지: 첫 기관의 기준 공지 문안은 설치 때 직원 PC에서 원본으로 등록한다. 개인톡 대상·건수는 담당자 업무 녹음을 받은 뒤 정한다.
 - 윈도우 Claude 앱 안에서의 실제 사용(셸 종류, Pro 계정의 「이 컴퓨터」 예약, 한글 파일 이름 `@` 불러 읽기)은 첫 직원 설정 때 확인.
 - 카톡: 실제 업무 방 자동 답장은 기관의 방 목록·자동 답장 기준이 정해진 뒤. 화면 잠금 중 동작, 2분 수집기 실제 등록, 재부팅 사이 시계 변경 감지 한계(설계서 7절).
 - 화면 그림(안내서) 없음 — 넣을 때는 `tests/approved_images.json` 승인 필요.

@@ -1,6 +1,7 @@
 {
   "name": "uia",
   "can_read": true,
+  "can_precheck": true,
   "can_send": true,
   "user_disruption": "열어 둔 방만 읽고 창을 활성화하지 않음. 전송할 때 클립보드와 키 입력을 쓰지 않음",
   "status": "실측됨(시험 방, 카카오톡 26.10)",

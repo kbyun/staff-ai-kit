@@ -1,0 +1,546 @@
+﻿$ErrorActionPreference = 'Stop'
+$entry = Join-Path (Split-Path -Parent $PSScriptRoot) 'skills/staff-notice-send/notice.ps1'
+. (Join-Path (Split-Path -Parent $entry) 'notice-common.ps1')
+$workName = '○○캠프'
+$bundleId = '시험_공지'
+$sessionId = '이번_회차'
+$previousId = '지난_회차'
+$today = [datetime]::Today
+$baseDate = $today.AddDays(35)
+$previousDate = $today.AddDays(-8)
+$originalDate = $today.AddDays(-37)
+$emoji = '😀 ❤️ 👨‍👩‍👧 🇰🇷'
+$chainText = @'
+## 업무: ○○캠프
+
+### 알릴 곳
+
+> 합성 시험에 쓰는 알릴 곳입니다.
+
+| 넣을 내용 | 종류 | 알릴 곳 | 언제 | 넣지 않을 것 |
+|---|---|---|---|---|
+| 바뀐 조 | 방 | 조장방 | 바뀌면 | 연락처 |
+| 일정 | 방 | 강사방 | 바뀌면 | 상담 내용 |
+| 수량 | 사람 | 행정 담당 | 바뀌면 | 사유 |
+| 자리 | 방 | 미등록 방 | 바뀌면 | 연락처 |
+| 시간 | 방 | 꺼진 방 | 바뀌면 | 연락처 |
+| 인원 |  | 뜻 모를 곳 | 바뀌면 | 연락처 |
+
+## 변경 종류별 알릴 곳
+
+| 알릴 곳(차례대로) | 변경 |
+|---|---|
+| 조장방 → 행정 담당 | 분반 변동 |
+| 강사방, 미등록 방 | 인원 변동 |
+'@
+$settings = [ordered]@{
+    notice_send_enabled = $true; notice_max_rooms = 8; notice_max_chars = 1500
+    rooms = @(
+        [ordered]@{ name = '○○ 조장 시험방'; members = 6; notice = $true; notice_name = '조장방' }
+        [ordered]@{ name = '○○ 강사 시험방'; members = 4; notice = $true; notice_name = '강사방' }
+        [ordered]@{ name = '○○ 중지 시험방'; members = 3; notice = $false; notice_name = '꺼진 방' }
+    )
+}
+
+function Assert-NoticeEqual {
+    param($Actual, $Expected, [string]$Label)
+    if ($Actual -cne $Expected) { throw "$script:testName ($Label) 기대 [$Expected], 실제 [$Actual]" }
+}
+
+function New-FixtureFile {
+    param([string]$Relative, [string]$Text, $Encoding = $script:NoticeUtf8)
+    $path = Join-Path $root $Relative
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    [IO.File]::WriteAllText($path, $Text, $Encoding)
+}
+
+function New-FixtureJson {
+    param([string]$Relative, $Data)
+    New-FixtureFile $Relative (ConvertTo-Json -InputObject $Data -Depth 18)
+}
+
+function Invoke-NoticeTest {
+    param([hashtable]$Arguments, [int]$ExitCode = 0, [string]$ErrorCode = '')
+    $output = @(& $entry -WorkDir $root @Arguments -Verbose 4>&1)
+    $actual = $LASTEXITCODE
+    $json = @($output | Where-Object { $_ -is [string] })
+    $verbose = @($output | Where-Object { $_ -isnot [string] })
+    Assert-NoticeEqual $json.Count 1 "$($Arguments.Action) JSON 1개"
+    $result = $json[0] | ConvertFrom-Json
+    if ($actual -ne $ExitCode) { throw "$script:testName ($($Arguments.Action)) 종료 $actual, 기대 $ExitCode. $($result.error) $($result.message) $($result.findings.message -join " / ") $verbose" }
+    Assert-NoticeEqual ([string]$result.error) $ErrorCode "$($Arguments.Action) 오류 코드"
+    Assert-NoticeEqual $result.ok ($ExitCode -eq 0) "$($Arguments.Action) 성공 여부"
+    return $result
+}
+
+function Assert-NoticeFinding {
+    param($Result, [string]$Code, [int]$Number = 1)
+    $findings = $Result.findings
+    if ($Result.items) { $findings = ($Result.items | Where-Object no -eq $Number).findings }
+    if ($Code -cnotin $findings.code) { throw "$script:testName 항목 $Number 에 $Code 없음. 받은 결과 [$($findings.code -join ', ')]" }
+}
+
+function New-FixtureMessage {
+    param([int]$No, [string]$Target, [int]$Start, [int]$End, $Fills = @())
+    return [ordered]@{ no = $No; title = "안내 $No"; target = $Target; lines = @($Start,$End); fills = @($Fills) }
+}
+
+function New-FixtureBundle {
+    param([string]$Id = $bundleId, [string]$Place = '지식')
+    $source = @(
+        "첫 글 $emoji"
+        ''
+        "`t  $(Format-NoticeDate $originalDate 'M월 d일(요일)') / $(Format-NoticeDate $originalDate 'M/d(요일)')"
+        "$(Format-NoticeDate $originalDate 'yyyy.MM.dd') $(Format-NoticeDate $originalDate '요일명')"
+        '본관 및 본관  '
+        '강사 안내'
+        '행정 담당 안내'
+        '미등록 방 안내'
+        '꺼진 방 안내'
+        '차수가 바뀌었습니다.'
+    ) -join "`n"
+    $sourceRel = "원본/$Id/20270101-123456.txt"
+    New-FixtureFile "$Place/공지/$sourceRel" $source
+    $fills = @(foreach ($pattern in @('M월 d일(요일)','M/d(요일)','yyyy.MM.dd','요일명')) {
+        [ordered]@{ blank = '시작날짜'; format = $pattern; original = Format-NoticeDate $originalDate $pattern; occurrence = 'all' }
+    })
+    $fills += [ordered]@{ blank = '장소'; original = '본관'; occurrence = 'all' }
+    $messages = @(
+        (New-FixtureMessage 1 '조장방' 1 5 $fills)
+        (New-FixtureMessage 2 '강사방' 6 6)
+        (New-FixtureMessage 3 '행정 담당' 7 7)
+        (New-FixtureMessage 4 '미등록 방' 8 8)
+        (New-FixtureMessage 5 '꺼진 방' 9 9)
+        (New-FixtureMessage 6 '조장방' 6 6)
+        (New-FixtureMessage 7 '조장방' 10 10 @([ordered]@{ blank = '차수'; original = '차수'; occurrence = [object[]]@(1) }))
+    )
+    $messages[0].when = 'D0 12:00'
+    $messages[6].change = '분반 변동'
+    $definition = [ordered]@{
+        format = 'staff-notice-bundle/1'; id = $Id; name = '○○ 합성 공지'; work = $workName
+        source = $sourceRel; source_sha256 = Get-NoticeTextHash $source
+        source_values = [ordered]@{ 시작날짜 = $originalDate.ToString('yyyy-MM-dd'); 장소 = '본관'; 차수 = '차수' }
+        base_date = '시작날짜'
+        blanks = @(@{ name = '시작날짜'; type = 'date' }, @{ name = '장소'; type = 'text' }, @{ name = '차수'; type = 'text' })
+        messages = $messages; created = [datetimeoffset]::Now.ToString('o')
+    }
+    New-FixtureJson "$Place/공지/템플릿/$Id/묶음.json" $definition
+    return @{ data = $definition; text = $source; path = "$Place/공지/템플릿/$Id/묶음.json"; origin = "$Place/공지/$sourceRel" }
+}
+
+function Set-FixtureSession {
+    param([string]$Id = $sessionId, [string]$Location = '○○수련원 별관', [datetime]$Date = $baseDate)
+    New-FixtureJson "지식/공지/회차/$Id.json" ([ordered]@{
+        format = 'staff-notice-session/1'; id = $Id; work = $workName
+        values = @{ 시작날짜 = $Date.ToString('yyyy-MM-dd'); 장소 = $Location; 차수 = '3차' }
+        updated = [datetimeoffset]::Now.ToString('o')
+    })
+}
+
+function Get-FixtureDraft {
+    param([string]$Numbers = '1', [int]$ExitCode = 0)
+    Invoke-NoticeTest @{ Action = 'draft'; Bundle = $bundleId; Session = $sessionId; Only = $Numbers } $ExitCode
+}
+
+function Update-FixtureDraft {
+    param($Draft, [string]$Text, [int]$No = 1)
+    $file = ($Draft.items | Where-Object no -eq $No).file
+    New-FixtureFile "$($Draft.dir)/$file" $Text
+}
+
+function Get-FixtureCheck {
+    param($Draft, [int]$ExitCode, [string[]]$Keep = @())
+    Invoke-NoticeTest @{ Action = 'check'; Dir = $Draft.dir; Keep = $Keep } $ExitCode
+}
+
+$outer = Join-Path ([IO.Path]::GetTempPath()) ('staff-notice-tests-' + [Guid]::NewGuid().ToString('N'))
+$tests = [ordered]@{
+    N1 = {
+        if ('System.Text.CodePagesEncodingProvider' -as [type]) {
+            [Text.Encoding]::RegisterProvider([Text.CodePagesEncodingProvider]::Instance)
+        }
+        $encodings = @([Text.UTF8Encoding]::new($true), [Text.UTF8Encoding]::new($false),
+                       [Text.UnicodeEncoding]::new($false,$true), [Text.UnicodeEncoding]::new($true,$true), [Text.Encoding]::GetEncoding(949))
+        $expected = "한글  `n다음 줄`n끝`t"
+        $first = $null
+        foreach ($encoding in $encodings) {
+            $text = "한글  `r`n다음 줄`r끝`t"
+            if ($encoding.CodePage -ne 949) { $text = $text.Normalize([Text.NormalizationForm]::FormD) }
+            New-FixtureFile '지식/받은자료/시험.txt' $text $encoding
+            $result = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = '지식\받은자료\시험.txt' }
+            Assert-NoticeEqual ([IO.File]::ReadAllText((Join-Path $root $result.path))) $expected '원본 정규화와 공백'
+            Assert-NoticeEqual $result.preview[1].line 2 '미리 보기 번호'
+            Assert-NoticeEqual $result.sha256 (Get-NoticeTextHash $expected) '원본 해시'
+            if ($first) { Assert-NoticeEqual $result.path $first '같은 원본 중복 등록' } else { $first = $result.path }
+        }
+        Assert-NoticeEqual @(Get-ChildItem (Join-Path $root "지식/공지/원본/$bundleId") -File).Count 1 '파일 1개'
+    }
+    N2 = {
+        foreach ($extension in @('csv','tsv')) {
+            $delimiter = if ($extension -ceq 'csv') { ',' } else { "`t" }
+            $content = "번호${delimiter}공지`n1${delimiter}`"첫 줄`n`n다음 `"`"말`"`"  `"`n2${delimiter}`n3${delimiter}끝"
+            $path = "지식/받은자료/시험.$extension"
+            New-FixtureFile $path $content
+            $result = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = $path; Column = '공지' }
+            Assert-NoticeEqual ([IO.File]::ReadAllText((Join-Path $root $result.path))) "첫 줄`n`n다음 `"말`"  `n=====`n끝" '칸 내용'
+            Assert-NoticeEqual "$($result.blocks[0].from)-$($result.blocks[0].to),$($result.blocks[1].from)-$($result.blocks[1].to)" '1-3,5-5' '칸별 범위'
+            New-FixtureFile $path "번호${delimiter}공지`n1${delimiter}`"글`n=====`n끝`""
+            $null = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = $path; Column = '공지' } 2 'source_separator_conflict'
+        }
+    }
+    N3 = {
+        $original = @(($fixture.text -split "`n")[0..4]) -join "`n"
+        $file = Join-Path $root "지식/공지/템플릿/$bundleId/01.txt"
+        $template = [IO.File]::ReadAllText($file)
+        Assert-NoticeEqual ($template.Contains('{{장소}} 및 {{장소}}')) $true '본문 빈칸'
+        Assert-NoticeEqual ($template.Contains("$emoji`n`n`t  ")) $true '이모지와 줄바꿈'
+        $roundtrip = Expand-NoticeTemplate $template ([pscustomobject]$fixture.data.source_values) $fixture.data.messages[0].fills
+        Assert-NoticeEqual $roundtrip $original.TrimEnd(' ') '왕복 글자 일치'
+        $written = [IO.File]::GetLastWriteTimeUtc($file)
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        Assert-NoticeEqual ([IO.File]::GetLastWriteTimeUtc($file)) $written '같은 템플릿 재작성 없음'
+        $pattern = "M월 d일}`n다음"
+        $literal = Format-NoticeDate $originalDate $pattern
+        $mutated = $fixture.text.Replace('강사 안내', $literal)
+        $fixture.data.messages[1].lines = @(6,7)
+        foreach ($message in $fixture.data.messages[2..6]) {
+            $message.lines = @(($message.lines[0] + 1),($message.lines[1] + 1))
+        }
+        $fixture.data.messages[1].fills = @(@{ blank = '시작날짜'; format = $pattern; original = $literal; occurrence = 'all' })
+        $fixture.data.source_sha256 = Get-NoticeTextHash $mutated
+        New-FixtureFile $fixture.origin $mutated
+        New-FixtureJson $fixture.path $fixture.data
+        $result = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        Assert-NoticeEqual $result.messages[1].preview '【시작날짜】' '여러 줄 날짜 형식과 중괄호'
+    }
+    N4 = {
+        $date = [datetime]::new(2027,1,8)
+        foreach ($pair in @(
+            @('M월 d일(요일)','1월 8일(금)'), @('M/d(요일)','1/8(금)'), @('yyyy.MM.dd','2027.01.08'), @('요일명','금요일')
+        )) { Assert-NoticeEqual (Format-NoticeDate $date $pair[0]) $pair[1] '날짜 형식' }
+        $fixture.data.messages[0].fills[0].original = '다른 날짜'
+        New-FixtureJson $fixture.path $fixture.data
+        $result = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId } 1
+        Assert-NoticeFinding $result 'fill_value_mismatch'
+    }
+    N5 = {
+        $fill = $fixture.data.messages[0].fills[-1]
+        $fill.occurrence = @(2)
+        New-FixtureJson $fixture.path $fixture.data
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        $file = Join-Path $root "지식/공지/템플릿/$bundleId/01.txt"
+        Assert-NoticeEqual ([IO.File]::ReadAllText($file).EndsWith('본관 및 {{장소}}')) $true '두 번째 자리'
+        $fill.occurrence = @(3)
+        New-FixtureJson $fixture.path $fixture.data
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId } 1) 'fill_not_found'
+        $fill.occurrence = 'all'
+        $fixture.data.messages[0].fills += $fill
+        New-FixtureJson $fixture.path $fixture.data
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId } 1) 'fill_overlap'
+    }
+    N6 = {
+        New-FixtureFile "지식/공지/템플릿/$bundleId/01.txt" '잘못 고친 글'
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'verify'; Bundle = $bundleId } 1) 'template_edited'
+        $text = '{{' + $fixture.text
+        New-FixtureFile $fixture.origin $text
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'verify'; Bundle = $bundleId } 1) 'source_changed'
+        $fixture.data.source_sha256 = Get-NoticeTextHash $text
+        New-FixtureJson $fixture.path $fixture.data
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId } 1) 'brace_in_source'
+        $null = Invoke-NoticeTest @{ Action = 'draft'; Bundle = $bundleId; Session = $sessionId } 2 'bundle_blocked'
+    }
+    N7 = {
+        $fixture.data.messages[0].fills = @()
+        $fixture.data['참고'] = '모르는 필드'
+        New-FixtureJson $fixture.path $fixture.data
+        New-FixtureFile "지식/공지/템플릿/$bundleId/99.txt" '예전 글'
+        $result = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        foreach ($code in @('unblanked_date','unblanked_value','unknown_field','orphan_template')) { Assert-NoticeFinding $result $code }
+    }
+    N8 = {
+        $dir = Join-Path $root '기관설정/공지'
+        Copy-Item -LiteralPath (Join-Path $root '지식/공지') -Destination $dir -Recurse
+        $result = Invoke-NoticeTest @{ Action = 'verify'; Bundle = $bundleId }
+        Assert-NoticeEqual $result.bundle.place '지식' '직원 묶음 먼저'
+        Assert-NoticeFinding $result 'org_bundle_also_exists'
+        $result = Invoke-NoticeTest @{ Action = 'verify'; Bundle = $bundleId; Org = $true }
+        Assert-NoticeEqual $result.bundle.place '기관설정' '기관 것만'
+        $result = Invoke-NoticeTest @{ Action = 'list-bundles' }
+        Assert-NoticeEqual $result.bundles.Count 2 '묶음 두 곳'
+        Remove-Item -LiteralPath (Join-Path $root "지식/공지/템플릿/$bundleId") -Recurse
+        $result = Invoke-NoticeTest @{ Action = 'verify'; Bundle = $bundleId }
+        Assert-NoticeEqual $result.bundle.place '기관설정' '기관 묶음 대체'
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId } 2 'org_bundle_readonly'
+    }
+    N9 = {
+        $other = New-FixtureBundle '다른_묶음' '기관설정'
+        $other.data.blanks += @{ name = '준비물'; type = 'text' }
+        $other.data.source_values['준비물'] = '수건'
+        New-FixtureJson $other.path $other.data
+        $arg = @{ Action = 'new-session'; Session = '새_회차'; Work = $workName }
+        $result = Invoke-NoticeTest $arg
+        Assert-NoticeEqual $result.blanks.Count 4 '빈칸 합침'
+        Assert-NoticeEqual $result.previous.id $sessionId '마지막 회차'
+        Assert-NoticeEqual $result.previous.values.장소 '○○수련원 별관' '지난 값'
+        $null = Invoke-NoticeTest $arg 2 'session_exists'
+        [IO.File]::Delete((Join-Path $root "지식/공지/회차/$sessionId.json"))
+        [IO.File]::Delete((Join-Path $root "지식/공지/회차/$previousId.json"))
+        $arg.Session = '처음_실습'
+        $fallback = Invoke-NoticeTest $arg
+        Assert-NoticeEqual $fallback.previous.values.장소 '본관' '직전 회차 없으면 원본 값'
+        Assert-NoticeEqual $fallback.previous.id $null '원본 회차에 별도 회차 이름 없음'
+        $other.data.blanks[1].type = 'date'
+        $other.data.source_values['장소'] = $originalDate.ToString('yyyy-MM-dd')
+        $other.data.messages[0].fills = @()
+        New-FixtureJson $other.path $other.data
+        $arg.Session = '종류_충돌'
+        $null = Invoke-NoticeTest $arg 2 'blank_type_conflict'
+    }
+    N10 = {
+        $result = Get-FixtureDraft '1·2 3,4,5'
+        Assert-NoticeEqual ($result.items.target_status -join ',') 'room_ready,room_ready,person,room_unregistered,room_not_allowed' '방 상태'
+        Assert-NoticeEqual $result.items[2].file '03_행정_담당.txt' '파일 이름'
+        $text = [IO.File]::ReadAllText((Join-Path $root "$($result.dir)/$($result.items[0].file)"))
+        Assert-NoticeEqual $text.Contains((Format-NoticeDate $baseDate 'M월 d일(요일)')) $true '요일 자동'
+        Assert-NoticeEqual $text.Contains('○○수련원 별관') $true '회차 장소'
+        $stem = $result.dir -replace '/[^/]+$',''
+        # 다음 여러 초에 이름을 미리 잡아 같은 때 여러 초안이 만들어지는 경우를 재현한다.
+        foreach ($offset in 0..5) {
+            $id = [datetime]::Now.AddSeconds($offset).ToString('yyyyMMdd-HHmmss')
+            $null = [IO.Directory]::CreateDirectory((Join-Path $root "$stem/$id"))
+        }
+        Set-FixtureSession -Location ''
+        $result = Get-FixtureDraft '1' 1
+        Assert-NoticeEqual ($result.dir -match '-2$') $true '이미 있는 시간 폴더'
+        Assert-NoticeEqual $result.items.Count 1 '번호 선택'
+        Assert-NoticeFinding $result 'blank_left'
+        Set-FixtureSession -Location ("별관`r`n  다음 줄".Normalize([Text.NormalizationForm]::FormD))
+        $result = Get-FixtureDraft
+        $text = [IO.File]::ReadAllText((Join-Path $root "$($result.dir)/$($result.items[0].file)"))
+        Assert-NoticeEqual $text.Contains("별관`n  다음 줄") $true '회차 값의 여러 줄 정규화'
+    }
+    N11 = {
+        $result = Get-FixtureDraft
+        foreach ($case in @(
+            @('', 'empty'), @("제어$([char]1)", 'bad_char'), @("방향$([char]0x202E)", 'bad_char'),
+            @("폭 없는 문자$([char]0x200B)", 'bad_char'), @("사용자 정의$([char]0xE000)", 'bad_char'),
+            @(('길' * 1501), 'too_long'), @(('길' * 2001), 'too_long'),
+            @('[AI가 답변드립니다] 안내','ai_prefix'), @('{{장소}}','blank_left'),
+            @('[직접 입력: 이름]','manual_left'), @('[확인 필요: 날짜]','check_needed_left'), @('2월 30일','bad_date')
+        )) {
+            Update-FixtureDraft $result $case[0]
+            Assert-NoticeFinding (Get-FixtureCheck $result 1) $case[1]
+        }
+        $path = Join-Path $root "$($result.dir)/$($result.items[0].file)"
+        [IO.File]::WriteAllBytes($path, [byte[]]@(255,254,0,216))
+        Assert-NoticeFinding (Get-FixtureCheck $result 1) 'bad_char'
+        $testDate = [datetime]::new(2027,1,8)
+        Set-FixtureSession -Date $testDate
+        Update-FixtureDraft $result '2027년 1월 8일(토) / 1월 8일(금)~10일(토) / 12월 28일(월)'
+        $checked = Get-FixtureCheck $result 1
+        $wrong = @($checked.items[0].findings | Where-Object code -ceq 'weekday_mismatch')
+        Assert-NoticeEqual $wrong.Count 2 '요일 오류 두 건'
+        Assert-NoticeEqual ($wrong.text -join '|') '2027년 1월 8일(토)|10일(토)' '범위 뒤와 연도 추정'
+        Set-FixtureSession
+        Update-FixtureDraft $result "$(Format-NoticeDate $previousDate 'M월 d일(요일)') / 본관"
+        $checked = Get-FixtureCheck $result 1
+        Assert-NoticeFinding $checked 'past_date'
+        $stale = @($checked.items[0].findings | Where-Object code -ceq 'stale_value')
+        Assert-NoticeEqual ($stale.text -ccontains '본관') $true '원본 장소'
+        Assert-NoticeEqual ($stale.text -ccontains (Format-NoticeDate $previousDate 'M월 d일')) $true '지난 회차 날짜'
+    }
+    N12 = {
+        # 지난 회차의 본관은 이번 장소 전체에 포함되어 있는 경우만 가려진다.
+        Set-FixtureSession -Location '○○수련원 본관'
+        $result = Get-FixtureDraft
+        Assert-NoticeEqual ($result.items[0].findings.code -ccontains 'stale_value') $false '새 장소 안의 예전 말'
+        $fixture.data.source_values['차수'] = '45'
+        $fixture.data.source_values['짧음'] = '곧'
+        $fixture.data.blanks += @{ name = '짧음'; type = 'text' }
+        $fixture.data.messages[0].fills += @(@{ blank = '차수'; original = '45'; occurrence = 'all' }, @{ blank = '짧음'; original = '곧'; occurrence = 'all' })
+        $fixture.data.messages[6].fills = @()
+        $text = $fixture.text.Replace('본관 및 본관  ', '본관 및 본관 45 곧')
+        New-FixtureFile $fixture.origin $text
+        $fixture.data.source_sha256 = Get-NoticeTextHash $text
+        New-FixtureJson $fixture.path $fixture.data
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        $result = Get-FixtureDraft '1' 1
+        Update-FixtureDraft $result '새 장소는 ○○수련원 본관입니다. 번호 45에 곧 도착합니다.'
+        Assert-NoticeEqual ((Get-FixtureCheck $result 0).items[0].findings.code -ccontains 'stale_value') $false '짧은 숫자와 한 글자'
+    }
+    N13 = {
+        Set-FixtureSession -Date $today.AddDays(3)
+        $fixture.data.messages[0].when = 'D-7'
+        New-FixtureJson $fixture.path $fixture.data
+        $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+        $result = Get-FixtureDraft '1,3'
+        Assert-NoticeFinding $result 'send_day_passed'
+        Assert-NoticeFinding $result 'target_not_sendable' 3
+        $privateShapes = @('010','0000','0000') -join '-'
+        $privateShapes += ' help@example.com ' + ('999999','1999999' -join '-')
+        Update-FixtureDraft $result "$emoji`n   ~~~~`n$privateShapes"
+        $checked = Get-FixtureCheck $result 0
+        Assert-NoticeFinding $checked 'changed_from_template'
+        $findings = $checked.items[0].findings
+        Assert-NoticeEqual @($findings | Where-Object code -ceq 'private_shape').Count 3 '세 가지 개인정보 꼴'
+        Assert-NoticeEqual (($findings | Where-Object code -ceq 'changed_from_template').diff -ccontains "+ $emoji") $true '줄 단위 확인'
+        Assert-NoticeEqual ($findings.code -ccontains 'bad_char') $false '합자 이모지'
+        Assert-NoticeEqual ([IO.File]::ReadAllText((Join-Path $root $checked.report_path)).Contains('~~~~~text')) $true '울타리 확장'
+        $change = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '인원 변동' } 1
+        Assert-NoticeFinding $change 'ai_written'
+    }
+    N14 = {
+        $result = Get-FixtureDraft
+        $old = Format-NoticeDate $previousDate 'M월 d일(요일)'
+        $day = Format-NoticeDate $previousDate 'M월 d일'
+        $text = "$old 본관"
+        Update-FixtureDraft $result "$text [확인 필요"
+        $checked = Get-FixtureCheck $result 1 @("1=$old", "1=$day", '1=본관', '1=[확인 필요')
+        Assert-NoticeEqual @($checked.items[0].findings | Where-Object kept).Count 4 '허용된 Keep만 유지'
+        Assert-NoticeFinding $checked 'check_needed_left'
+        $checked = Get-FixtureCheck $result 1
+        Assert-NoticeEqual $checked.items[0].keeps.Count 3 '다음 점검에 남음'
+        Update-FixtureDraft $result $text
+        $checked = Get-FixtureCheck $result 1
+        Assert-NoticeEqual $checked.items[0].keeps.Count 0 '글 바뀌면 사라짐'
+    }
+    N15 = {
+        $arg = @{ Action = 'targets'; Work = $workName }
+        $result = Invoke-NoticeTest $arg
+        Assert-NoticeEqual ($result.changes -join ',') '분반 변동,인원 변동' '변경 목록'
+        Assert-NoticeEqual $result.targets[0].include '바뀐 조' '칸 차례 바뀜'
+        Assert-NoticeEqual $result.targets[-1].type 'unknown' '빈 종류'
+        $arg.Change = '인원 변동'
+        Assert-NoticeEqual ((Invoke-NoticeTest $arg).targets.name -join ',') '강사방,미등록 방' '변경별 차례'
+        $local = $chainText.Replace('| 종류 | 알릴 곳 |','| 분류 | 받는 곳 |')
+        New-FixtureFile '내설정/연쇄순서.md' $local
+        Assert-NoticeEqual (Invoke-NoticeTest $arg).source '기관설정/연쇄순서.md' '기관 파일 먼저'
+        [IO.File]::Delete((Join-Path $root '기관설정/연쇄순서.md'))
+        Assert-NoticeEqual (Invoke-NoticeTest $arg).targets[0].type 'unknown' '옛 제목과 종류 없음'
+        New-FixtureFile '내설정/연쇄순서.md' ($local.Replace('강사방, 미등록 방','강사방, 없는 곳'))
+        $null = Invoke-NoticeTest $arg 2 'target_unknown'
+        $null = Invoke-NoticeTest @{ Action = 'targets'; Work = '다른 업무' } 2 'work_missing'
+        New-FixtureFile '내설정/연쇄순서.md' ($local -replace '## 변경 종류별 알릴 곳','## 그 밖의 표')
+        $null = Invoke-NoticeTest $arg 2 'table_missing'
+        [IO.File]::Delete((Join-Path $root '내설정/연쇄순서.md'))
+        $null = Invoke-NoticeTest $arg 2 'chain_missing'
+    }
+    N16 = {
+        New-FixtureJson '지식/공지/시험_변경.json' @{ values = @{ 차수 = '4차' } }
+        $result = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '분반 변동'; Session = $sessionId; Values = '지식/공지/시험_변경.json' } 1
+        Assert-NoticeEqual $result.items.Count 2 '두 알릴 곳'
+        Assert-NoticeEqual $result.items[1].target_type 'person' '사람 대상'
+        Assert-NoticeFinding $result 'empty' 2
+        Assert-NoticeEqual ([IO.File]::ReadAllText((Join-Path $root "$($result.dir)/$($result.items[0].file)"))) "4차가 바뀌었습니다.`n" '변경 값 우선'
+        New-FixtureJson '지식/공지/시험_변경.json' @{ values = @{ 차수 = '4차'; 시작날짜 = $today.AddYears(2).ToString('yyyy-MM-dd') } }
+        $result = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '분반 변동'; Values = '지식/공지/시험_변경.json' } 1
+        Update-FixtureDraft $result (Format-NoticeDate $today.AddDays(7) 'M월 d일(요일)')
+        $checked = Get-FixtureCheck $result 1
+        Assert-NoticeEqual ($checked.items[0].findings.code -ccontains 'weekday_mismatch') $false '회차 없는 변동은 오늘 기준'
+    }
+    N17 = {
+        $result = Get-FixtureDraft '1,2,3,4,5,6'
+        $arg = @{ Action = 'make-list'; Dir = $result.dir; Items = '1,99' }
+        $null = Invoke-NoticeTest $arg 2 'item_missing'
+        foreach ($number in @('3','4','5')) {
+            $arg.Items = $number
+            $null = Invoke-NoticeTest $arg 2 'item_not_sendable'
+        }
+        $arg.Items = '1,6'
+        $null = Invoke-NoticeTest $arg 2 'list_duplicate_room'
+        $settings.notice_max_rooms = 1
+        New-FixtureJson '기관설정/카톡/방목록.json' $settings
+        $arg.Items = '2,1'
+        $null = Invoke-NoticeTest $arg 2 'list_too_many_rooms'
+        $settings.notice_max_rooms = 8
+        New-FixtureJson '기관설정/카톡/방목록.json' $settings
+        Update-FixtureDraft $result '[직접 입력]'
+        $null = Invoke-NoticeTest $arg 2 'item_blocked'
+        Update-FixtureDraft $result '본관'
+        $null = Get-FixtureCheck $result 0 @('1=본관')
+        $arg.Resend = '1'
+        $list = Invoke-NoticeTest $arg
+        $file = Join-Path $root $list.list_path
+        $data = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-NoticeEqual ($data.items.no -join ',') '2,1' '고른 순서'
+        Assert-NoticeEqual $data.items[1].resend $true '다시 보냄 표시'
+        Assert-NoticeEqual $data.items[1].text '본관' '글 본문'
+        Assert-NoticeEqual $data.items[1].display.kept[0] '본관' '확인한 글자'
+        Assert-NoticeEqual $list.items[1].display.first_line '본관' '첫 줄'
+        Assert-NoticeEqual $list.items[1].display.chars 2 '글자 수'
+        Assert-NoticeEqual $list.list_sha256 (Get-NoticeHash ([IO.File]::ReadAllBytes($file))) '목록 바이트 해시'
+        Assert-NoticeEqual (([datetimeoffset]$data.expires_at) - ([datetimeoffset]$data.created_at)).TotalMinutes 30 '30분 만료'
+        Assert-NoticeEqual @(Get-ChildItem -LiteralPath (Join-Path $root $result.dir) -Filter '보내기목록_*.json').Count 1 '성공한 목록만 저장'
+    }
+    N18 = {
+        $result = Get-FixtureDraft '1,2'
+        $arg = @{ Action = 'mark-sent'; Dir = $result.dir; Items = '1' }
+        Assert-NoticeEqual (Invoke-NoticeTest $arg).marked.Count 1 '기록하기'
+        Assert-NoticeEqual (Invoke-NoticeTest $arg).marked.Count 0 '중복 기록 방지'
+        $stamp = [datetimeoffset]::Now.ToString('o')
+        $id = [Guid]::NewGuid().ToString('N')
+        New-FixtureJson "$($result.dir)/보낸결과_$id.json" @{
+            format = 'staff-notice-result/1'; list_id = $id; dir = $result.dir; finished_at = $stamp
+            items = @(@{ no = 2; target = '강사방'; room = '○○ 강사 시험방'; status = 'sent'; time = $stamp },
+                      @{ no = 3; target = '행정 담당'; room = '○○ 행정 시험방'; status = 'not_attempted'; time = $null })
+        }
+        $history = Invoke-NoticeTest @{ Action = 'history'; Days = 1 }
+        Assert-NoticeEqual (($history.rows.status | Sort-Object) -join ',') 'manual,not_sent,sent' '보낸 기록과 직접 보냄'
+        Assert-NoticeEqual (Get-FixtureCheck $result 0).items[0].manual.Count 1 '점검표의 직접 보냄'
+    }
+    N19 = {
+        $first = Get-FixtureDraft '1,2,3'
+        $second = Get-FixtureDraft '1,2,3'
+        foreach ($item in $first.items) {
+            $left = Join-Path $root "$($first.dir)/$($item.file)"
+            $right = Join-Path $root "$($second.dir)/$($item.file)"
+            Assert-NoticeEqual (Get-NoticeHash ([IO.File]::ReadAllBytes($left))) (Get-NoticeHash ([IO.File]::ReadAllBytes($right))) '같은 초안 바이트'
+        }
+        $a = Get-Content -LiteralPath (Join-Path $root $first.check_path) -Raw -Encoding UTF8 | ConvertFrom-Json
+        $b = Get-Content -LiteralPath (Join-Path $root $second.check_path) -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($name in @('drafts_id','checked_at')) { $a.PSObject.Properties.Remove($name); $b.PSObject.Properties.Remove($name) }
+        Assert-NoticeEqual (ConvertTo-Json $a -Depth 18) (ConvertTo-Json $b -Depth 18) '점검 내용 결정성'
+    }
+    N20 = {
+        foreach ($path in @('지식/받은자료/../시험.txt','결과/받은자료/시험.txt','지식/받은자료//시험.txt','지식/받은자료/시험 .txt.')) {
+            $null = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = $path } 2 'path_invalid'
+        }
+        $parent = Join-Path $root '지식/받은자료'
+        $null = [IO.Directory]::CreateDirectory($parent)
+        $target = Join-Path $root '연결대상'
+        $null = [IO.Directory]::CreateDirectory($target)
+        New-FixtureFile '연결대상/시험.txt' '가상 자료'
+        $link = Join-Path $parent '연결'
+        if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+            $null = New-Item -ItemType Junction -Path $link -Target $target
+        } else {
+            $null = New-Item -ItemType SymbolicLink -Path $link -Target $target
+        }
+        try {
+            $null = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = '지식/받은자료/연결/시험.txt' } 2 'path_invalid'
+        } finally { [IO.Directory]::Delete($link) }
+    }
+}
+
+$passed = 0
+try {
+    foreach ($key in $tests.Keys) {
+        $script:testName = $key
+        $root = Join-Path $outer "합성_$key"
+        $null = [IO.Directory]::CreateDirectory($root)
+        if ($key -cnotin @('N1','N2','N15','N20')) {
+            $fixture = New-FixtureBundle
+            $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
+            Set-FixtureSession
+            Set-FixtureSession -Id $previousId -Location '본관' -Date $previousDate
+        }
+        New-FixtureFile '기관설정/연쇄순서.md' $chainText
+        New-FixtureJson '기관설정/카톡/방목록.json' $settings
+        & $tests[$key]
+        $passed++
+        Write-Output "$key 통과"
+    }
+    Write-Output "공지 합성 시험 $passed/$($tests.Count) 통과"
+} finally {
+    if ([IO.Directory]::Exists($outer)) { [IO.Directory]::Delete($outer, $true) }
+}

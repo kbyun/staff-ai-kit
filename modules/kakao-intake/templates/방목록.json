@@ -1,5 +1,10 @@
 {
   "auto_reply_enabled": false,
+  "notice_send_enabled": false,
+  "notice_max_rooms": 8,
+  "notice_max_chars": 1500,
+  "notice_daily_total": 20,
+  "notice_hours": "06:00-22:00",
   "reply_prefix": "[○○센터 안내]",
   "rooms": [
     {
@@ -10,6 +15,17 @@
       "input_file": "내설정/카톡/내보낸대화/봄캠프.txt",
       "auto_reply": false,
       "hourly_limit": 2
+    },
+    {
+      "name": "○○센터 조장 시험방",
+      "members": 3,
+      "purpose": "조장에게 보낼 공지 확인",
+      "adapter": "uia",
+      "intake": false,
+      "notice": false,
+      "notice_name": "조장방",
+      "notice_daily_limit": 4,
+      "auto_reply": false
     }
   ]
 }

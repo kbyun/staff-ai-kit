@@ -1,6 +1,7 @@
 {
   "name": "export-file",
   "can_read": true,
+  "can_precheck": false,
   "can_send": false,
   "user_disruption": "없음. 직원이 직접 저장한 파일만 읽음",
   "status": "가설",

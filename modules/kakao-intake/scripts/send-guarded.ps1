@@ -40,6 +40,7 @@ function Invoke-KakaoGuard {
     $selected = @($settings.rooms | Where-Object { [string]::Equals($_.name, $msg.room, [StringComparison]::Ordinal) })
     if ($selected.Count -ne 1) { return 'room_unregistered' }
     $room = $selected[0]
+    if (-not (Get-KakaoFlag $room 'intake' $true)) { return 'room_unregistered' }
     $now = [DateTimeOffset]::UtcNow
     $reply = Get-KakaoReply $Paths $msg $RuleId $now
     if ($reply.reason -cne 'eligible') { return $reply.reason }
@@ -83,7 +84,7 @@ function Invoke-KakaoGuard {
     if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash $room.name)) { return 'not_current_batch' }
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
-    $reservations = @($history.rows | Where-Object { $_.result -ceq 'reserved' })
+    $reservations = @($history.rows | Where-Object { $_.result -ceq 'reserved' -and (Get-KakaoField $_ 'kind' 'auto_reply') -ceq 'auto_reply' })
     if (@($reservations | Where-Object { $_.message_hash -ceq $MessageHash }).Count -gt 0) {
         return 'already_attempted'
     }
@@ -127,6 +128,7 @@ function Invoke-KakaoGuard {
     }
     $reservationId = [Guid]::NewGuid().ToString('N')
     $attempt = [ordered]@{
+        kind = 'auto_reply'
         time = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
         room = $room.name
         message_hash = $MessageHash
@@ -152,7 +154,7 @@ function Invoke-KakaoGuard {
     }
     $issued = [DateTimeOffset]::UtcNow
     $permit = [ordered]@{
-        id = $reservationId; work_dir = $Paths.Root; adapter = $id; room = $room.name; members = $room.members
+        id = $reservationId; kind = 'auto_reply'; work_dir = $Paths.Root; adapter = $id; room = $room.name; members = $room.members
         text_sha256 = Get-KakaoHash $room.name '' '' $log.reply_text 'send-reservation'
         message_hash = $MessageHash; batch_id = $BatchId; day = $Day
         collected_at = Get-KakaoField $msg 'collected_at'

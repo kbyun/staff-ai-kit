@@ -9,7 +9,7 @@ $paths = Get-KakaoPaths $WorkDir
 try { $lock = Enter-KakaoLock $paths } catch { return }
 try {
     $settings = Read-KakaoSettings $paths
-    $rooms = @($settings.rooms | Where-Object { (Get-KakaoAdapterId $_) -ceq 'uia' })
+    $rooms = @($settings.rooms | Where-Object { (Get-KakaoFlag $_ 'intake' $true) -and (Get-KakaoAdapterId $_) -ceq 'uia' })
     if ($rooms.Count -eq 0) { return }
     $adapter = Get-KakaoAdapter 'uia'
     if (-not $adapter.CanRead -or -not $adapter.Measured) { return }

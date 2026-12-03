@@ -56,8 +56,16 @@ public static class StaffKakaoWindows
     $ids = @(Get-Process KakaoTalkUI -ErrorAction SilentlyContinue |
         Where-Object { $_.SessionId -eq $session } | ForEach-Object { $_.Id })
     $windows = [StaffKakaoWindows]::FindRooms([int[]]$ids, $Room)
-    if ($windows.Count -eq 0) { throw '카카오톡에 로그인하고 등록한 방 창을 열어 두세요.' }
-    if ($windows.Count -ne 1) { throw '이름이 같은 방 창이 여러 개입니다. 등록한 방 한 개만 열어 두세요.' }
+    if ($windows.Count -ne 1) {
+        if ($windows.Count -eq 0) {
+            $windowError = [InvalidOperationException]::new('카카오톡에 로그인하고 등록한 방 창을 열어 두세요.')
+            $windowError.Data['KakaoEvidence'] = 'uia_window_missing'
+        } else {
+            $windowError = [InvalidOperationException]::new('이름이 같은 방 창이 여러 개입니다. 등록한 방 한 개만 열어 두세요.')
+            $windowError.Data['KakaoEvidence'] = 'uia_window_duplicate'
+        }
+        throw $windowError
+    }
 
     $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0])
     $all = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)

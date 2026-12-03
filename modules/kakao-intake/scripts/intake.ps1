@@ -69,6 +69,8 @@ try {
         $pending = Read-KakaoJson $pendingPath
         # 복구 글은 이미 저장됐더라도 이번 처리 후보에 넣는다. 완료 전에는 대기 파일을 지우지 않는다.
         foreach ($row in $pending.messages) {
+            $registered = @($settings.rooms | Where-Object { [string]::Equals($_.name, $row.room, [StringComparison]::Ordinal) })
+            if ($registered.Count -eq 1 -and -not (Get-KakaoFlag $registered[0] 'intake' $true)) { continue }
             $msg = ConvertTo-KakaoMessage $row $row.room $row.adapter
             if ($msg.message_hash -cne $row.message_hash) { throw '복구할 글의 식별 정보가 맞지 않습니다.' }
             if ($batchHashes.Add($msg.message_hash)) { $messages.Add($msg); $recovered++ }
@@ -76,7 +78,8 @@ try {
         $starts = @($pending.room_starts)
         foreach ($blocked in (Get-KakaoField $pending 'uia_blocked_rooms' @())) { $null = $blockedUia.Add($blocked) }
     }
-    $progress = foreach ($room in $settings.rooms) {
+    $intakeRooms = @($settings.rooms | Where-Object { Get-KakaoFlag $_ 'intake' $true })
+    $progress = foreach ($room in $intakeRooms) {
         $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false; gap = $false }
         $id = $null
         $temp = Join-Path $paths.State ("read-$([Guid]::NewGuid().ToString('N')).jsonl")
@@ -185,7 +188,7 @@ try {
     $notice = $null
     if (-not [IO.File]::Exists($paths.Settings)) {
         $notice = '기관 설정 없음. 등록할 방을 정해 주세요.'
-    } elseif (@($settings.rooms).Count -eq 0) {
+    } elseif ($intakeRooms.Count -eq 0) {
         $notice = '등록된 방 없음. 관리자에게 정리할 방을 등록해 달라고 알려 주세요.'
     } elseif (-not [IO.File]::Exists($paths.Rules)) {
         $notice = '기관 설정 없음. 자동 답장 기준이 없어 답장 초안을 만듭니다.'

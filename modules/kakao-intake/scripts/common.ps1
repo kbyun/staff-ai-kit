@@ -40,6 +40,11 @@ function Get-KakaoFlag {
     return $value
 }
 
+function Test-KakaoInteger {
+    param($Value, [int]$Minimum, [int]$Maximum = [int]::MaxValue)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge $Minimum -and $Value -le $Maximum)
+}
+
 function Write-KakaoAtomic {
     param([string]$Path, [AllowEmptyString()][string]$Text)
     $temp = "$Path.$([Guid]::NewGuid().ToString('N')).tmp"
@@ -72,6 +77,7 @@ function Add-KakaoJournal {
 
 function Get-KakaoPaths {
     param([string]$WorkDir)
+    if ([string]::IsNullOrWhiteSpace($WorkDir)) { throw '업무 폴더를 확인해 주세요.' }
     $root = [IO.Path]::GetFullPath($WorkDir)
     if (-not [IO.Directory]::Exists($root)) { throw '업무 폴더를 확인해 주세요.' }
     $state = Join-Path (Join-Path $root '.상태') 'kakao-intake'
@@ -82,6 +88,8 @@ function Get-KakaoPaths {
         Settings = Join-Path (Join-Path (Join-Path $root '기관설정') '카톡') '방목록.json'
         Rules = Join-Path (Join-Path (Join-Path $root '기관설정') '카톡') '자동답장_기준.md'
         Local = Join-Path (Join-Path (Join-Path $root '내설정') '카톡') '실행설정.json'
+        Members = Join-Path (Join-Path (Join-Path $root '내설정') '카톡') '인원확인.json'
+        NoticeResults = Join-Path (Join-Path $root '결과') '공지'
         Results = Join-Path (Join-Path $root '결과') '카톡'
     }
 }
@@ -97,7 +105,7 @@ function Enter-KakaoLock {
 }
 
 function Resolve-KakaoFile {
-    param([string]$Root, [string]$Relative, [string[]]$AllowedRoots)
+    param([string]$Root, [string]$Relative, [string[]]$AllowedRoots, [switch]$AllowMissing)
     $parts = $Relative -split '[\\/]'
     if ($parts.Count -lt 2 -or $parts[0] -cnotin $AllowedRoots -or
         @($parts | Where-Object { $_ -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{C}]' -or $_ -cne $_.Trim() -or $_.EndsWith('.') }).Count -gt 0) {
@@ -106,11 +114,16 @@ function Resolve-KakaoFile {
     $path = $Root
     foreach ($part in $parts) {
         $path = Join-Path $path $part
-        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+        try { $attributes = [IO.File]::GetAttributes($path) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            if (-not $AllowMissing) { throw '지정한 파일을 찾을 수 없습니다.' }
+            continue
+        }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw '바로가기와 연결된 경로 대신 업무 폴더에 있는 파일을 사용해 주세요.'
         }
     }
-    if (-not [IO.File]::Exists($path)) { throw '지정한 파일을 찾을 수 없습니다.' }
+    if (-not $AllowMissing -and -not [IO.File]::Exists($path)) { throw '지정한 파일을 찾을 수 없습니다.' }
     return $path
 }
 
@@ -140,6 +153,28 @@ function Get-KakaoHash {
     }
 }
 
+function Read-KakaoNoticeSettings {
+    param($Settings)
+    $maxRooms = Get-KakaoField $Settings 'notice_max_rooms' 8
+    $maxChars = Get-KakaoField $Settings 'notice_max_chars' 1500
+    $dailyTotal = Get-KakaoField $Settings 'notice_daily_total' 20
+    $hours = Get-KakaoField $Settings 'notice_hours' '06:00-22:00'
+    if (-not (Test-KakaoInteger $maxRooms 1 8)) { throw '한 번에 공지할 방 수는 1~8개로 적어 주세요.' }
+    if (-not (Test-KakaoInteger $maxChars 100 2000)) { throw '공지 한 글의 길이 상한은 100~2000자로 적어 주세요.' }
+    if (-not (Test-KakaoInteger $dailyTotal 1 50)) { throw '이 PC가 하루에 보낼 공지 수는 1~50건으로 적어 주세요.' }
+    if ($hours -isnot [string] -or $hours -cnotmatch '\A(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5][0-9]\z') {
+        throw '공지 시간은 06:00-22:00처럼 적어 주세요.'
+    }
+    $start = [TimeSpan]::Parse($hours.Substring(0, 5), $script:KakaoCulture)
+    $end = [TimeSpan]::Parse($hours.Substring(6), $script:KakaoCulture)
+    if ($start -ge $end) { throw '공지 시작 시각은 끝 시각보다 빨라야 합니다.' }
+    [pscustomobject]@{
+        Enabled = Get-KakaoFlag $Settings 'notice_send_enabled' $false
+        MaxRooms = $maxRooms; MaxChars = $maxChars; DailyTotal = $dailyTotal
+        Start = $start; End = $end
+    }
+}
+
 function Read-KakaoSettings {
     param($Paths)
     if (-not [IO.File]::Exists($Paths.Settings)) {
@@ -149,6 +184,8 @@ function Read-KakaoSettings {
     $rooms = Get-KakaoField $settings 'rooms'
     if ($rooms -isnot [array]) { throw '방목록.json의 rooms에 방 목록을 배열로 적어 주세요.' }
     $unique = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $null = Read-KakaoNoticeSettings $settings
+    $noticeNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     foreach ($room in $rooms) {
         $name = Get-KakaoField $room 'name'
         $members = Get-KakaoField $room 'members'
@@ -158,6 +195,19 @@ function Read-KakaoSettings {
         }
         if (($members -isnot [int] -and $members -isnot [long]) -or $members -lt 1 -or $members -gt [int]::MaxValue) {
             throw '방 인원 수에 사람 수를 정수로 적어 주세요.'
+        }
+        $null = Get-KakaoFlag $room 'intake' $true
+        $canNotify = Get-KakaoFlag $room 'notice' $false
+        $noticeName = Get-KakaoField $room 'notice_name'
+        if ($null -ne $room.PSObject.Properties['notice_name']) {
+            if ($noticeName -isnot [string] -or $noticeName.Length -lt 1 -or $noticeName.Length -gt 30 -or
+                $noticeName -cne $noticeName.Trim() -or $noticeName -match '[\p{Cc}|,→{}]' -or
+                -not $noticeNames.Add($noticeName)) { throw '알릴 곳 이름은 앞뒤 공백 없이 1~30자로 적고, 같은 이름을 한 번만 등록해 주세요.' }
+        } elseif ($canNotify) {
+            throw '공지 보내기를 켠 방에는 알릴 곳 이름을 적어 주세요.'
+        }
+        if (-not (Test-KakaoInteger (Get-KakaoField $room 'notice_daily_limit' 4) 1 10)) {
+            throw '한 방에 하루 보낼 공지 수는 1~10건으로 적어 주세요.'
         }
     }
     return $settings
@@ -183,6 +233,7 @@ function Get-KakaoAdapter {
         Status = $status
         Measured = ($status -ceq '실측됨' -or ($Id -ceq 'uia' -and $status -ceq '실측됨(시험 방, 카카오톡 26.10)'))
         CanRead = Get-KakaoFlag $manifest 'can_read' $false
+        CanPrecheck = Get-KakaoFlag $manifest 'can_precheck' $false
         CanSend = Get-KakaoFlag $manifest 'can_send' $false
         Identity = Get-KakaoField $manifest 'message_identity' 'occurrence'
     }
@@ -312,11 +363,13 @@ function Initialize-KakaoSendHistory {
     $sent = Join-Path $Paths.State 'sent.jsonl'
     if ([IO.File]::Exists($marker)) { return }
     # 수집이나 발신 흔적이 있으면 새 기록으로 자동 초기화하지 않는다.
-    $traces = @('sent.jsonl', 'seen.json', 'pending-intake.json', 'current-intake.json', 'send-log.jsonl')
+    $traces = @('sent.jsonl', 'seen.json', 'pending-intake.json', 'current-intake.json', 'send-log.jsonl', 'notice-send-log.jsonl', 'members-confirm.jsonl')
     foreach ($name in $traces) {
         if ([IO.File]::Exists((Join-Path $Paths.State $name))) { return }
     }
     if ([IO.Directory]::Exists($Paths.Results) -and @(Get-ChildItem -LiteralPath $Paths.Results -Recurse -File).Count -gt 0) { return }
+    if ([IO.Directory]::Exists($Paths.NoticeResults) -and
+        (Get-ChildItem -LiteralPath $Paths.NoticeResults -Recurse -File -Filter '보낸결과_*.json' | Select-Object -First 1)) { return }
     $emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
     $state = [ordered]@{ version = 1; id = [Guid]::NewGuid().ToString('N'); count = 0; sha256 = $emptyHash; clock = Get-KakaoClock; clock_blocked = $false }
     # 표식을 먼저 남긴다. 중간에 멈추면 불일치로 판단해 발신을 막는다.
@@ -340,6 +393,12 @@ function Read-KakaoSendLedger {
         foreach ($row in $rows) {
             if ($row.message_hash -cnotmatch '^[a-f0-9]{64}$' -or $row.result -cnotin @('reserved', 'sent', 'simulated', 'send_unconfirmed') -or
                 $row.room -isnot [string] -or [string]::IsNullOrWhiteSpace($row.room)) { throw '발신 기록 형식 불일치' }
+            $kind = Get-KakaoField $row 'kind' 'auto_reply'
+            if ($kind -isnot [string] -or $kind -cnotin @('auto_reply', 'notice')) { throw '발신 종류 불일치' }
+            if ($kind -ceq 'notice' -and
+                ($row.list_id -isnot [string] -or $row.list_id -cnotmatch '\A[a-f0-9]{32}\z' -or
+                -not (Test-KakaoInteger $row.item 1) -or $row.text_sha256 -isnot [string] -or
+                $row.text_sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or $row.text -isnot [string])) { throw '공지 기록 형식 불일치' }
             $null = ConvertTo-KakaoTime $row.time
         }
         if ($state.clock.boot -isnot [string] -or [string]::IsNullOrWhiteSpace($state.clock.boot) -or
@@ -440,36 +499,53 @@ function Invalidate-KakaoRoomCandidates {
     Write-KakaoAtomic $file (ConvertTo-Json -InputObject $batch -Depth 8 -Compress)
 }
 
-# 예약 파일은 guarded만 만든다. 어댑터는 검사 후 원자적으로 이름을 바꿔 딱 한 번 소모한다.
+# 발신 관문이 만든 허가를 기록부와 대조하고 원자적으로 이름을 바꿔 한 번만 소모한다.
 function Use-KakaoSendReservation {
     param([string]$WorkDir, [string]$ReservationId, [string]$BatchId, [string]$Adapter,
         [string]$Room, [int]$Members, [string]$Text)
     try {
-        if ([string]::IsNullOrWhiteSpace($WorkDir) -or $ReservationId -cnotmatch '^[a-f0-9]{32}$' -or
-            $BatchId -cnotmatch '^[a-f0-9]{32}$') { return $false }
+        if ([string]::IsNullOrWhiteSpace($WorkDir) -or $ReservationId -cnotmatch '\A[a-f0-9]{32}\z') { return $null }
         $paths = Get-KakaoPaths $WorkDir
         $dir = Join-Path $paths.State 'send-reservations'
         $file = Join-Path $dir ($ReservationId + '.json')
         $used = Join-Path $dir ($ReservationId + '.used.json')
-        if (-not [IO.File]::Exists($file) -or [IO.File]::Exists($used)) { return $false }
+        if (-not [IO.File]::Exists($file) -or [IO.File]::Exists($used)) { return $null }
         $permit = Read-KakaoJson $file
+        $kind = Get-KakaoField $permit 'kind' 'auto_reply'
+        if ($kind -isnot [string] -or $kind -cnotin @('auto_reply', 'notice')) { return $null }
         $now = [DateTimeOffset]::UtcNow
         $created = ConvertTo-KakaoTime $permit.created_at
         $expires = ConvertTo-KakaoTime $permit.expires_at
-        if ($permit.id -cne $ReservationId -or $permit.work_dir -cne $paths.Root -or $permit.adapter -cne $Adapter -or
-            $permit.room -cne $Room -or $permit.members -ne $Members -or $permit.batch_id -cne $BatchId -or
+        if ($permit.id -cne $ReservationId -or -not [string]::Equals($permit.work_dir, $paths.Root, [StringComparison]::Ordinal) -or
+            $permit.adapter -cne $Adapter -or -not [string]::Equals($permit.room, $Room, [StringComparison]::Ordinal) -or
+            -not (Test-KakaoInteger $permit.members 1) -or $permit.members -ne $Members -or
             $permit.text_sha256 -cne (Get-KakaoHash $Room '' '' $Text 'send-reservation') -or
-            $now -lt $created -or $now -ge $expires -or $expires -le $created -or $expires -gt $created.AddMinutes(2)) { return $false }
-        if (-not (Test-KakaoCurrentBatch $paths $BatchId $permit.day $permit.message_hash $Room)) { return $false }
-        if ($Adapter -ceq 'uia' -and (Get-KakaoUiaSendBlock $paths $Room $Members $permit.collected_at) -cne 'ok') { return $false }
+            $now -lt $created -or $now -ge $expires -or $expires -le $created -or $expires -gt $created.AddMinutes(2)) { return $null }
+
+        if ($kind -ceq 'auto_reply') {
+            if ($BatchId -cnotmatch '\A[a-f0-9]{32}\z' -or $permit.batch_id -cne $BatchId -or
+                -not (Test-KakaoCurrentBatch $paths $BatchId $permit.day $permit.message_hash $Room)) { return $null }
+            if ($Adapter -ceq 'uia' -and (Get-KakaoUiaSendBlock $paths $Room $Members $permit.collected_at) -cne 'ok') { return $null }
+        } elseif ($BatchId -ne '' -or $permit.list_id -isnot [string] -or $permit.list_id -cnotmatch '\A[a-f0-9]{32}\z' -or
+            -not (Test-KakaoInteger $permit.item 1)) { return $null }
+
         $history = Read-KakaoSendHistory $paths
-        if ($history.reason -cne 'ok') { return $false }
+        if ($history.reason -cne 'ok') { return $null }
         $attempts = @($history.rows | Where-Object { (Get-KakaoField $_ 'reservation_id') -ceq $ReservationId })
-        if ($attempts.Count -ne 1 -or $attempts[0].result -cne 'reserved' -or
-            $attempts[0].room -cne $Room -or $attempts[0].adapter -cne $Adapter -or $attempts[0].members -ne $Members -or
-            $attempts[0].batch_id -cne $BatchId -or $attempts[0].message_hash -cne $permit.message_hash -or
-            $attempts[0].reply_text -cne $Text) { return $false }
+        if ($attempts.Count -ne 1) { return $null }
+        $attempt = $attempts[0]
+        if ($attempt.result -cne 'reserved' -or (Get-KakaoField $attempt 'kind' 'auto_reply') -cne $kind -or
+            -not [string]::Equals($attempt.room, $Room, [StringComparison]::Ordinal) -or
+            $attempt.adapter -cne $Adapter -or $attempt.members -ne $Members) { return $null }
+        if ($kind -ceq 'auto_reply') {
+            if ($attempt.batch_id -cne $BatchId -or $attempt.message_hash -cne $permit.message_hash -or
+                -not [string]::Equals($attempt.reply_text, $Text, [StringComparison]::Ordinal)) { return $null }
+        } elseif ($attempt.list_id -cne $permit.list_id -or $attempt.item -ne $permit.item -or
+            -not [string]::Equals($attempt.text, $Text, [StringComparison]::Ordinal)) { return $null }
+
+        if ([DateTimeOffset]::UtcNow -ge $expires) { return $null }
         [IO.File]::Move($file, $used)
-        return $true
-    } catch { return $false }
+        $permit | Add-Member -NotePropertyName kind -NotePropertyValue $kind -Force
+        return $permit
+    } catch { return $null }
 }
