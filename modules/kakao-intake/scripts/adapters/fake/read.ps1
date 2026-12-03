@@ -9,7 +9,7 @@ param(
 
 $fixture = Read-KakaoJson $InputPath
 $rows = foreach ($message in $fixture.messages) {
-    if ($message.room -ceq $Room -and (ConvertTo-KakaoTime $message.time) -ge $Since) {
+    if ([string]::Equals($message.room, $Room, [StringComparison]::Ordinal) -and (ConvertTo-KakaoTime $message.time) -ge $Since) {
         ConvertTo-Json -InputObject $message -Depth 5 -Compress
     }
 }

@@ -20,7 +20,7 @@ function ConvertFrom-KakaoUiaItem {
     $minute = [int]$label.Groups['minute'].Value
     if ($hour -lt 1 -or $hour -gt 12 -or $minute -gt 59) { return }
     $hour = $hour % 12
-    if ($label.Groups['period'].Value -ceq '오후') { $hour += 12 }
+    if ([string]::Equals($label.Groups['period'].Value, '오후', [StringComparison]::Ordinal)) { $hour += 12 }
 
     $summary = $label.Groups['label'].Value
     $body = $Item.value

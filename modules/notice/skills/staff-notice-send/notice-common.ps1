@@ -23,12 +23,16 @@ function Get-NoticeField {
     param($Object, [string]$Name, $Default = $null)
     if ($Object -is [Collections.Generic.IDictionary[string,object]]) {
         if ($Object.ContainsKey($Name)) { return ,$Object[$Name] }
-    } elseif ($Object -is [Collections.IDictionary] -and $Object.Contains($Name)) {
-        return ,$Object[$Name]
+    } elseif ($Object -is [Collections.IDictionary]) {
+        foreach ($key in $Object.psbase.Keys) {
+            if ($key -is [string] -and [string]::Equals($key, $Name, [StringComparison]::Ordinal)) {
+                return ,$Object[$key]
+            }
+        }
     }
     if ($Object -is [pscustomobject]) {
         $field = $Object.PSObject.Properties[$Name]
-        if ($null -ne $field -and $field.Name -ceq $Name) { return ,$field.Value }
+        if ($null -ne $field -and [string]::Equals($field.Name, $Name, [StringComparison]::Ordinal)) { return ,$field.Value }
     }
     return ,$Default
 }
@@ -50,7 +54,7 @@ function Test-NoticeString {
 
 function Test-NoticeTarget {
     param($Value)
-    return ((Test-NoticeString $Value 1 30) -and $Value -ceq $Value.Trim() -and $Value -cnotmatch '[\p{Cc}|,→{}]')
+    return ((Test-NoticeString $Value 1 30) -and [string]::Equals($Value, $Value.Trim(), [StringComparison]::Ordinal) -and $Value -cnotmatch '[\p{Cc}|,→{}]')
 }
 
 function Get-NoticeSorted {
@@ -121,14 +125,14 @@ function Assert-NoticePathAttributes {
 function Resolve-NoticePath {
     param([string]$Relative, [string[]]$AllowedRoots = @('지식','기관설정','내설정','결과'))
     $parts = $Relative -split '[\\/]'
-    if ($parts[0] -cnotin $AllowedRoots) {
+    if ([Array]::IndexOf($AllowedRoots, $parts[0]) -lt 0) {
         Stop-Notice 'path_invalid' '업무 폴더 안에서 지정된 파일이나 폴더를 골라 주세요.'
     }
     $path = $script:NoticeRoot
     Assert-NoticePathAttributes $path ([IO.File]::GetAttributes($path))
     foreach ($part in $parts) {
-        if ($part -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{Cc}]' -or $part -cne $part.Trim() -or
-            $part.EndsWith('.') -or $part -match '^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|\z)') {
+        if ($part -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{Cc}]' -or -not [string]::Equals($part, $part.Trim(), [StringComparison]::Ordinal) -or
+            $part.EndsWith('.', [StringComparison]::Ordinal) -or $part -match '^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|\z)') {
             Stop-Notice 'path_invalid' '파일이나 폴더 이름에 쓸 수 없는 글자가 있습니다.'
         }
         $path = Join-Path $path $part
@@ -227,7 +231,7 @@ function Write-NoticeFiles {
             [IO.File]::WriteAllText($temp, $Files[$file], $script:NoticeUtf8)
         }
         foreach ($entry in $batch) {
-            if ($entry.path -cne $CreateOnly -and [IO.File]::Exists($entry.path)) {
+            if (-not [string]::Equals($entry.path, $CreateOnly, [StringComparison]::Ordinal) -and [IO.File]::Exists($entry.path)) {
                 [IO.File]::Replace($entry.temp, $entry.path, $entry.backup)
                 $entry.replaced = $true
             } else {
@@ -415,7 +419,7 @@ function Assert-NoticeBundle {
 function Add-NoticeUnknownFields {
     param($Object, [string[]]$Allowed, [string]$Field, $Findings)
     foreach ($name in (Get-NoticeSorted @($Object.PSObject.Properties.Name))) {
-        if ($name -cnotin $Allowed) {
+        if ([Array]::IndexOf($Allowed, $name) -lt 0) {
             $Findings.Add((Get-NoticeFinding 'unknown_field' 'alert' "묶음.json의 「$Field$name」 항목은 쓰지 않습니다." $name))
         }
     }
@@ -424,7 +428,7 @@ function Add-NoticeUnknownFields {
 function Test-NoticeValue {
     param($Value, [string]$Type)
     if ($Value -isnot [string]) { return $false }
-    if ($Value -ceq '') { return $true }
+    if ([string]::Equals($Value, '', [StringComparison]::Ordinal)) { return $true }
     if ($Type -ceq 'date') { return ($null -ne (ConvertTo-NoticeDate $Value)) }
     return ($Value.Length -le 500 -and $Value -cnotmatch '\{\{|\}\}' -and -not (Test-NoticeBadChar $Value))
 }
@@ -466,7 +470,7 @@ function Read-NoticeBundleDefinition {
         Assert-NoticeBundle ($null -ne (Get-NoticeField $data $name)) $name
     }
     Assert-NoticeBundle ($data.format -is [string] -and $data.format -ceq 'staff-notice-bundle/1') 'format'
-    Assert-NoticeBundle ($data.id -is [string] -and $data.id -ceq $Location.id) 'id'
+    Assert-NoticeBundle ($data.id -is [string] -and [string]::Equals($data.id, $Location.id, [StringComparison]::Ordinal)) 'id'
     Assert-NoticeBundle (Test-NoticeString $data.name 1 60) 'name'
     Assert-NoticeBundle ($data.work -is [string] -and -not [string]::IsNullOrWhiteSpace($data.work)) 'work'
     Assert-NoticeBundle (Test-NoticeTimestamp $data.created) 'created'
@@ -487,7 +491,7 @@ function Read-NoticeBundleDefinition {
         Assert-NoticeBundle ($type -cin @('date','text')) 'blanks.type'
         $types.Add($name, $type)
         $value = Get-NoticeField $data.source_values $name
-        Assert-NoticeBundle ((Test-NoticeValue $value $type) -and ($type -cne 'date' -or $value -cne '')) "source_values.$name"
+        Assert-NoticeBundle ((Test-NoticeValue $value $type) -and ($type -cne 'date' -or -not [string]::Equals($value, '', [StringComparison]::Ordinal))) "source_values.$name"
         Add-NoticeUnknownFields $blank @('name','type') 'blanks.' $Findings
     }
     Add-NoticeUnknownFields $data.source_values @($types.Keys) 'source_values.' $Findings
@@ -579,7 +583,7 @@ function Expand-NoticeTemplate {
         if ($Preview) { return "【$name】" }
         $value = Get-NoticeField $Values $name
         $date = $null
-        if ($null -eq $value -or $value -ceq '') { $rendered = '{{' + $name + '}}' }
+        if ($null -eq $value -or [string]::Equals($value, '', [StringComparison]::Ordinal)) { $rendered = '{{' + $name + '}}' }
         elseif ($fill.format) {
             $date = ConvertTo-NoticeDate $value
             $rendered = if ($null -eq $date) { '{{' + $name + '}}' } else { Format-NoticeDate $date $fill.format }
@@ -672,7 +676,7 @@ function Get-NoticeBundle {
         $source = Resolve-NoticePath "$($Location.place)/공지/$($data.source)"
         if (-not [IO.File]::Exists($source)) { Stop-Notice 'source_missing' '묶음의 공지 원본 파일을 찾지 못했습니다.' }
         $sourceBytes = [IO.File]::ReadAllBytes($source)
-        if ((Get-NoticeHash $sourceBytes) -cne $data.source_sha256) {
+        if (-not [string]::Equals((Get-NoticeHash $sourceBytes), $data.source_sha256, [StringComparison]::Ordinal)) {
             Stop-Notice 'source_changed' '공지 원본이 등록할 때와 달라졌습니다. 새 원본으로 다시 등록해 주세요.'
         }
         $lines = (ConvertFrom-NoticeBytes $sourceBytes).Split([char]10)
@@ -694,7 +698,7 @@ function Get-NoticeBundle {
                 })
                 if (-not $Build) {
                     if (-not [IO.File]::Exists($file)) { Stop-Notice 'template_missing' "$no 번 템플릿 파일을 찾지 못했습니다." }
-                    if ((Get-NoticeHash ([IO.File]::ReadAllBytes($file))) -cne (Get-NoticeTextHash $text)) {
+                    if (-not [string]::Equals((Get-NoticeHash ([IO.File]::ReadAllBytes($file))), (Get-NoticeTextHash $text), [StringComparison]::Ordinal)) {
                         Stop-Notice 'template_edited' "$no 번 템플릿 파일이 달라졌습니다. 원본으로 다시 만들어 주세요."
                     }
                 }
@@ -721,7 +725,7 @@ function Get-NoticeBundle {
         foreach ($message in $messages) {
             $template = $templates[$message.no]
             if (-not [IO.File]::Exists($template.path) -or
-                (Get-NoticeHash ([IO.File]::ReadAllBytes($template.path))) -cne (Get-NoticeTextHash $template.text)) {
+                -not [string]::Equals((Get-NoticeHash ([IO.File]::ReadAllBytes($template.path))), (Get-NoticeTextHash $template.text), [StringComparison]::Ordinal)) {
                 $files.Add($template.path, $template.text)
             }
         }
@@ -755,11 +759,11 @@ function Get-NoticeWorkBlanks {
     foreach ($location in $Locations) {
         $definition = Read-NoticeBundleDefinition $location ([Collections.Generic.List[object]]::new())
         foreach ($name in $definition.types.Keys) {
-            if ($spellings.ContainsKey($name) -and $spellings[$name] -cne $name) {
+            if ($spellings.ContainsKey($name) -and -not [string]::Equals($spellings[$name], $name, [StringComparison]::Ordinal)) {
                 Stop-Notice 'blank_name_conflict' "여러 묶음에서 「$name」의 영문 대소문자를 다르게 적었습니다. 같은 이름으로 맞춰 주세요."
             }
             $spellings[$name] = $name
-            if ($types.ContainsKey($name) -and $types[$name] -cne $definition.types[$name]) {
+            if ($types.ContainsKey($name) -and -not [string]::Equals($types[$name], $definition.types[$name], [StringComparison]::Ordinal)) {
                 Stop-Notice 'blank_type_conflict' "「$name」을 한 공지에서는 날짜로, 다른 공지에서는 글로 등록했습니다. 빈칸 종류를 맞춰 주세요."
             }
             $types[$name] = $definition.types[$name]
@@ -779,7 +783,8 @@ function Read-NoticeSession {
         if ($null -ne $Sha256) { $Sha256.Value = Get-NoticeHash $bytes }
     }
     catch { Stop-Notice 'session_invalid' '회차 값 파일을 읽을 수 없습니다.' }
-    if ($data.format -cne 'staff-notice-session/1' -or $data.id -cne $Id -or
+    if ($data.format -cne 'staff-notice-session/1' -or $data.id -isnot [string] -or
+        -not [string]::Equals($data.id, $Id, [StringComparison]::Ordinal) -or
         $data.work -isnot [string] -or -not $data.work.Trim() -or -not (Test-NoticeObject $data.values) -or
         -not (Test-NoticeTimestamp $data.updated)) {
         Stop-Notice 'session_invalid' '회차 값 파일의 이름, 업무와 형식을 확인해 주세요.'
@@ -804,13 +809,13 @@ function Find-NoticePrevious {
     $bestDate = [datetime]::MinValue
     $ids = @((Get-ChildItem -LiteralPath $path -File -Filter '*.json').BaseName)
     foreach ($id in (Get-NoticeSorted $ids)) {
-        if ($id -cnotmatch $script:NoticeId -or $id -ceq $ExcludeId) { continue }
+        if ($id -cnotmatch $script:NoticeId -or [string]::Equals($id, $ExcludeId, [StringComparison]::Ordinal)) { continue }
         try { $entry = Read-NoticeSession $id $null }
         catch {
             if ($_.Exception.Data['notice_code'] -cne 'session_invalid') { throw }
             continue
         }
-        if ($entry.work -cne $WorkName) { continue }
+        if (-not [string]::Equals($entry.work, $WorkName, [StringComparison]::Ordinal)) { continue }
         $date = ConvertTo-NoticeDate (Get-NoticeField $entry.values $DateKey)
         if ($null -ne $date -and $date -lt $Before -and ($null -eq $best -or $date -gt $bestDate)) {
             $bestDate = $date
@@ -884,7 +889,7 @@ function Read-NoticeTable {
         $line = $Lines[$index].Trim()
         if ($line.Contains('\|')) { Stop-Notice 'table_invalid' "「$Title」 표의 칸에 세로줄을 넣을 수 없습니다." }
         $inner = $line.Substring(1)
-        if ($inner.EndsWith('|')) { $inner = $inner.Substring(0, $inner.Length - 1) }
+        if ($inner.EndsWith('|', [StringComparison]::Ordinal)) { $inner = $inner.Substring(0, $inner.Length - 1) }
         $rows.Add(@($inner.Split('|') | ForEach-Object { $_.Trim() }))
         $index++
     }
@@ -930,11 +935,9 @@ function Get-NoticeChain {
     $targetOrder = foreach ($entry in $table.entries) {
         $name = $entry[$targetKey]
         if (-not (Test-NoticeTarget $name) -or $targets.ContainsKey($name)) { Stop-Notice 'table_invalid' '알릴 곳의 이름을 확인해 주세요. 같은 이름은 한 번만 씁니다.' }
-        $type = switch -CaseSensitive ($entry['종류']) {
-            '방' { 'room' }
-            '사람' { 'person' }
-            default { 'unknown' }
-        }
+        $type = if ([string]::Equals($entry['종류'], '방', [StringComparison]::Ordinal)) { 'room' }
+        elseif ([string]::Equals($entry['종류'], '사람', [StringComparison]::Ordinal)) { 'person' }
+        else { 'unknown' }
         $targets.Add($name, @{ type = $type; when = $entry['언제']; include = $entry['넣을 내용']; exclude = $entry['넣지 않을 것'] })
         $name
     }

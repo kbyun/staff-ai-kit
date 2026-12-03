@@ -34,12 +34,12 @@
             ($saved.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -and ($saved.sha256 -cne 'missing' -or $saved.count -ne 0))) {
             throw 'send_history_invalid'
         }
-        $matchesSaved = $saved.count -eq $rows.Count -and $saved.sha256 -ceq $sha
+        $matchesSaved = $saved.count -eq $rows.Count -and [string]::Equals($saved.sha256, $sha, [StringComparison]::Ordinal)
         if ($null -ne $pending) {
             # 중단 직전의 원본 또는 새 기록과 정확히 맞을 때만 복구한다.
             if (-not (Test-KakaoInteger $pending.count 1) -or $pending.count -ne ($saved.count + 1) -or
                 $pending.sha256 -cnotmatch '\A[a-f0-9]{64}\z') { throw 'send_history_invalid' }
-            if ($pending.count -eq $rows.Count -and $pending.sha256 -ceq $sha) {
+            if ($pending.count -eq $rows.Count -and [string]::Equals($pending.sha256, $sha, [StringComparison]::Ordinal)) {
                 $state.notice_log = $pending
             } elseif (-not $matchesSaved) { throw 'send_history_invalid' }
             $state.PSObject.Properties.Remove('notice_log_pending')
@@ -53,7 +53,7 @@ function Add-KakaoNoticeJournal {
     param($Paths, $Record)
     $log = Read-KakaoNoticeJournal $Paths
     $text = $log.Text
-    if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += "`n" }
+    if ($text.Length -gt 0 -and -not $text.EndsWith("`n", [StringComparison]::Ordinal)) { $text += "`n" }
     $text += (ConvertTo-Json -InputObject $Record -Depth 10 -Compress) + "`n"
     $next = [ordered]@{ count = $log.Rows.Count + 1; sha256 = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($text)) }
     $log.State | Add-Member -NotePropertyName notice_log_pending -NotePropertyValue $next
@@ -72,7 +72,7 @@ function Get-KakaoNoticeCheckPath {
 function Read-KakaoNoticeCheck {
     param($Paths, $Log, [string]$Id)
     if ($Id -cnotmatch '\A[a-f0-9]{32}\z') { throw 'check_missing' }
-    $events = @($Log.Rows | Where-Object { (Get-KakaoField $_ 'check_id') -ceq $Id })
+    $events = @($Log.Rows | Where-Object { [string]::Equals((Get-KakaoField $_ 'check_id'), $Id, [StringComparison]::Ordinal) })
     $issued = @($events | Where-Object { $_.mode -ceq 'Check' -and $_.phase -ceq 'end' })
     if ($issued.Count -eq 0) { throw 'check_missing' }
     $file = Get-KakaoNoticeCheckPath $Paths $Id
@@ -83,16 +83,19 @@ function Read-KakaoNoticeCheck {
     if (-not [IO.File]::Exists($file)) { throw 'check_missing' }
     try {
         $bytes = [IO.File]::ReadAllBytes($file)
-        if ($issued.Count -ne 1 -or $issued[0].check_sha256 -cne (Get-KakaoBytesSha256 $bytes) -or
-            (Get-KakaoField $issued[0] 'clock_epoch') -cne (Get-KakaoField (Get-KakaoField $Log.State 'notice_recovery') 'id')) {
+        $clockEpoch = Get-KakaoField (Get-KakaoField $Log.State 'notice_recovery') 'id'
+        if ($issued.Count -ne 1 -or
+            -not [string]::Equals($issued[0].check_sha256, (Get-KakaoBytesSha256 $bytes), [StringComparison]::Ordinal) -or
+            -not [StringComparer]::Ordinal.Equals((Get-KakaoField $issued[0] 'clock_epoch'), $clockEpoch)) {
             throw 'check_mismatch'
         }
         $check = ConvertFrom-KakaoJson ($script:KakaoUtf8.GetString($bytes))
         $created = ConvertTo-KakaoTime $check.created_at
         $expires = ConvertTo-KakaoTime $check.expires_at
         $now = [DateTimeOffset]::UtcNow
-        if ($check.check_id -cne $Id -or $check.list_id -cne $issued[0].list_id -or
-            $check.list_sha256 -cne $issued[0].list_sha256 -or $expires -ne $created.AddMinutes(10) -or $created -gt $now) {
+        if (-not [string]::Equals($check.check_id, $Id, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($check.list_id, $issued[0].list_id, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($check.list_sha256, $issued[0].list_sha256, [StringComparison]::Ordinal) -or $expires -ne $created.AddMinutes(10) -or $created -gt $now) {
             throw 'check_mismatch'
         }
     } catch { throw 'check_mismatch' }

@@ -15,15 +15,16 @@ function Read-KakaoNoticeList {
     param($Paths)
     $relative = $ListPath.Replace('\', '/')
     $parts = $relative.Split('/')
-    if ($parts.Count -lt 3 -or $parts[0] -cne '결과' -or $parts[1] -cne '공지' -or
-        [IO.Path]::GetExtension($relative) -cne '.json') { throw 'list_path_invalid' }
+    if ($parts.Count -lt 3 -or -not [string]::Equals($parts[0], '결과', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($parts[1], '공지', [StringComparison]::Ordinal) -or
+        -not [string]::Equals([IO.Path]::GetExtension($relative), '.json', [StringComparison]::Ordinal)) { throw 'list_path_invalid' }
     try {
         $file = Resolve-KakaoFile $Paths.Root $relative @('결과')
         if ((Get-Item -LiteralPath $file).Length -gt 1MB) { throw '목록이 너무 큽니다.' }
         $bytes = [IO.File]::ReadAllBytes($file)
         if ($bytes.Length -gt 1MB) { throw '목록이 너무 큽니다.' }
     } catch { throw 'list_path_invalid' }
-    if ($ListSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or (Get-KakaoBytesSha256 $bytes) -cne $ListSha256) {
+    if ($ListSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or -not [string]::Equals((Get-KakaoBytesSha256 $bytes), $ListSha256, [StringComparison]::Ordinal)) {
         throw 'list_hash_mismatch'
     }
     try { $list = ConvertFrom-KakaoJson ($script:KakaoUtf8.GetString($bytes).TrimStart([char]0xFEFF)) }
@@ -31,11 +32,11 @@ function Read-KakaoNoticeList {
     $id = Get-KakaoField $list 'list_id'
     $dir = Get-KakaoField $list 'dir'
     $draftsId = Get-KakaoField $list 'drafts_id'
-    $dirRelative = $relative.Substring(0, $relative.LastIndexOf('/'))
+    $dirRelative = $relative.Substring(0, $relative.LastIndexOf([char]'/'))
     $items = Get-KakaoField $list 'items'
     if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/1' -or
         $id -isnot [string] -or $id -cnotmatch '\A[a-f0-9]{32}\z' -or
-        $parts[-1] -cne "보내기목록_${id}.json" -or $dir -isnot [string] -or
+        -not [string]::Equals($parts[-1], "보내기목록_${id}.json", [StringComparison]::Ordinal) -or $dir -isnot [string] -or
         -not [string]::Equals($dir.Replace('\', '/'), $dirRelative, [StringComparison]::Ordinal) -or
         $draftsId -isnot [string] -or -not [string]::Equals($draftsId, $parts[-2], [StringComparison]::Ordinal) -or
         $items -isnot [array] -or $items.Count -lt 1) { throw 'list_format_invalid' }
@@ -81,7 +82,7 @@ function Read-KakaoNoticeList {
             $draftFile = Resolve-KakaoFile $Paths.Root $draftRelative @('결과')
             $draftBytes = [IO.File]::ReadAllBytes($draftFile)
         } catch { throw 'draft_changed' }
-        if ((Get-KakaoBytesSha256 $draftBytes) -cne $draftHash) { throw 'draft_changed' }
+        if (-not [string]::Equals((Get-KakaoBytesSha256 $draftBytes), $draftHash, [StringComparison]::Ordinal)) { throw 'draft_changed' }
         try {
             $encoding = $script:KakaoUtf8
             if ($draftBytes.Length -ge 2 -and (($draftBytes[0] -eq 255 -and $draftBytes[1] -eq 254) -or
@@ -93,7 +94,7 @@ function Read-KakaoNoticeList {
         catch { throw 'text_invalid' }
         if (-not (Test-KakaoNoticeText $draftText)) { throw 'text_invalid' }
         if (-not [string]::Equals($draftText, $text, [StringComparison]::Ordinal) -or
-            (Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($text))) -cne $textHash) { throw 'list_format_invalid' }
+            -not [string]::Equals((Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($text))), $textHash, [StringComparison]::Ordinal)) { throw 'list_format_invalid' }
         $draftPaths[$draftRelative] = $draftHash
     }
     [pscustomobject]@{ Data = $list; Created = $created; Expires = $expires; File = $file; Hashes = $draftPaths }
@@ -112,9 +113,10 @@ function Get-KakaoNoticeConfigHash {
 function Test-KakaoNoticeSnapshot {
     param($Paths, $List, [string]$ConfigHash)
     try {
-        if ((Get-KakaoNoticeConfigHash $Paths) -cne $ConfigHash) { return $false }
+        if (-not [string]::Equals((Get-KakaoNoticeConfigHash $Paths), $ConfigHash, [StringComparison]::Ordinal)) { return $false }
         foreach ($relative in $List.Hashes.Keys) {
-            if ((Get-KakaoFileHash (Resolve-KakaoFile $Paths.Root $relative @('결과'))) -cne $List.Hashes[$relative]) { return $false }
+            $path = Resolve-KakaoFile $Paths.Root $relative @('결과')
+            if (-not [string]::Equals((Get-KakaoFileHash $path), $List.Hashes[$relative], [StringComparison]::Ordinal)) { return $false }
         }
         return $true
     } catch { return $false }
@@ -129,7 +131,7 @@ function Get-KakaoNoticeGlobalBlock {
 function Get-KakaoNoticeHistoryBlock {
     param($Item, $RoomConfig, $Policy, $Rows, [DateTimeOffset]$Now, [int]$Planned)
     $roomRows = @($Rows | Where-Object { [string]::Equals($_.room, $Item.room, [StringComparison]::Ordinal) })
-    if (-not $Item.resend -and @($roomRows | Where-Object { $_.text_sha256 -ceq $Item.text_sha256 }).Count -gt 0) {
+    if (-not $Item.resend -and @($roomRows | Where-Object { [string]::Equals($_.text_sha256, $Item.text_sha256, [StringComparison]::Ordinal) }).Count -gt 0) {
         return 'duplicate_text'
     }
     $today = @($Rows | Where-Object { $_.result -ceq 'reserved' -and (ConvertTo-KakaoTime $_.time).LocalDateTime.Date -eq $Now.Date })
@@ -184,7 +186,7 @@ function Get-KakaoNoticeRoomBlock {
     $reason = Get-KakaoNoticeHistoryBlock $item $room $Policy $Rows $Now ($item.order - 1)
     if ($reason) { return $reason }
     if ($null -ne $confirmation -and $confirmation.registered -eq $room.members -and
-        (Get-KakaoField $confirmation 'adapter') -ceq $id) {
+        [string]::Equals((Get-KakaoField $confirmation 'adapter'), $id, [StringComparison]::Ordinal)) {
         $Entry.Report.members_expected = $confirmation.members
     }
     $Entry.Adapter = $adapter
@@ -391,7 +393,7 @@ function Invoke-KakaoNotice {
             if ($Output.reason -cnotin @('check_missing', 'check_expired', 'check_mismatch')) { $Output.reason = 'check_mismatch' }
             return 2
         }
-        if ($check.Data.list_sha256 -cne $ListSha256) { $Output.reason = 'check_mismatch'; return 2 }
+        if (-not [string]::Equals($check.Data.list_sha256, $ListSha256, [StringComparison]::Ordinal)) { $Output.reason = 'check_mismatch'; return 2 }
     }
 
     try { $list = Read-KakaoNoticeList $Paths } catch {
@@ -408,19 +410,19 @@ function Invoke-KakaoNotice {
     }
     $Output.list_id = $list.Data.list_id
     $Output.expires_at = $list.Expires.ToString('o')
-    if ($null -ne $recovery -and ($list.Data.list_id -cin $recovery.lists -or $list.Created -le (ConvertTo-KakaoTime $recovery.time))) {
+    if ($null -ne $recovery -and ([Array]::IndexOf($recovery.lists, $list.Data.list_id) -ge 0 -or $list.Created -le (ConvertTo-KakaoTime $recovery.time))) {
         $Output.reason = 'list_expired'
         return 2
     }
     $rows = @($history.rows | Where-Object { (Get-KakaoField $_ 'kind') -ceq 'notice' })
-    $used = @($journal.Rows | Where-Object { $_.mode -ceq 'Send' -and $_.list_id -ceq $Output.list_id })
+    $used = @($journal.Rows | Where-Object { $_.mode -ceq 'Send' -and [string]::Equals($_.list_id, $Output.list_id, [StringComparison]::Ordinal) })
     $resultName = "보낸결과_$($list.Data.list_id).json"
-    if ($used.Count -gt 0 -or @($rows | Where-Object { $_.list_id -ceq $Output.list_id }).Count -gt 0 -or
+    if ($used.Count -gt 0 -or @($rows | Where-Object { [string]::Equals($_.list_id, $Output.list_id, [StringComparison]::Ordinal) }).Count -gt 0 -or
         [IO.File]::Exists((Join-Path (Split-Path -Parent $list.File) $resultName))) { $Output.reason = 'list_already_used'; return 2 }
 
     $configHash = Get-KakaoNoticeConfigHash $Paths
-    if ($Mode -ceq 'Send' -and ($check.Data.list_id -cne $list.Data.list_id -or
-        $check.Data.config_sha256 -cne $configHash -or $check.Data.items.Count -ne $list.Data.items.Count)) {
+    if ($Mode -ceq 'Send' -and (-not [string]::Equals($check.Data.list_id, $list.Data.list_id, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($check.Data.config_sha256, $configHash, [StringComparison]::Ordinal) -or $check.Data.items.Count -ne $list.Data.items.Count)) {
         $Output.reason = 'check_mismatch'
         return 2
     }
@@ -456,8 +458,8 @@ function Invoke-KakaoNotice {
             else { $entry.Report.members_used = $entry.Report.members_seen }
             if ($Mode -ceq 'Send') {
                 $approved = $check.Data.items[$entry.Item.order - 1]
-                if ($approved.order -ne $entry.Item.order -or $approved.room -cne $entry.Item.room -or
-                    $approved.text_sha256 -cne $entry.Item.text_sha256 -or
+                if ($approved.order -ne $entry.Item.order -or -not [string]::Equals($approved.room, $entry.Item.room, [StringComparison]::Ordinal) -or
+                    -not [string]::Equals($approved.text_sha256, $entry.Item.text_sha256, [StringComparison]::Ordinal) -or
                     ($null -ne $entry.Report.members_expected -and $approved.members_used -ne $entry.Report.members_expected) -or
                     ($null -ne $entry.Report.members_seen -and $approved.members_used -ne $entry.Report.members_seen)) {
                     $Output.reason = 'check_mismatch'

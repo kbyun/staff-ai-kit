@@ -35,7 +35,7 @@ function Test-KakaoUiaOneNewOwnRow {
     for ($i = 0; $i -lt $oldCount; $i++) {
         $old = Get-KakaoField $Before[($Before.Count - $oldCount + $i)] 'raw_id'
         $new = Get-KakaoField $After[$i] 'raw_id'
-        if ($old -isnot [string] -or $old -cnotmatch '\A[a-f0-9]{64}\z' -or $old -cne $new) { return $false }
+        if ($old -isnot [string] -or $old -cnotmatch '\A[a-f0-9]{64}\z' -or -not [string]::Equals($old, $new, [StringComparison]::Ordinal)) { return $false }
     }
     return $true
 }
@@ -43,7 +43,7 @@ function Test-KakaoUiaOneNewOwnRow {
 function Get-KakaoUiaSendButton {
     param($Target)
     $buttons = @($Target.elements | Where-Object {
-        $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.Name -ceq '전송'
+        $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and [string]::Equals($_.Current.Name, '전송', [StringComparison]::Ordinal)
     })
     if ($buttons.Count -eq 1) { return $buttons[0] }
 }

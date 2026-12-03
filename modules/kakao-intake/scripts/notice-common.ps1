@@ -64,7 +64,7 @@ function Test-KakaoNoticeBasis {
     try {
         foreach ($row in $Basis) {
             $file = Resolve-KakaoFile $Root $row.path @('지식','기관설정')
-            if ((Get-KakaoFileHash $file) -cne $row.sha256) { return $false }
+            if (-not [string]::Equals((Get-KakaoFileHash $file), $row.sha256, [StringComparison]::Ordinal)) { return $false }
         }
         return $true
     } catch { return $false }

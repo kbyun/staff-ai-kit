@@ -41,12 +41,16 @@ function Send-KakaoUiaMessage {
         }
         $edit = @(Get-KakaoUiaInput $target)
         if ($edit.Count -ne 1) { return $receipt }
-        if ($edit[0].Current.Value -cne '') { $receipt.evidence = 'input_not_empty'; return $receipt }
+        if (-not [StringComparer]::Ordinal.Equals($edit[0].Current.Value, '')) {
+            $receipt.evidence = 'input_not_empty'; return $receipt
+        }
         # 활성은 입력한 뒤 검사한다. 지금은 유일한 전송 버튼만 확인한다.
         $button = Get-KakaoUiaSendButton $target
         if ($null -eq $button) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
         if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
-        if ($edit[0].Current.Value -cne '') { $receipt.evidence = 'input_not_empty'; return $receipt }
+        if (-not [StringComparer]::Ordinal.Equals($edit[0].Current.Value, '')) {
+            $receipt.evidence = 'input_not_empty'; return $receipt
+        }
         $inserted = $true
         $edit[0].SetValue($Text)
         # SetValue가 바꾼 실제 값을 기억한다. 이후 다른 글이 되면 지우지 않는다.
@@ -79,7 +83,8 @@ function Send-KakaoUiaMessage {
             if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
         }
         # 바로 앞에서 입력과 활성을 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
-        if ($currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n") -cne $expected) {
+        $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")
+        if (-not [string]::Equals($inputText, $expected, [StringComparison]::Ordinal)) {
             $receipt.evidence = 'input_value_mismatch'; return $receipt
         }
         if (-not $button.Current.IsEnabled) { $receipt.evidence = 'send_button_disabled'; return $receipt }
@@ -88,7 +93,7 @@ function Send-KakaoUiaMessage {
         $receipt.evidence = 'send_unconfirmed'
         $invoke.Invoke()
         $checks = 4
-        if ($permit.kind -ceq 'notice') { $checks = 12 }
+        if ($isNotice) { $checks = 12 }
         for ($i = 0; $i -lt $checks; $i++) {
             Start-Sleep -Milliseconds 900
             $after = Get-KakaoUiaRoom $Room
@@ -96,7 +101,7 @@ function Send-KakaoUiaMessage {
             if (-not $isNotice) {
                 $matches = @(Find-KakaoUiaOwnText $after $expected)
                 if ($matches.Count -gt 1) { return $receipt }
-                if ($matches.Count -eq 1 -and $currentEdit[0].Current.Value -ceq '') {
+                if ($matches.Count -eq 1 -and [StringComparer]::Ordinal.Equals($currentEdit[0].Current.Value, '')) {
                     return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
                 }
             } else {
@@ -104,7 +109,8 @@ function Send-KakaoUiaMessage {
                 $visible = @($afterOwn | Where-Object { Test-KakaoUiaOwnText $_ $expected -AllowPrefix })
                 if ($visible.Count -gt 1) { return $receipt }
                 $afterEdit = @(Get-KakaoUiaInput $after)
-                if ($visible.Count -eq 1 -and $afterEdit.Count -eq 1 -and $afterEdit[0].Current.Value -ceq '' -and
+                if ($visible.Count -eq 1 -and $afterEdit.Count -eq 1 -and
+                    [StringComparer]::Ordinal.Equals($afterEdit[0].Current.Value, '') -and
                     (Get-KakaoField $visible[0] 'full_view' $false) -ne $true -and
                     (Test-KakaoUiaOwnText $visible[0] $expected)) {
                     return [ordered]@{ success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message' }
@@ -115,7 +121,7 @@ function Send-KakaoUiaMessage {
                     (Get-KakaoField $afterOwn[-1] 'full_view' $false) -eq $true) {
                     $observed = $afterOwn[-1].text.Replace("`r`n", "`n").Replace("`r", "`n")
                     if ($observed.Length -lt $expected.Length -and $afterEdit.Count -eq 1 -and
-                        $afterEdit[0].Current.Value -ceq '') {
+                        [StringComparer]::Ordinal.Equals($afterEdit[0].Current.Value, '')) {
                         return [ordered]@{
                             success = $true; room = $after.room; members = $after.members; evidence = 'uia_one_new_own_message_prefix'
                             confirm = 'prefix'; observed_chars = $observed.Length
@@ -135,11 +141,11 @@ function Send-KakaoUiaMessage {
                     $cleanupEdit = @(Get-KakaoUiaInput $cleanup)
                     if ($cleanupEdit.Count -eq 1) {
                         $current = $cleanupEdit[0].Current.Value
-                        if ($current -ceq '') { $receipt.input_cleared = $true }
+                        if ([StringComparer]::Ordinal.Equals($current, '')) { $receipt.input_cleared = $true }
                         elseif ($null -ne $insertedValue -and [string]::Equals($current, $insertedValue, [StringComparison]::Ordinal) -and
                             [string]::Equals($edit[0].Current.Value, $current, [StringComparison]::Ordinal)) {
                             $edit[0].SetValue('')
-                            $receipt.input_cleared = $cleanupEdit[0].Current.Value -ceq ''
+                            $receipt.input_cleared = [StringComparer]::Ordinal.Equals($cleanupEdit[0].Current.Value, '')
                         }
                     }
                 }

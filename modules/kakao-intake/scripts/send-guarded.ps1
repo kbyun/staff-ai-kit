@@ -27,13 +27,13 @@ function Invoke-KakaoGuard {
 
     $dayDir = Join-Path $Paths.Results $Day
     $source = Join-Path $dayDir '새글.jsonl'
-    $matched = @(Read-KakaoJsonLines $source | Where-Object { $_.message_hash -ceq $MessageHash })
+    $matched = @(Read-KakaoJsonLines $source | Where-Object { [string]::Equals($_.message_hash, $MessageHash, [StringComparison]::Ordinal) })
     if ($matched.Count -ne 1) { return 'message_missing' }
     $msg = $matched[0]
     $log.room = $msg.room
     $log.original_summary = "자동 답장 검토 대상 글($($msg.text.Length)자)"
     $canonical = ConvertTo-KakaoMessage $msg $msg.room $msg.adapter
-    if ($canonical.message_hash -cne $MessageHash) { return 'message_mismatch' }
+    if (-not [string]::Equals($canonical.message_hash, $MessageHash, [StringComparison]::Ordinal)) { return 'message_mismatch' }
 
     $initialConfig = Get-KakaoConfigSnapshot $Paths
     $settings = Read-KakaoSettings $Paths
@@ -47,14 +47,17 @@ function Invoke-KakaoGuard {
 
     $prefix = Get-KakaoField $settings 'reply_prefix' '[AI가 답변드립니다]'
     if ($prefix -isnot [string] -or [string]::IsNullOrWhiteSpace($prefix) -or $prefix -match '[\p{C}]' -or
-        $prefix -cne $prefix.Trim() -or $prefix.Length -gt 80 -or (Test-KakaoPrivateShape $prefix)) { return 'prefix_invalid' }
+        -not [string]::Equals($prefix, $prefix.Trim(), [StringComparison]::Ordinal) -or $prefix.Length -gt 80 -or (Test-KakaoPrivateShape $prefix)) { return 'prefix_invalid' }
     $log.original_summary = $msg.text.Trim()
     $fixedPrefix = '[AI가 답변드립니다]'
     $log.reply_text = "$fixedPrefix`n$($reply.text)"
-    if ($prefix -cne $fixedPrefix) { $log.reply_text = "$fixedPrefix`n$prefix`n$($reply.text)" }
-    if ($initialConfig -cne (Get-KakaoConfigSnapshot $Paths)) { return 'configuration_changed' }
+    if (-not [string]::Equals($prefix, $fixedPrefix, [StringComparison]::Ordinal)) { $log.reply_text = "$fixedPrefix`n$prefix`n$($reply.text)" }
+    if (-not [string]::Equals($initialConfig, (Get-KakaoConfigSnapshot $Paths), [StringComparison]::Ordinal)) { return 'configuration_changed' }
     $configSnapshot = Get-KakaoConfigSnapshot $Paths $reply.evidence.notice_file
-    if ($reply.evidence.notice_sha256 -cne (Get-KakaoFileHash (Resolve-KakaoFile $Paths.Root $reply.evidence.notice_file @('기관설정', '지식')))) { return 'configuration_changed' }
+    $noticeFile = Resolve-KakaoFile $Paths.Root $reply.evidence.notice_file @('기관설정', '지식')
+    if (-not [string]::Equals($reply.evidence.notice_sha256, (Get-KakaoFileHash $noticeFile), [StringComparison]::Ordinal)) {
+        return 'configuration_changed'
+    }
     $log.evidence = $reply.evidence
     $log.auto_reply_enabled = Get-KakaoFlag $settings 'auto_reply_enabled' $false
     $log.room_auto_reply = Get-KakaoFlag $room 'auto_reply' $false
@@ -67,7 +70,7 @@ function Invoke-KakaoGuard {
     if (-not $log.room_auto_reply) { return 'room_auto_reply_off' }
 
     $id = Get-KakaoAdapterId $room
-    if ($msg.adapter -cne $id) { return 'adapter_changed' }
+    if (-not [string]::Equals($msg.adapter, $id, [StringComparison]::Ordinal)) { return 'adapter_changed' }
     $adapter = Get-KakaoAdapter $id
     if (-not $adapter.CanSend -or -not $adapter.Measured) { return 'send_unavailable' }
     if ($id -ceq 'uia') {
@@ -85,7 +88,7 @@ function Invoke-KakaoGuard {
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
     $reservations = @($history.rows | Where-Object { $_.result -ceq 'reserved' -and (Get-KakaoField $_ 'kind' 'auto_reply') -ceq 'auto_reply' })
-    if (@($reservations | Where-Object { $_.message_hash -ceq $MessageHash }).Count -gt 0) {
+    if (@($reservations | Where-Object { [string]::Equals($_.message_hash, $MessageHash, [StringComparison]::Ordinal) }).Count -gt 0) {
         return 'already_attempted'
     }
     $cutoff = $now.AddHours(-1)
@@ -107,7 +110,7 @@ function Invoke-KakaoGuard {
     }
 
     # 화면의 방 확인이 끝난 뒤 기관 설정, 개인 시험 모드, 공지, 수집 회차를 다시 확인한다.
-    if ($configSnapshot -cne (Get-KakaoConfigSnapshot $Paths $reply.evidence.notice_file)) { return 'configuration_changed' }
+    if (-not [string]::Equals($configSnapshot, (Get-KakaoConfigSnapshot $Paths $reply.evidence.notice_file), [StringComparison]::Ordinal)) { return 'configuration_changed' }
     $latestSettings = Read-KakaoSettings $Paths
     $latestRoom = @($latestSettings.rooms | Where-Object { [string]::Equals($_.name, $msg.room, [StringComparison]::Ordinal) })
     $latestLocal = $null
@@ -115,10 +118,12 @@ function Invoke-KakaoGuard {
     if ((Get-KakaoFlag $latestLocal 'test_mode' $true) -or -not (Get-KakaoFlag $latestSettings 'auto_reply_enabled' $false) -or
         $latestRoom.Count -ne 1 -or -not (Get-KakaoFlag $latestRoom[0] 'auto_reply' $false)) { return 'configuration_changed' }
     if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash $room.name)) { return 'not_current_batch' }
-    $latestRows = @(Read-KakaoJsonLines $source | Where-Object { $_.message_hash -ceq $MessageHash })
-    if ($latestRows.Count -ne 1 -or (ConvertTo-KakaoMessage $latestRows[0] $msg.room $msg.adapter).message_hash -cne $MessageHash) { return 'message_mismatch' }
+    $latestRows = @(Read-KakaoJsonLines $source | Where-Object { [string]::Equals($_.message_hash, $MessageHash, [StringComparison]::Ordinal) })
+    if ($latestRows.Count -ne 1) { return 'message_mismatch' }
+    $latestMessage = ConvertTo-KakaoMessage $latestRows[0] $msg.room $msg.adapter
+    if (-not [string]::Equals($latestMessage.message_hash, $MessageHash, [StringComparison]::Ordinal)) { return 'message_mismatch' }
     $latestReply = Get-KakaoReply $Paths $latestRows[0] $RuleId ([DateTimeOffset]::UtcNow)
-    if ($latestReply.reason -cne 'eligible' -or $latestReply.text -cne $reply.text) { return 'configuration_changed' }
+    if ($latestReply.reason -cne 'eligible' -or -not [string]::Equals($latestReply.text, $reply.text, [StringComparison]::Ordinal)) { return 'configuration_changed' }
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
 
@@ -146,7 +151,7 @@ function Invoke-KakaoGuard {
     }
     Add-KakaoSendRecord $Paths $attempt
 
-    if ($configSnapshot -cne (Get-KakaoConfigSnapshot $Paths $reply.evidence.notice_file)) { return 'configuration_changed' }
+    if (-not [string]::Equals($configSnapshot, (Get-KakaoConfigSnapshot $Paths $reply.evidence.notice_file), [StringComparison]::Ordinal)) { return 'configuration_changed' }
     if (-not (Test-KakaoCurrentBatch $Paths $BatchId $Day $MessageHash $room.name)) { return 'not_current_batch' }
     $ready = Read-KakaoSendHistory $Paths
     if ($ready.reason -cne 'ok') { return $ready.reason }

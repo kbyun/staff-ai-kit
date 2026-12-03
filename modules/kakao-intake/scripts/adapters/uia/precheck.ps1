@@ -20,7 +20,7 @@ try {
     if ($target.members -eq $ExpectMembers) {
         $edits = @(Get-KakaoUiaInput $target)
         if ($edits.Count -ne 1) { throw '카카오톡 입력칸을 확인할 수 없습니다.' }
-        $result.input_empty = $edits[0].Current.Value -ceq ''
+        $result.input_empty = [StringComparer]::Ordinal.Equals($edits[0].Current.Value, '')
         $expected = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
         $result.same_text_visible = @(Find-KakaoUiaOwnText $target $expected -AllowPrefix).Count -gt 0
         # 빈 입력칸에서는 버튼이 비활성이다. 점검은 유일한 버튼의 존재만 본다.

@@ -72,7 +72,7 @@ try {
             $registered = @($settings.rooms | Where-Object { [string]::Equals($_.name, $row.room, [StringComparison]::Ordinal) })
             if ($registered.Count -ne 1 -or -not (Get-KakaoFlag $registered[0] 'intake' $true)) { continue }
             $msg = ConvertTo-KakaoMessage $row $row.room $row.adapter
-            if ($msg.message_hash -cne $row.message_hash) { throw '복구할 글의 식별 정보가 맞지 않습니다.' }
+            if (-not [string]::Equals($msg.message_hash, $row.message_hash, [StringComparison]::Ordinal)) { throw '복구할 글의 식별 정보가 맞지 않습니다.' }
             if ($batchHashes.Add($msg.message_hash)) { $messages.Add($msg); $recovered++ }
         }
         $starts = @($pending.room_starts)
@@ -120,7 +120,7 @@ try {
                 continue
             }
 
-            $start = @($starts | Where-Object { $_.room -ceq $room.name })
+            $start = @($starts | Where-Object { [string]::Equals($_.room, $room.name, [StringComparison]::Ordinal) })
             $sinceTime = $floor
             if ($start.Count -eq 1 -and -not $PSBoundParameters.ContainsKey('Since')) {
                 $sinceTime = ConvertTo-KakaoTime $start[0].since

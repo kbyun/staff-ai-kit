@@ -24,7 +24,7 @@ function Find-KakaoUiaAnchor {
         $ends = @(for ($start = 0; $start -le $Current.Count - $length; $start++) {
             $same = $true
             for ($i = 0; $i -lt $length; $i++) {
-                if ($Current[$start + $i].raw_id -cne $Previous[$Previous.Count - $length + $i]) {
+                if (-not [string]::Equals($Current[$start + $i].raw_id, $Previous[$Previous.Count - $length + $i], [StringComparison]::Ordinal)) {
                     $same = $false
                     break
                 }
@@ -38,8 +38,8 @@ function Find-KakaoUiaAnchor {
             $context = @($Current[($end - $length + 1)..$end] | Where-Object {
                 $row = $_
                 $body = [regex]::Replace($row.text, '[\p{P}\p{S}\s]', '')
-                $repeats = @($Previous | Where-Object { $_ -ceq $row.raw_id }).Count -gt 1 -or
-                    @($Current | Where-Object { $_.raw_id -ceq $row.raw_id }).Count -gt 1
+                $repeats = @($Previous | Where-Object { [string]::Equals($_, $row.raw_id, [StringComparison]::Ordinal) }).Count -gt 1 -or
+                    @($Current | Where-Object { [string]::Equals($_.raw_id, $row.raw_id, [StringComparison]::Ordinal) }).Count -gt 1
                 $row.screen_kind -ceq 'message' -and $row.message_type -cne 'attachment' -and $body.Length -gt 2 -and
                     $body -cnotmatch '^(?i:감사합니다|고맙습니다|감사해요|고마워요|알겠습니다|확인했습니다|확인했어요|좋아요|네+|예+|넵+|넹+|응+|ㅇ+|ㅎ+|ㅋ+)$' -and
                     -not ($repeats -and $body.Length -le 12)

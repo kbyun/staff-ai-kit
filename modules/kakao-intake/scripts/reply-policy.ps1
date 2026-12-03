@@ -11,7 +11,7 @@ function Get-KakaoAnswerLine {
     if ($keys.Count -ne 1) { return $null }
     if ($Type -ceq 'place' -and $keys[0] -ceq 'value') {
         $value = $Answer.value
-        if ($value -isnot [string] -or $value -cne $value.Trim() -or $value.Length -gt 120 -or
+        if ($value -isnot [string] -or -not [string]::Equals($value, $value.Trim(), [StringComparison]::Ordinal) -or $value.Length -gt 120 -or
             $value -cnotmatch '^[가-힣A-Za-z0-9○() .-]+$' -or (Test-KakaoPrivateShape $value)) { return $null }
         return "장소: $value"
     }
@@ -31,7 +31,7 @@ function Get-KakaoAnswerLine {
         $items = $Answer.items
         if ($items -isnot [array] -or $items.Count -lt 1 -or $items.Count -gt 12) { return $null }
         foreach ($item in $items) {
-            if ($item -isnot [string] -or $item -cne $item.Trim() -or $item.Length -gt 40 -or
+            if ($item -isnot [string] -or -not [string]::Equals($item, $item.Trim(), [StringComparison]::Ordinal) -or $item.Length -gt 40 -or
                 $item -cnotmatch '^[가-힣A-Za-z0-9○() .-]+$' -or (Test-KakaoPrivateShape $item)) { return $null }
         }
         return ('준비물: ' + ($items -join ', '))
@@ -42,7 +42,7 @@ function Get-KakaoAnswerLine {
 function ConvertTo-KakaoQuestion {
     param([string]$Text)
     $question = $Text.Trim()
-    if ($question.EndsWith('?')) { $question = $question.Substring(0, $question.Length - 1).TrimEnd() }
+    if ($question.EndsWith('?', [StringComparison]::Ordinal)) { $question = $question.Substring(0, $question.Length - 1).TrimEnd() }
     return $question
 }
 
@@ -81,7 +81,7 @@ function Get-KakaoReply {
         $received = ConvertTo-KakaoTime $Message.time
         $matchesForQuestion = foreach ($rule in $rules) {
             if (-not [string]::Equals((Get-KakaoField $rule 'room'), $Message.room, [StringComparison]::Ordinal) -or
-                (Get-KakaoField $rule 'type') -cne $type) { continue }
+                -not [string]::Equals((Get-KakaoField $rule 'type'), $type, [StringComparison]::Ordinal)) { continue }
             if (-not (Get-KakaoFlag $rule 'approved' $false)) { throw '승인하지 않은 답장 기준입니다.' }
             $phrases = Get-KakaoField $rule 'questions'
             if ($phrases -isnot [array]) { throw '자동답장 기준의 questions에는 배열이 필요합니다.' }
@@ -106,10 +106,14 @@ function Get-KakaoReply {
         $quote = Get-KakaoField $matchesForQuestion 'notice_line'
         $lineNumber = Get-KakaoField $matchesForQuestion 'notice_line_number'
         $source = Get-KakaoField $matchesForQuestion 'notice_file'
+        $template = Get-KakaoField $matchesForQuestion 'reply_template'
+        $templates = @('{공지원문}', '공지에 안내된 내용입니다. {공지원문}')
         if ($quote -isnot [string] -or ($lineNumber -isnot [int] -and $lineNumber -isnot [long]) -or $lineNumber -lt 1 -or
-            $source -isnot [string] -or [IO.Path]::GetExtension($source) -inotin @('.md', '.txt') -or
-            (Test-KakaoPrivateShape $quote) -or
-            ((Get-KakaoField $matchesForQuestion 'reply_template') -cnotin @('{공지원문}', '공지에 안내된 내용입니다. {공지원문}'))) { return $draft }
+            $source -isnot [string] -or (Test-KakaoPrivateShape $quote) -or [Array]::IndexOf($templates, $template) -lt 0) {
+            return $draft
+        }
+        $extension = [IO.Path]::GetExtension($source).ToLowerInvariant()
+        if ([Array]::IndexOf(@('.md', '.txt'), $extension) -lt 0) { return $draft }
         $sourceFile = Resolve-KakaoFile $Paths.Root $source @('기관설정', '지식')
         $sourceHash = Get-KakaoFileHash $sourceFile
         $sourceLines = [IO.File]::ReadAllLines($sourceFile, $script:KakaoUtf8)
@@ -118,7 +122,7 @@ function Get-KakaoReply {
         if ($notices.Count -ne 1) { return $draft }
         $notice = ConvertFrom-KakaoJson $notices[0].Groups['json'].Value
         if (-not (Get-KakaoFlag $notice 'approved' $false) -or
-            (Get-KakaoField $notice 'id') -cne (Get-KakaoField $matchesForQuestion 'notice_id') -or
+            -not [string]::Equals((Get-KakaoField $notice 'id'), (Get-KakaoField $matchesForQuestion 'notice_id'), [StringComparison]::Ordinal) -or
             (Get-KakaoField $notice 'id') -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}$') { return $draft }
         $noticeFrom = ConvertTo-KakaoTime (Get-KakaoField $notice 'valid_from')
         $noticeUntil = ConvertTo-KakaoTime (Get-KakaoField $notice 'valid_until')
@@ -131,9 +135,10 @@ function Get-KakaoReply {
         $answer = Get-KakaoField $matchesForQuestion 'answer'
         $expected = Get-KakaoAnswerLine $type $answer $Now
         if ($null -eq $expected -or -not [string]::Equals($expected, $quote, [StringComparison]::Ordinal)) { return $draft }
-        if ($sourceHash -cne (Get-KakaoFileHash $sourceFile) -or $policyHash -cne (Get-KakaoFileHash $policyFile)) { return $draft }
+        if (-not [string]::Equals($sourceHash, (Get-KakaoFileHash $sourceFile), [StringComparison]::Ordinal) -or
+            -not [string]::Equals($policyHash, (Get-KakaoFileHash $policyFile), [StringComparison]::Ordinal)) { return $draft }
         $draft.reason = 'eligible'
-        $draft.text = $matchesForQuestion.reply_template.Replace('{공지원문}', $quote)
+        $draft.text = $template.Replace('{공지원문}', $quote)
         $draft.evidence = [ordered]@{ rule_id = $RuleId; type = $type; notice_id = $notice.id; notice_file = $source; notice_line_number = $lineNumber; notice_line = $quote; notice_sha256 = $sourceHash; policy_sha256 = $policyHash; valid_until = $noticeUntil.ToString('o', $script:KakaoCulture) }
         return $draft
     } catch {

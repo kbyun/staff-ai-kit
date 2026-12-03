@@ -33,7 +33,7 @@ function Invoke-KakaoRoomMembers {
         if ($confirmation.registered -ne $roomConfig.members) {
             $Output.confirmation_reason = 'registered_members_changed'
             $Output.message = '관리자가 등록 인원을 바꿔 이 PC의 확인은 쓰지 않습니다.'
-        } elseif ((Get-KakaoField $confirmation 'adapter') -cne $id) {
+        } elseif (-not [string]::Equals((Get-KakaoField $confirmation 'adapter'), $id, [StringComparison]::Ordinal)) {
             $Output.confirmation_reason = 'confirmation_source_changed'
             $Output.message = '예전 확인의 출처가 다르거나 기록되어 있지 않습니다. 지금 방 인원을 다시 확인해 주세요.'
         } else {
@@ -74,7 +74,7 @@ function Invoke-KakaoRoomMembers {
     # 처음 하는 작업이 인원 확인이어도, 그 기록을 남기기 전에 빈 발신 기록부를 만든다.
     Initialize-KakaoSendHistory $Paths
     $file = Resolve-KakaoFile $Paths.Root '내설정/카톡/인원확인.json' @('내설정') -AllowMissing
-    if ($settingsHash -cne (Get-KakaoOptionalHash $Paths.Settings) -or $membersHash -cne (Get-KakaoOptionalHash $file)) {
+    if (-not [string]::Equals($settingsHash, (Get-KakaoOptionalHash $Paths.Settings), [StringComparison]::Ordinal) -or -not [string]::Equals($membersHash, (Get-KakaoOptionalHash $file), [StringComparison]::Ordinal)) {
         $Output.reason = 'guard_error'
         $Output.message = '인원을 확인하는 동안 방 설정이 바뀌었습니다. 지금 인원을 다시 확인해 주세요.'
         return 2

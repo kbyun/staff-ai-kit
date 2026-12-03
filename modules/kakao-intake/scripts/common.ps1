@@ -160,8 +160,12 @@ function Assert-KakaoPathAttributes {
 function Resolve-KakaoFile {
     param([string]$Root, [string]$Relative, [string[]]$AllowedRoots, [switch]$AllowMissing)
     $parts = $Relative -split '[\\/]'
-    if ($parts.Count -lt 2 -or $parts[0] -cnotin $AllowedRoots -or
-        @($parts | Where-Object { $_ -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{C}]' -or $_ -cne $_.Trim() -or $_.EndsWith('.') }).Count -gt 0) {
+    if ($parts.Count -lt 2 -or [Array]::IndexOf($AllowedRoots, $parts[0]) -lt 0 -or
+        @($parts | Where-Object {
+            $_ -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{C}]' -or
+            -not [string]::Equals($_, $_.Trim(), [StringComparison]::Ordinal) -or
+            $_.EndsWith('.', [StringComparison]::Ordinal)
+        }).Count -gt 0) {
         throw '업무 폴더 안의 지정된 폴더에서 파일을 선택해 주세요.'
     }
     $path = $Root
@@ -241,7 +245,7 @@ function Read-KakaoSettings {
     foreach ($room in $rooms) {
         $name = Get-KakaoField $room 'name'
         $members = Get-KakaoField $room 'members'
-        if ($name -isnot [string] -or [string]::IsNullOrWhiteSpace($name) -or $name -cne $name.Trim() -or
+        if ($name -isnot [string] -or [string]::IsNullOrWhiteSpace($name) -or -not [string]::Equals($name, $name.Trim(), [StringComparison]::Ordinal) -or
             $name -match '[\p{C}]' -or -not $unique.Add($name)) {
             throw '방 이름은 앞뒤 공백 없이 적고, 같은 이름을 한 번만 등록해 주세요.'
         }
@@ -253,7 +257,7 @@ function Read-KakaoSettings {
         $noticeName = Get-KakaoField $room 'notice_name'
         if ($null -ne $room.PSObject.Properties['notice_name']) {
             if ($noticeName -isnot [string] -or $noticeName.Length -lt 1 -or $noticeName.Length -gt 30 -or
-                $noticeName -cne $noticeName.Trim() -or $noticeName -match '[\p{Cc}|,→{}]' -or
+                -not [string]::Equals($noticeName, $noticeName.Trim(), [StringComparison]::Ordinal) -or $noticeName -match '[\p{Cc}|,→{}]' -or
                 -not $noticeNames.Add($noticeName)) { throw '알릴 곳 이름은 앞뒤 공백 없이 1~30자로 적고, 같은 이름을 한 번만 등록해 주세요.' }
         } elseif ($canNotify) {
             throw '공지 보내기를 켠 방에는 알릴 곳 이름을 적어 주세요.'
@@ -278,12 +282,13 @@ function Get-KakaoAdapter {
     param([string]$Id)
     $dir = Join-Path (Join-Path $PSScriptRoot 'adapters') $Id
     $manifest = Read-KakaoJson (Join-Path $dir 'adapter.json')
-    if ((Get-KakaoField $manifest 'name') -cne $Id) { throw '어댑터 정보가 일치하지 않습니다.' }
+    if (-not [string]::Equals((Get-KakaoField $manifest 'name'), $Id, [StringComparison]::Ordinal)) { throw '어댑터 정보가 일치하지 않습니다.' }
     $status = Get-KakaoField $manifest 'status'
     [pscustomobject]@{
         Dir = $dir
         Status = $status
-        Measured = ($status -ceq '실측됨' -or ($Id -ceq 'uia' -and $status -ceq '실측됨(시험 방, 카카오톡 26.10)'))
+        Measured = ([string]::Equals($status, '실측됨', [StringComparison]::Ordinal) -or
+            ($Id -ceq 'uia' -and [string]::Equals($status, '실측됨(시험 방, 카카오톡 26.10)', [StringComparison]::Ordinal)))
         CanRead = Get-KakaoFlag $manifest 'can_read' $false
         CanPrecheck = Get-KakaoFlag $manifest 'can_precheck' $false
         CanSend = Get-KakaoFlag $manifest 'can_send' $false
@@ -298,8 +303,8 @@ function Get-KakaoInput {
         $parts = $file -split '[\\/]'
         $extension = '.txt'
         if ($AdapterId -ceq 'fake') { $extension = '.json' }
-        if ($file -isnot [string] -or $parts.Count -lt 4 -or $parts[1] -cne '카톡' -or
-            $parts[2] -cne '내보낸대화' -or [IO.Path]::GetExtension($file) -ine $extension) {
+        if ($file -isnot [string] -or $parts.Count -lt 4 -or -not [string]::Equals($parts[1], '카톡', [StringComparison]::Ordinal) -or
+            -not [string]::Equals($parts[2], '내보낸대화', [StringComparison]::Ordinal) -or -not [string]::Equals([IO.Path]::GetExtension($file), $extension, [StringComparison]::OrdinalIgnoreCase)) {
             throw '내설정/카톡/내보낸대화 폴더의 파일을 방목록에 등록해 주세요.'
         }
         return Resolve-KakaoFile $Paths.Root $file @('내설정')
@@ -403,14 +408,14 @@ function Test-KakaoClockChange {
     param($Previous, $Current)
     $previousZone = Get-KakaoField $Previous 'time_zone'
     $previousRules = Get-KakaoField $Previous 'time_zone_rules'
-    if (($null -ne $previousZone -and $previousZone -cne (Get-KakaoField $Current 'time_zone')) -or
-        ($null -ne $previousRules -and $previousRules -cne (Get-KakaoField $Current 'time_zone_rules'))) { return $true }
+    if (($null -ne $previousZone -and -not [string]::Equals($previousZone, (Get-KakaoField $Current 'time_zone'), [StringComparison]::Ordinal)) -or
+        ($null -ne $previousRules -and -not [string]::Equals($previousRules, (Get-KakaoField $Current 'time_zone_rules'), [StringComparison]::Ordinal))) { return $true }
     $wall = ((ConvertTo-KakaoTime $Current.utc) - (ConvertTo-KakaoTime $Previous.utc)).TotalSeconds
     if ($wall -lt -120) { return $true }
     # 재부팅이나 이전 버전의 계측 방식 전환만으로 시계 급변이라고 판단하지 않는다.
     # 재부팅 중의 시계 변경은 직접 검증할 수 없어 과거 관측·발신보다 뒤인지 별도로 확인한다.
-    if ($Previous.boot -cne $Current.boot -or
-        (Get-KakaoField $Previous 'counter' 'stopwatch-v1') -cne (Get-KakaoField $Current 'counter' 'stopwatch-v1')) { return $false }
+    if (-not [string]::Equals($Previous.boot, $Current.boot, [StringComparison]::Ordinal) -or
+        -not [string]::Equals((Get-KakaoField $Previous 'counter' 'stopwatch-v1'), (Get-KakaoField $Current 'counter' 'stopwatch-v1'), [StringComparison]::Ordinal)) { return $false }
     if ($Previous.frequency -ne $Current.frequency -or $Previous.frequency -le 0 -or
         $Previous.ticks -gt $Current.ticks) { return $true }
     $elapsed = ($Current.ticks - $Previous.ticks) / [double]$Current.frequency
@@ -453,7 +458,7 @@ function Read-KakaoSendLedger {
         if (($state.version -isnot [int] -and $state.version -isnot [long]) -or $state.version -ne 1 -or $state.id -isnot [string] -or $state.id -cnotmatch '^[a-f0-9]{32}$' -or
             $state.sha256 -isnot [string] -or $state.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
             ($state.count -isnot [int] -and $state.count -isnot [long]) -or $state.count -lt 0 -or
-            $state.sha256 -cne (Get-KakaoFileHash $sent) -or $state.clock_blocked -isnot [bool]) { throw '표식 불일치' }
+            -not [string]::Equals($state.sha256, (Get-KakaoFileHash $sent), [StringComparison]::Ordinal) -or $state.clock_blocked -isnot [bool]) { throw '표식 불일치' }
         $rows = @(Read-KakaoJsonLines $sent)
         if ($rows.Count -ne $state.count) { throw '발신 기록 개수 불일치' }
         foreach ($row in $rows) {
@@ -534,14 +539,26 @@ function Get-KakaoConfigSnapshot {
     return $parts -join ':'
 }
 
+function Get-KakaoInvalidatedRooms {
+    param($Names)
+    foreach ($name in $Names) {
+        if ($name -is [string]) { $name }
+        # 이전 수집 회차에 배열이 배열 안에 저장된 경우에도 방 이름을 읽는다.
+        elseif ($name -is [array]) { Get-KakaoInvalidatedRooms $name }
+        else { throw '발신 후보에서 뺀 방 목록을 확인할 수 없습니다.' }
+    }
+}
+
 function Test-KakaoCurrentBatch {
     param($Paths, [string]$BatchId, [string]$Day, [string]$MessageHash, [string]$Room)
     try {
         if ([string]::IsNullOrWhiteSpace($BatchId)) { return $false }
         $batch = Read-KakaoJson (Join-Path $Paths.State 'current-intake.json')
-        if ($Room -and $Room -cin @(Get-KakaoField $batch 'invalidated_rooms' @())) { return $false }
+        $blocked = @(Get-KakaoInvalidatedRooms (Get-KakaoField $batch 'invalidated_rooms' @()))
+        if ($Room -and [Array]::IndexOf($blocked, $Room) -ge 0) { return $false }
         $age = ([DateTimeOffset]::UtcNow - (ConvertTo-KakaoTime $batch.created_at)).TotalMinutes
-        return ($batch.batch_id -ceq $BatchId -and $batch.day -ceq $Day -and $age -ge 0 -and $age -le 30 -and
+        return ([string]::Equals($batch.batch_id, $BatchId, [StringComparison]::Ordinal) -and
+            [string]::Equals($batch.day, $Day, [StringComparison]::Ordinal) -and $age -ge 0 -and $age -le 30 -and
             $batch.new_hashes -is [array] -and [Array]::IndexOf($batch.new_hashes, $MessageHash) -ge 0)
     } catch { return $false }
 }
@@ -567,12 +584,12 @@ function Invalidate-KakaoRoomCandidates {
     $file = Join-Path $Paths.State 'current-intake.json'
     if (-not [IO.File]::Exists($file)) { return }
     $batch = Read-KakaoJson $file
-    $blocked = @(Get-KakaoField $batch 'invalidated_rooms' @())
-    if ($Room -cin $blocked) { return }
+    $blocked = @(Get-KakaoInvalidatedRooms (Get-KakaoField $batch 'invalidated_rooms' @()))
+    if ([Array]::IndexOf($blocked, $Room) -ge 0) { return }
     $batch | Add-Member -NotePropertyName invalidated_rooms -NotePropertyValue @($blocked + $Room) -Force
     $source = Join-Path (Join-Path $Paths.Results $batch.day) '새글.jsonl'
     $roomHashes = @(Read-KakaoJsonLines $source | Where-Object { [string]::Equals($_.room, $Room, [StringComparison]::Ordinal) } | ForEach-Object { $_.message_hash })
-    $batch.new_hashes = @($batch.new_hashes | Where-Object { $_ -cnotin $roomHashes })
+    $batch.new_hashes = @($batch.new_hashes | Where-Object { [Array]::IndexOf($roomHashes, $_) -lt 0 })
     Write-KakaoAtomic $file (ConvertTo-Json -InputObject $batch -Depth 8 -Compress)
 }
 
@@ -635,35 +652,35 @@ function Use-KakaoSendReservation {
         $now = [DateTimeOffset]::UtcNow
         $created = ConvertTo-KakaoTime $permit.created_at
         $expires = ConvertTo-KakaoTime $permit.expires_at
-        if ($permit.id -cne $ReservationId -or -not [string]::Equals($permit.work_dir, $paths.Root, [StringComparison]::Ordinal) -or
-            $permit.adapter -cne $Adapter -or -not [string]::Equals($permit.room, $Room, [StringComparison]::Ordinal) -or
+        if (-not [string]::Equals($permit.id, $ReservationId, [StringComparison]::Ordinal) -or -not [string]::Equals($permit.work_dir, $paths.Root, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($permit.adapter, $Adapter, [StringComparison]::Ordinal) -or -not [string]::Equals($permit.room, $Room, [StringComparison]::Ordinal) -or
             -not (Test-KakaoInteger $permit.members 1) -or $permit.members -ne $Members -or
-            $permit.text_sha256 -cne (Get-KakaoHash $Room '' '' $Text 'send-reservation') -or
+            -not [string]::Equals($permit.text_sha256, (Get-KakaoHash $Room '' '' $Text 'send-reservation'), [StringComparison]::Ordinal) -or
             $now -lt $created -or $now -ge $expires -or $expires -le $created -or $expires -gt $created.AddMinutes(2)) { return $null }
 
         if (-not (Test-KakaoPermitActive $permit)) { return $null }
         if ($kind -ceq 'auto_reply') {
-            if ($BatchId -cnotmatch '\A[a-f0-9]{32}\z' -or $permit.batch_id -cne $BatchId -or
+            if ($BatchId -cnotmatch '\A[a-f0-9]{32}\z' -or -not [string]::Equals($permit.batch_id, $BatchId, [StringComparison]::Ordinal) -or
                 -not (Test-KakaoCurrentBatch $paths $BatchId $permit.day $permit.message_hash $Room)) { return $null }
             if ($Adapter -ceq 'uia' -and (Get-KakaoUiaSendBlock $paths $Room $Members $permit.collected_at) -cne 'ok') { return $null }
-        } elseif ($BatchId -ne '' -or $permit.list_id -isnot [string] -or $permit.list_id -cnotmatch '\A[a-f0-9]{32}\z' -or
+        } elseif (-not [string]::Equals($BatchId, '', [StringComparison]::Ordinal) -or $permit.list_id -isnot [string] -or $permit.list_id -cnotmatch '\A[a-f0-9]{32}\z' -or
             -not (Test-KakaoInteger $permit.item 1)) { return $null }
 
         $history = Read-KakaoSendHistory $paths
         if ($history.reason -cne 'ok') { return $null }
-        $attempts = @($history.rows | Where-Object { (Get-KakaoField $_ 'reservation_id') -ceq $ReservationId })
+        $attempts = @($history.rows | Where-Object { [string]::Equals((Get-KakaoField $_ 'reservation_id'), $ReservationId, [StringComparison]::Ordinal) })
         if ($attempts.Count -ne 1) { return $null }
         $attempt = $attempts[0]
-        if ($attempt.result -cne 'reserved' -or (Get-KakaoField $attempt 'kind' 'auto_reply') -cne $kind -or
+        if ($attempt.result -cne 'reserved' -or -not [string]::Equals((Get-KakaoField $attempt 'kind' 'auto_reply'), $kind, [StringComparison]::Ordinal) -or
             -not [string]::Equals($attempt.room, $Room, [StringComparison]::Ordinal) -or
-            $attempt.adapter -cne $Adapter -or $attempt.members -ne $Members -or
+            -not [string]::Equals($attempt.adapter, $Adapter, [StringComparison]::Ordinal) -or $attempt.members -ne $Members -or
             (Get-KakaoField $attempt 'gate_pid') -ne $permit.gate_pid -or
             (ConvertTo-KakaoTime (Get-KakaoField $attempt 'gate_started_at')) -ne
             (ConvertTo-KakaoTime $permit.gate_started_at)) { return $null }
         if ($kind -ceq 'auto_reply') {
-            if ($attempt.batch_id -cne $BatchId -or $attempt.message_hash -cne $permit.message_hash -or
+            if (-not [string]::Equals($attempt.batch_id, $BatchId, [StringComparison]::Ordinal) -or -not [string]::Equals($attempt.message_hash, $permit.message_hash, [StringComparison]::Ordinal) -or
                 -not [string]::Equals($attempt.reply_text, $Text, [StringComparison]::Ordinal)) { return $null }
-        } elseif ($attempt.list_id -cne $permit.list_id -or $attempt.item -ne $permit.item -or
+        } elseif (-not [string]::Equals($attempt.list_id, $permit.list_id, [StringComparison]::Ordinal) -or $attempt.item -ne $permit.item -or
             -not [string]::Equals($attempt.text, $Text, [StringComparison]::Ordinal)) { return $null }
 
         if (-not (Test-KakaoPermitActive $permit)) { return $null }

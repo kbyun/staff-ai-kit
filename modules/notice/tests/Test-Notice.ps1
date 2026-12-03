@@ -510,6 +510,33 @@ $tests = [ordered]@{
         foreach ($name in @('drafts_id','checked_at')) { $a.PSObject.Properties.Remove($name); $b.PSObject.Properties.Remove($name) }
         Assert-NoticeEqual (ConvertTo-Json $a -Depth 18) (ConvertTo-Json $b -Depth 18) '점검 내용 결정성'
     }
+    OrdinalBlankNames = {
+        $zwsp = [string][char]0x200B
+        $zwj = [string][char]0x200D
+        $acute = [string][char]0x0301
+        $fullwidthA = [string][char]0xFF21
+        $variants = @(
+            @('Ab', "A${zwsp}b"), @("A${zwj}bc", "Ab${zwj}c"), @('가A', "가${acute}A"),
+            @('Ab', "${fullwidthA}b"), @('Ab', 'ab')
+        )
+        foreach ($pair in $variants) {
+            $name = $pair[0]
+            $variant = $pair[1]
+            $fill = @(@{ blank = $name })
+            $slot = '{{' + $name + '}}'
+            $values = [pscustomobject]@{ $variant = '다른 이름의 값' }
+            Assert-NoticeEqual (Expand-NoticeTemplate $slot $values $fill) $slot '다른 이름으로 빈칸을 채우지 않음'
+            $values = @{ $variant = '다른 이름의 값' }
+            Assert-NoticeEqual (Expand-NoticeTemplate $slot $values $fill) $slot '해시테이블에서도 글자 그대로 찾음'
+            $values = [pscustomobject]@{ $name = '맞는 이름의 값' }
+            Assert-NoticeEqual (Expand-NoticeTemplate $slot $values $fill) '맞는 이름의 값' '이름이 같은 값으로 빈칸 채움'
+        }
+        $keyValues = @{ Keys = '키 목록과 같은 이름의 값' }
+        Assert-NoticeEqual (Expand-NoticeTemplate '{{Keys}}' $keyValues @(@{ blank = 'Keys' })) $keyValues['Keys'] 'Keys라는 빈칸 이름'
+        Assert-NoticeEqual (Expand-NoticeTemplate '{{keys}}' $keyValues @(@{ blank = 'keys' })) '{{keys}}' 'Keys도 대소문자를 대조함'
+        Assert-NoticeEqual (Test-NoticeValue $zwsp 'date') $false '폭 없는 공백을 빈 날짜로 보지 않음'
+        Assert-NoticeEqual (Test-NoticeValue $zwj 'date') $false '결합용 문자를 빈 날짜로 보지 않음'
+    }
     N20 = {
         foreach ($path in @('지식/받은자료/../시험.txt','결과/받은자료/시험.txt','지식/받은자료//시험.txt','지식/받은자료/시험 .txt.')) {
             $null = Invoke-NoticeTest @{ Action = 'save-source'; Bundle = $bundleId; From = $path } 2 'path_invalid'

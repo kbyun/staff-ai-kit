@@ -67,7 +67,7 @@ foreach ($line in ($lines | Select-Object -Skip 1)) {
         }
         if ($period) {
             $hour = $hour % 12
-            if ($period -ceq '오후 ') { $hour += 12 }
+            if ([string]::Equals($period, '오후 ', [StringComparison]::Ordinal)) { $hour += 12 }
         }
         $local = $date.AddHours($hour).AddMinutes($minute)
         $time = New-Object DateTimeOffset ($local, [TimeZoneInfo]::Local.GetUtcOffset($local))

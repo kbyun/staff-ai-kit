@@ -99,7 +99,7 @@ function Get-KakaoUiaItems {
     $child = $walker.GetFirstChild($contents[0])
     while ($null -ne $child) {
         $current = $child.Current
-        $message = $current.ClassName -ceq 'CommonChatItemDelegate'
+        $message = [string]::Equals($current.ClassName, 'CommonChatItemDelegate', [StringComparison]::Ordinal)
         if ($message -or ($current.Name -and $current.ControlType -ne [Windows.Automation.ControlType]::Edit)) {
             $value = $null
             $fullView = $false
@@ -107,7 +107,7 @@ function Get-KakaoUiaItems {
                 $itemChildren = $child.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
                 # 반드시 이 글의 하위 요소에 있는 전체보기만 인정한다.
                 $fullView = @($itemChildren | Where-Object {
-                    $_.Current.Name -cin @('전체보기','전체 보기') -and
+                    [Array]::IndexOf(@('전체보기','전체 보기'), $_.Current.Name) -ge 0 -and
                     $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
                 }).Count -eq 1
                 $values = @(foreach ($itemChild in $itemChildren) {

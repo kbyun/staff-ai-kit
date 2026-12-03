@@ -79,18 +79,22 @@ description: "「공지 보내기」는 날짜와 장소를 바꿔 여러 카카
 ## D. 카톡 단체방에 보내기
 
 1. 직원이 지금 대화에서 보낼 글 번호를 골라 「보내」라고 했을 때만 시작한다. 「카톡에서 보낼 방 창을 모두 열어 두세요. 최소화해도 됩니다」라고 알려 준다.
-2. `notice.ps1 -Action make-list -Dir <초안 묶음 상대 경로> -Items "1,2,4"`를 실행한다. `item_blocked`면 `check`로 고칠 곳을 알려 준다. `item_not_sendable`이면 B-5의 직접 보내기를 안내한다. `manual_resend_required`(직접 보냈다고 기록한 같은 글이 이 방에 있음)이면 그 사실을 알리고, 직원이 다시 보내겠다고 분명히 말한 번호만 `-Resend "2"`로 넣는다. 목록을 만들었으면 출력의 `list_path`와 `list_sha256`으로 `notice-send.ps1 -ListPath <list_path> -ListSha256 <list_sha256> -Mode Check`를 호출한다.
+2. `notice.ps1 -Action make-list -Dir <초안 묶음 상대 경로> -Items "1,2,4"`를 실행한다. `item_blocked`면 `check`로 고칠 곳을 알려 준다. `item_not_sendable`이면 B-5의 직접 보내기를 안내한다. `draft_basis_changed`면 아래 결과 표대로 초안을 새로 만든다. `manual_resend_required`(직접 보냈다고 기록한 같은 글이 이 방에 있음)이면 그 사실을 알리고, 직원이 다시 보내겠다고 분명히 말한 번호만 `-Resend "2"`로 넣는다. 목록을 만들었으면 출력의 `list_path`와 `list_sha256`으로 `notice-send.ps1 -ListPath <list_path> -ListSha256 <list_sha256> -Mode Check`를 호출한다.
 3. 결과가 `ready`면 출력의 `check_id`와 `expires_at`(10분 뒤)을 기억하고, 항목 차례대로 보여 준다: 실제 카톡 방 이름(`room`), 확인한 인원(`members_used`), 글자 수(`text_chars`), 그대로 둔 값, 살펴볼 것, 그리고 **글 전체**(목록 파일의 그 항목 `text`를 `text` 상자에, 첫 줄만이 아니라 끝까지). 묻기 전에 그 글들로 「사람 이름 확인」을 하고, 결과를 요약에 넣는다(「이름으로 보이는 말 없음」 또는 「확인한 이름: …」). 이름을 빼야 하면 보내기를 묻지 않고, B-3대로 초안을 고친 뒤 새 목록으로 2번부터 다시 한다. 끝에 「이대로 N개 방에 보낼까요? 보내려면 '네, 보내'라고 답해 주세요. 10분 안에 답해 주셔야 합니다」라고 말한다. 준비 안 된 방은 아래 표의 뜻으로 안내하고 보내기를 묻지 않는다.
 4. 직원이 「네, 보내」처럼 **보내라는 말이 든 분명한 답**을 했을 때만 같은 목록 경로·같은 해시와 `-CheckId <check_id>`를 넘겨 `notice-send.ps1 -Mode Send`를 호출한다. 「응」, 「ㅇㅇ」, 「좋아」, 이모지처럼 애매하면 「보내려면 '네, 보내'라고 답해 주세요」라고 다시 묻는다. 다른 답이거나 문안·번호를 바꾸면 보내지 않고 새 목록으로 2번부터 다시 한다. `expires_at`이 지났으면 Send를 부르지 않고 Check부터 다시 해 새 요약과 글 전체를 보여 주고 다시 묻는다.
 5. 점검 영수증은 Send 한 번에 쓰이고 없어진다. 결과가 무엇이든 다음 보내기는 Check부터 다시 한다.
 6. 전체 결과 `result`는 `all_sent`(모두 보냄), `stopped`(중간에 멈춤), `not_started`(한 방이라도 준비가 안 돼 아무 방에도 보내지 않음), `rejected`(아무것도 보내지 않음, `reason`을 아래 표로 안내)다. Check의 `not_ready`도 아무것도 보내지 않은 것이다. 방별로 보냈는지(`sent`), 확인 못 했는지(`send_unconfirmed`), 보내지 않았는지(`not_sent`), 시도하지 않았는지(`not_attempted`) 전한다. `simulated`는 시험용 모의 보내기라서 **실제 카톡에는 아무것도 가지 않았다**고 분명히 말한다. 남은 방은 직원의 새 요청을 받아 2번부터 진행한다. 보냈는지 확인 못 한 방은 직원이 카톡에서 직접 확인한다. 직원이 「안 갔어, 다시 보내」라고 분명히 말하면 그 번호만 `make-list -Resend "2"`처럼 넣어 새 목록으로 점검과 확인을 다시 한다.
+   - `sent`인 방에 `confirm: "prefix"`가 있으면 긴 글이라 보낸 쪽 화면에서 앞부분(`observed_chars`자)까지만 맞춰 본 것이다. 「보냈습니다」와 함께 아래 표의 「전체보기」 확인을 부탁한다.
+   - `not_sent`의 이유가 `send_button_disabled`, `input_value_mismatch`, `send_preinvoke_failed`이면 **전송 버튼을 누르기 전에 멈춘 것**이다. 「보내지 않았습니다」라고 분명히 말하고, 그 방 입력칸에 공지 글이 남았는지 직원이 보게 한다. 같은 글을 다시 보내려면 보낸 기록 때문에 막히므로, 직원이 「N번 다시 보내」라고 분명히 말한 번호만 `-Resend`로 넣는다.
 7. 하지 않는 것: 어댑터 스크립트를 직접 부르기, 허가·기록부·보내기 목록·점검 파일·점검 영수증을 만들거나 고치기, 자동 재시도, 목록에 없는 방으로 보내기, 다른 프로그램이나 키 입력으로 대신 보내기, 카톡 창을 열거나 앞으로 가져오기, 직원의 「네, 보내」 없이 Send 부르기.
 
 ### 결과와 직원에게 전할 말
 
 | 결과 | 직원에게 전할 말과 AI가 할 일 |
 |---|---|
-| `room_window_missing`, `room_window_duplicate`, `room_unverified`, `send_button_not_ready` | 카톡에서 그 방 창이 하나만 열려 있는지, 그 창에 글 입력칸과 전송 버튼이 보이는지 확인해 주세요(최소화해도 됩니다). 확인되면 Check부터 다시 한다. |
+| `room_window_missing`, `room_window_duplicate`, `room_unverified`, `send_button_not_ready` | 카톡에서 그 방 창이 하나만 열려 있는지, 그 창에 글 입력칸과 전송 버튼이 보이는지 확인해 주세요(최소화해도 됩니다). 확인되면 Check부터 다시 한다. 입력칸이 비어 있을 때 전송 버튼이 흐리게(꺼져) 보이는 것은 정상이다. Send 중에 나왔으면 그 방에는 보내지 않은 것이다. |
+| `send_button_disabled`, `input_value_mismatch`, `send_preinvoke_failed` | ○○방에는 보내지 않았습니다. 전송 버튼을 누르기 전에 멈췄습니다. 그 방 입력칸에 공지 글이 남아 있을 수 있으니 카톡에서 입력칸을 봐 주세요. 남아 있으면 지워 주세요. 남은 방도 보내지 않았습니다. 다시 보내려면 「N번 다시 보내」라고 말해 주세요. (AI는 그 번호만 `-Resend`로 새 목록을 만들어 점검과 확인을 다시 한다. 같은 이유가 또 나오면 멈추고 관리자에게 알리게 한다.) |
+| `sent`이고 `confirm: "prefix"` | ○○방에 보냈습니다. 글이 길어서 보낸 쪽 화면에서는 앞부분 N자까지 확인했습니다. 카톡에서 그 글의 「전체보기」를 눌러 끝까지 들어갔는지 봐 주세요. 잘렸으면 이 글은 다시 보내지 말고 알려 주세요. (N은 `observed_chars`.) |
 | `members_changed` | 그 방의 등록 인원(또는 이 컴퓨터에서 확인한 인원)과 화면에 보이는 인원(`members_seen`)을 알려 준다. 「맞는 방이고 새로 들어온 분이 맞으면 '○○방 M명 맞아'라고 말해 주세요. 모르는 분이 있거나 다른 방이면 보내지 마세요.」 Send 중에 나오면 그 방에서 멈춘 것이다. |
 | `input_not_empty` | 그 방 입력칸에 쓰던 글이 있습니다. 보내거나 지운 뒤 다시 말해 주세요. |
 | `same_text_visible`, `duplicate_text` | 같은 글이 화면에 있거나 보낸 기록이 있습니다. 먼저 카톡에서 확인해 주세요. 다시 보내려면 「다시 보내」라고 말해 주세요. |
@@ -103,7 +107,8 @@ description: "「공지 보내기」는 날짜와 장소를 바꿔 여러 카카
 | `check_missing`, `check_expired`, `check_mismatch` | 확인한 뒤 시간이 지났거나 내용·설정이 바뀌어 보내지 않았습니다. Check부터 다시 해 방·인원·글 전체를 새로 보여 주고 다시 묻는다. |
 | `list_expired`, `list_already_used`, `list_hash_mismatch`, `draft_changed`, `configuration_changed` | 이 목록은 다시 쓸 수 없습니다. 새 목록을 만들어 점검과 확인을 다시 하겠습니다. |
 | `list_too_many_rooms`, `list_duplicate_room`, `text_too_long`, `text_invalid` | 한 번에 보낼 수 있는 방 수, 같은 방 두 번, 글 길이나 쓸 수 없는 글자 문제입니다. 번호를 나누거나 글을 고친 뒤 새 목록으로 다시 한다. |
-| `item_blocked`, `draft_basis_changed`, `private_shape` | 초안에 고칠 곳이 있습니다. 점검표의 막음을 보여 준다. |
+| `item_blocked`, `private_shape` | 초안에 고칠 곳이 있습니다. 점검표의 막음을 보여 준다. |
+| `draft_basis_changed` | 초안을 만든 뒤 회차 값이나 공지 원본·템플릿이 바뀌어 이 초안은 보내지 않았습니다. 초안을 새로 만들겠습니다. (AI는 옛 초안을 보내거나 복사하지 않는다. 회차 공지는 `draft`, 변동 알림은 `change-start`로 새 초안 묶음을 만들고 점검표 → 목록 → Check → 직원 확인을 처음부터 한다. 한 방의 이유로 나왔으면 그 방부터는 보내지 않은 것이고, 앞 방들은 방별 결과대로 알린다. 초안 글만 바뀐 `draft_changed`와 다르다.) |
 | `send_history_invalid`, `clock_changed` | 보낸 기록이나 컴퓨터 시각에 문제가 있어 보내지 않았습니다. 초안을 복사해 직접 보내고 관리자에게 알려 주세요. |
 | `copy_one_item` | 복사는 한 번에 한 글만 됩니다. 번호를 하나만 말해 주세요. |
 | `clipboard_unavailable` | 복사하지 못했습니다. B-5의 메모장 방법을 안내한다. 다시 실행하지 않는다. |

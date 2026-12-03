@@ -59,7 +59,9 @@ try {
     $oldRecovery = Get-KakaoField $history.state 'notice_recovery'
     $oldIds = Get-KakaoField $oldRecovery 'lists' @()
     $noticeDir = Resolve-KakaoFile $paths.Root '결과/공지' @('결과') -AllowMissing
-    $listIds = @($oldIds + @(Get-KakaoExistingNoticeListIds $noticeDir) | Sort-Object -Unique)
+    $seenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $listIds = [string[]]@($oldIds + @(Get-KakaoExistingNoticeListIds $noticeDir) | Where-Object { $seenIds.Add($_) })
+    [Array]::Sort($listIds, [StringComparer]::Ordinal)
     $history.state | Add-Member -NotePropertyName notice_recovery -NotePropertyValue ([ordered]@{
         id = $audit.id; time = $now.ToString('o'); lists = $listIds
     }) -Force
