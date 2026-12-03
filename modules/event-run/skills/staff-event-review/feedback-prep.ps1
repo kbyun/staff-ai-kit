@@ -40,10 +40,10 @@ $script:ExactRowLabels = $script:CoreColumns + $script:ColumnKeywords + @(
     '휴대폰번호', '핸드폰번호', '연락처번호', '카카오톡', '카톡', '카톡id', '카카오톡id',
     'fullname', 'firstname', 'lastname', 'address', 'id', 'kakao'
 )
-$script:NamePair = [regex]'(?<![가-힣])[가-힣]{2,4}(?:[	 ]*[-–/,·][	 ]*|[	 ]+)[가-힣]{2,4}(?![가-힣])'
-# 글 파일에는 칸이 없다. 일반 문장 두 줄을 이름 목록으로 오인하지 않도록
-# 이름 두 개와 (선택) 자리 번호만 있는 줄에 한해 목록 줄로 본다.
-$script:TextNamePair = [regex]'\A\s*(?:[-•]\s*)?[가-힣]{2,4}(?:[	 ]*[-–/,·][	 ]*|[	 ]+)[가-힣]{2,4}(?:[	 ]*[-–]?[	 ]*\d+[가-힣]{0,2})?\s*\z'
+# 이름 목록은 줄 전체가 이름 두 개와 선택적인 방 번호로 된 때만 센다.
+# 공백만으로 이은 이름 두 개는 끝에 숫자와 '호'가 있어야 목록 줄이다.
+$script:NamePair = [regex]'^\s*(\d+[.)]\s*)?[가-힣]{2,4}\s*[-–—/·,]\s*[가-힣]{2,4}(\s*[-–—/·,]?\s*\(?\d{1,4}\s*호?\)?)?\s*$'
+$script:SpacedNamePair = [regex]'^\s*(\d+[.)]\s*)?[가-힣]{2,4}\s+[가-힣]{2,4}\s+\(?\d{1,4}\s*호\)?\s*$'
 $script:NameHonorific = [regex]'(?<![가-힣])(?<name>[가-힣]{2,4})님'
 $script:NameRoles = @('도움', '조장', '강사', '선생', '참가자', '팀장', '원장', '회원', '진행자', '명상전문가', '상담사', '부모', '보호자')
 $script:NameListMask = '[이름 목록으로 보여 가림]'
@@ -355,10 +355,14 @@ function Get-PrivateRowLabel([string[]]$Cells, [bool]$Broad) {
     }
 }
 
+function Test-NamePairLine([string]$Line) {
+    return ($script:NamePair.IsMatch($Line) -or $script:SpacedNamePair.IsMatch($Line))
+}
+
 function Test-NameList([string]$Text) {
     $pairLines = 0
     foreach ($line in $Text.Split([char]10)) {
-        if ($script:NamePair.IsMatch($line)) { $pairLines++ }
+        if ((Test-NamePairLine $line)) { $pairLines++ }
         if ($pairLines -ge 2) { return $true }
     }
     return ((Get-NameHonorificCount $Text) -ge 3)
@@ -413,11 +417,11 @@ function Format-FeedbackText($InputData, [bool]$IsEssay, $Counts) {
         }
     }
     # 글 사본은 줄 수를 보존한다. 이름 목록 꼴인 줄의 값만 통째로 가린다.
-    $pairLines = @($lines | Where-Object { $script:TextNamePair.IsMatch($_) }).Count
+    $pairLines = @($lines | Where-Object { Test-NamePairLine $_ }).Count
     $honorifics = Get-NameHonorificCount ($lines -join "`n")
     for ($index = 0; $index -lt $lines.Length; $index++) {
         if (($honorifics -ge 3 -and (Get-NameHonorificCount $lines[$index]) -gt 0) -or
-            ($pairLines -ge 2 -and $script:TextNamePair.IsMatch($lines[$index]))) {
+            ($pairLines -ge 2 -and (Test-NamePairLine $lines[$index]))) {
             $lines[$index] = $script:NameListMask
             $Counts.name_list++
             continue

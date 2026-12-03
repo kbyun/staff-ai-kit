@@ -864,7 +864,7 @@ try {
 안내,"홍길동님, 성춘향님 / 이몽룡님",정상
 자리,"홍길동/성춘향
 이몽룡·심청이",정상
-묶음,"홍길동 성춘향
+묶음,"홍길동—성춘향
 이몽룡,심청이",정상
 역할,도움님 조장님 강사님 선생님 참가자님 팀장님 원장님 회원님 진행자님 명상전문가님 상담사님 부모님 보호자님,정상
 한줄,장길산-임꺽정,정상
@@ -1036,8 +1036,83 @@ try {
         Assert-Contains $copy "## 2행 (머리글 위)" '칸 여럿인 범례를 잘못 표시했습니다.'
         Assert-Contains $copy "## 3행 (머리글 위, 구역 제목 후보)`n- [A] 시설에 전달할 의견" '바로 위 한 칸짜리 제목 후보를 표시하지 않았습니다.'
     }
+
+    Test-Case F42 {
+        # 생성기의 설문 F10과 같은 칸: 보통 문장 조각과 가짜 행 제목을 보존한다.
+        $praise = "산책 시간이 좋았어요.`n저녁 나눔도 좋았어요.`n## 9행"
+        $lines = @('항목,확인,참고,평가,메모,좋았던 점')
+        foreach ($number in 1..8) { $lines += "$number,확인,참고,평가,메모,좋았어요" }
+        $lines += '9,확인,참고,평가,메모,"' + $praise + '"'
+        $lines += '10,확인,참고,평가,메모,"저녁 나눔 시간이 좋았어요'
+        $lines += '산책 시간 덕분에 마음이 편했어요"'
+        $lines += '11,확인,참고,평가,메모,"산책 시간'
+        $lines += '저녁 나눔"'
+        $lines += '12,확인,참고,평가,메모,"홍길동 성춘향 101'
+        $lines += '이몽룡 심청이 102"'
+        $lines += '13,확인,참고,평가,메모,"홍길동-성춘향 덕분에 즐거웠어요'
+        $lines += '이몽룡/심청이 덕분에 편했어요"'
+        $file = Write-Sample (Join-Path $inbox '칭찬 의견.csv') ($lines -join "`n")
+        $team = Invoke-Feedback 0 @('-Kind', '설문', '-From', $file)
+        $manual = Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-Tab', '칭찬', '-From', $file)
+        foreach ($result in @($team, $manual)) {
+            $item = if ($result.json.action -ceq 'manual') { $result.json.tabs[0] } else { $result.json.files[0] }
+            Assert-Equal $item.masked.name_list 0 '보통 문장 또는 방 번호 없는 공백 쌍을 이름 목록으로 가렸습니다.'
+            Assert-Equal $item.name_list_cells.Count 0 '칭찬 글이 이름 목록 칸에 들어갔습니다.'
+            $copy = Get-Copy $item
+            Assert-Contains $copy $praise.Replace("`n", "`n  ") 'F10 칸의 칭찬 글과 가짜 행 제목을 잃었습니다.'
+            Assert-Contains $copy '저녁 나눔 시간이 좋았어요' '공백이 많은 칭찬 글을 가렸습니다.'
+            Assert-Contains $copy "산책 시간`n  저녁 나눔" '공백으로 이은 짧은 일반 글을 가렸습니다.'
+            Assert-Contains $copy '홍길동 성춘향 101' '호가 없는 공백 쌍을 가렸습니다.'
+            Assert-Contains $copy '홍길동-성춘향 덕분에 즐거웠어요' '줄 일부의 이름 쌍만 보고 가렸습니다.'
+        }
+        $cell = Invoke-Feedback 0 @('-Action', 'cell', '-Manual', '시험 매뉴얼', '-Tab', '칭찬', '-Cell', 'F10')
+        Assert-Equal $cell.json.value $praise 'F10 칸의 원래 글과 줄바꿈을 보존하지 못했습니다.'
+        $txt = Write-Sample (Join-Path $inbox '칭찬 의견.txt') "산책 시간`n저녁 나눔`n저녁 나눔 시간이 좋았어요`n"
+        $text = Invoke-Feedback 0 @('-Kind', '기타', '-From', $txt)
+        $item = @($text.json.files | Where-Object { $_.type -ceq 'text' })[0]
+        Assert-Equal $item.masked.name_list 0 '글 사본에서 공백만 있는 일반 글을 가렸습니다.'
+        Assert-Equal (Get-Copy $item) ([IO.File]::ReadAllText($txt, $utf8)) '글 사본의 칭찬 글을 보존하지 못했습니다.'
+    }
+
+    Test-Case F43 {
+        $pairs = @(
+            "홍길동-성춘향 101호`n이몽룡-심청이 102호",
+            "홍길동 성춘향 102호`n이몽룡 심청이 103호",
+            "1. 홍길동/성춘향`n2) 이몽룡/심청이",
+            "홍길동–성춘향–101호`n이몽룡—심청이—102호",
+            "홍길동·성춘향(101)`n이몽룡,심청이 (102호)"
+        )
+        $lines = @('항목,설명')
+        foreach ($pair in $pairs) { $lines += '배정,"' + $pair + '"' }
+        $file = Write-Sample (Join-Path $inbox '이름 목록.csv') ($lines -join "`n")
+        $team = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file)
+        $manual = Invoke-Feedback 0 @('-Action', 'manual', '-Manual', '시험 매뉴얼', '-From', $file)
+        foreach ($result in @($team, $manual)) {
+            Assert-NoPrivateOutput $result @('홍길동', '성춘향', '이몽룡', '심청이', '101호', '102호')
+            $item = if ($result.json.action -ceq 'manual') { $result.json.tabs[0] } else { $result.json.files[0] }
+            Assert-Equal $item.masked.name_list $pairs.Count '이름 목록 형식을 놓쳤습니다.'
+            Assert-Equal ($item.name_list_cells -join ',') 'B2,B3,B4,B5,B6' '이름 목록 칸 주소가 다릅니다.'
+        }
+        $txt = Write-Sample (Join-Path $inbox '이름 목록.txt') ($pairs -join "`n")
+        $text = Invoke-Feedback 0 @('-Kind', '기타', '-From', $txt)
+        Assert-NoPrivateOutput $text @('홍길동', '성춘향', '이몽룡', '심청이')
+        $item = @($text.json.files | Where-Object { $_.type -ceq 'text' })[0]
+        Assert-Equal $item.masked.name_list ($pairs.Count * 2) '글 사본의 이름 목록 줄을 놓쳤습니다.'
+    }
+
+    Test-Case F44 {
+        # 실제 시운전에서 필요했던 이름-이름-방 번호 아홉 줄을 계속 가린다.
+        $assignments = (1..9 | ForEach-Object { "홍길동-성춘향-$($_ + 100)호" }) -join "`n"
+        $file = Write-Sample (Join-Path $inbox '아홉 줄 배정.csv') ('항목,설명' + "`n" + '배정,"' + $assignments + '"')
+        $result = Invoke-Feedback 0 @('-Kind', '진행팀', '-From', $file)
+        $item = $result.json.files[0]
+        Assert-Equal $item.masked.name_list 1 '아홉 줄 배정 목록을 가리지 않았습니다.'
+        Assert-Equal ($item.name_list_cells -join ',') 'B2' '아홉 줄 배정 칸 주소가 다릅니다.'
+        Assert-Contains (Get-Copy $item) '[이름 목록으로 보여 가림]' '배정 칸을 통째로 가리지 않았습니다.'
+        Assert-NoPrivateOutput $result @('홍길동', '성춘향', '101호', '109호')
+    }
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
 }
 if ($failed.Count) { throw "피드백 시험 실패 ($($failed.Count)개) — $($failed -join ', ')" }
-Write-Host '피드백 준비 시험 F1~F41 모두 통과.'
+Write-Host '피드백 준비 시험 F1~F44 모두 통과.'
