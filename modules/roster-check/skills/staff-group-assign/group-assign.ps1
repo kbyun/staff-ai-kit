@@ -64,6 +64,7 @@ $script:CodeText = @{
     file_too_large = '파일이 너무 큽니다(50MB 넘음).'
     unreadable_file = '파일을 읽지 못했습니다. 형식(xlsx, csv, tsv)과 암호 여부를 확인해 주세요.'
     sheet_not_found = '지정한 시트를 찾지 못했거나 읽을 내용이 없습니다.'
+    header_unclear = '첫 줄이 제목(머리글) 줄인지 사람인지 알 수 없습니다. 직원에게 「첫 줄이 제목인가요?」를 물어, 제목이면 칸 지정에 머리글=1, 사람이면 머리글=0 을 더해 다시 해 주세요.'
     needs_column = '어느 칸이 무엇인지 알아보지 못했습니다. 어느 칸이 이름인지(필요하면 성별·생년월일·과정·센터도) 알려 주세요.'
     config_invalid = '조배정_기준.json 의 모양이 맞지 않습니다.'
     no_participants = '배정할 참가자가 없습니다.'
@@ -236,15 +237,16 @@ function Get-SafeItem([string]$Path, [bool]$IsFolder, [bool]$Optional = $false) 
         Stop-Group 'missing_path'
     }
     if ($item.PSProvider.Name -ne 'FileSystem' -or $item.PSIsContainer -ne $IsFolder) { Stop-Group 'unsafe_path' }
-    # 심볼릭 링크·정션은 다른 곳을 가리킬 수 있어 막습니다. OneDrive 같은 클라우드 파일은 ReparsePoint 속성이 있어도
-    # 이 PC에 내려받아져 있으면 씁니다. 내려받아지지 않은 파일(Offline, RecallOnOpen 0x40000, RecallOnDataAccess 0x400000)은
-    # 열 때 내려받기가 일어나므로 읽지 않고 따로 알립니다.
+    # 심볼릭 링크·정션은 다른 곳을 가리킬 수 있어 파일·폴더 모두 막습니다. OneDrive 같은 클라우드 파일은 ReparsePoint 속성이
+    # 있어도 이 PC에 내려받아져 있으면 씁니다. 내려받아지지 않은 파일(Offline, RecallOnOpen 0x40000, RecallOnDataAccess 0x400000)은
+    # 열 때 내려받기가 일어나므로 읽지 않고 따로 알립니다. 이 속성 검사는 파일에만 합니다. OneDrive 폴더에는 RecallOnOpen 이
+    # 붙어 있을 수 있는데, 그 아래 내려받아진 파일까지 막으면 안 되기 때문입니다(업무 폴더 검사도 같은 함수라 같은 규칙).
     $link = [string]$item.LinkType
     if ($link -ceq 'SymbolicLink' -or $link -ceq 'Junction') { Stop-Group 'unsafe_path' }
     $flags = [long]$item.Attributes
     if ($flags -band [long][IO.FileAttributes]::Device) { Stop-Group 'unsafe_path' }
     if (($flags -band [long][IO.FileAttributes]::ReparsePoint) -and -not $link -and $env:OS -ne 'Windows_NT') { Stop-Group 'unsafe_path' }
-    if ($flags -band ([long][IO.FileAttributes]::Offline -bor 0x40000L -bor 0x400000L)) { Stop-Group 'file_not_local' }
+    if (-not $IsFolder -and ($flags -band ([long][IO.FileAttributes]::Offline -bor 0x40000L -bor 0x400000L))) { Stop-Group 'file_not_local' }
     return $item
 }
 
@@ -590,6 +592,12 @@ function ConvertFrom-ColumnSpec([string]$Spec) {
         $pair = $part -split '=', 2
         if ($pair.Count -ne 2 -or -not $pair[1].Trim()) { Stop-Group 'invalid_arguments' }
         $label = ConvertTo-HeaderKey $pair[0]
+        # 머리글=N: 명단의 N번째 줄이 머리글(제목 줄). 머리글=0: 머리글 없이 첫 줄부터 사람.
+        if (@('머리글', '머리글줄', '제목줄', 'header') -ccontains $label) {
+            if ($pair[1].Trim() -cnotmatch '\A\d{1,2}\z') { Stop-Group 'invalid_arguments' }
+            $map['@header'] = [int]$pair[1].Trim()
+            continue
+        }
         $field = $null
         if ($script:FieldAlias.ContainsKey($label)) { $field = $script:FieldAlias[$label] }
         elseif ($script:FieldOrder -ccontains $label) { $field = $label }
@@ -609,14 +617,14 @@ function Test-BirthHeader([string]$Key) {
 }
 
 # 셀 값처럼 보이는 글자(전화번호, 메일, 날짜, 긴 숫자, 주소)인지 봅니다. 머리글로 잘못 잡힌 데이터 줄을 가릴 때 씁니다.
-function Test-ValueLike([string]$Text) {
+function Test-ValueLike([string]$Text, [bool]$NoAddress = $false) {
     if (-not $Text) { return $false }
     $t = $Text.Trim()
     if ($t -match '@.*\.') { return $true }
     if ($t -match '\A\d{2,4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}') { return $true }
     if ($t -match '\A\d{5,}(?:\.\d+)?\z') { return $true }
     if (($t -replace '\D', '').Length -ge 8) { return $true }
-    if ($t -match '\d' -and $t -match '(?:로|길|동|번지|읍|면|리)\s*\d') { return $true }
+    if (-not $NoAddress -and $t -match '\d' -and $t -match '(?:로|길|동|번지|읍|면|리)\s*\d') { return $true }
     if ($t.Length -gt 30) { return $true }
     return $false
 }
@@ -664,6 +672,8 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     # 직원이 지정한 칸: A, B, AB 처럼 열 문자 모양이면 열 문자로 먼저 봅니다. 아니면 머리글 이름이 똑같은 칸만 찾습니다.
     $letterOf = [ordered]@{}
     $titleOf = [ordered]@{}
+    $headerChoice = -1
+    if ($overrides.Contains('@header')) { $headerChoice = [int]$overrides['@header']; $overrides.Remove('@header') }
     foreach ($field in $overrides.Keys) {
         if ($Fields -cnotcontains $field) { Stop-Group 'invalid_arguments' }
         $wanted = $overrides[$field]
@@ -673,8 +683,16 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     $namePattern = '^(이름|성명|성함|참가자|참가자명|참가자이름|신청자|신청자명|조장|조장명|조장이름)(\(.*\))?$'
     $limit = [Math]::Min(15, $block.Rows.Count)
     $headerAt = -1
+    $headerless = $false
+    $headerGuessed = $false
+    if ($headerChoice -eq 0) { $headerless = $true }
+    elseif ($headerChoice -gt 0) {
+        # 직원이 머리글 줄 번호를 알려 줌(파일의 줄 번호)
+        if ($headerChoice -le $limit) { $headerAt = $headerChoice - 1 }
+        if ($headerAt -lt 0) { Stop-Group 'invalid_arguments' @{ role = $Role; field = '머리글' } }
+    }
     # 1) 이름 칸이 있는 줄
-    for ($i = 0; $i -lt $limit -and $headerAt -lt 0; $i++) {
+    for ($i = 0; $i -lt $limit -and $headerAt -lt 0 -and -not $headerless -and $headerChoice -lt 0; $i++) {
         foreach ($value in $block.Rows[$i].Cells.Values) {
             $key = ConvertTo-HeaderKey ([string]$value)
             if (-not $key) { continue }
@@ -684,8 +702,7 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     }
     # 2) 이름 칸을 직원이 열 문자로 정했으면: 지정한 머리글 이름이나 아는 칸 이름이 하나라도 있는 줄
     #    이름 칸을 지정하지 않았으면: 아는 칸 이름이 둘 이상 있는 줄(데이터 줄을 머리글로 잡지 않게)
-    $headerless = $false
-    if ($headerAt -lt 0) {
+    if ($headerAt -lt 0 -and -not $headerless) {
         $need = 2
         if ($letterOf.Contains('name')) { $need = 1 }
         for ($i = 0; $i -lt $limit -and $headerAt -lt 0; $i++) {
@@ -701,7 +718,34 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
             if ($hits -ge $need) { $headerAt = $i }
         }
         if ($headerAt -lt 0) {
-            if ($letterOf.Contains('name') -and $titleOf.Count -eq 0) { $headerless = $true }
+            if ($letterOf.Contains('name') -and $titleOf.Count -eq 0) {
+                # 머리글을 못 알아봤는데 칸을 열 문자로만 정한 경우: 첫 줄이 제목인지 사람인지 정합니다.
+                # 지정한 성별·생년월일(출생연도·나이) 칸 값이 하나라도 해석되면 사람, 값이 있는데 하나도 해석되지 않으면 제목 줄.
+                # 그런 칸을 지정하지 않았거나 모두 비어 있으면 알 수 없어 멈추고 직원에게 묻습니다(머리글=1 또는 머리글=0).
+                $first = $block.Rows[0]
+                $seen = 0
+                $parsed = 0
+                foreach ($field in @('gender', 'birth', 'birth_year', 'age')) {
+                    if (-not $letterOf.Contains($field)) { continue }
+                    $value = ([string]$first.Cells[$letterOf[$field]]).Trim()
+                    if (-not $value) { continue }
+                    $seen++
+                    if ($field -eq 'gender') { if ($Config.gender.ContainsKey((ConvertTo-HeaderKey $value))) { $parsed++ } }
+                    else {
+                        $probe = @{}; $probe[$field] = $value
+                        $info = Get-AgeInfo $probe (New-Object DateTime(2100, 1, 1))
+                        if ($info.problem -cne '해석할 수 없음' -and $info.problem -cne '빈칸') { $parsed++ }
+                    }
+                }
+                if ($seen -gt 0 -and $parsed -gt 0) { $headerless = $true }
+                elseif ($seen -gt 0) { $headerAt = 0; $headerGuessed = $true }
+                else {
+                    $outline = Get-ColumnOutline $block
+                    $outline['role'] = $Role
+                    $outline['ask'] = '첫 줄이 제목(머리글) 줄인가요? 제목이면 머리글=1, 첫 줄부터 사람이면 머리글=0 을 칸 지정에 더해 주세요.'
+                    Stop-Group 'header_unclear' $outline
+                }
+            }
             else {
                 $outline = Get-ColumnOutline $block
                 $outline['role'] = $Role
@@ -780,6 +824,10 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
         $records.Add($record)
     }
     # 이름·성별·과정·센터·따로 둘 묶음은 결과와 AI 출력에 나갑니다. 값이 전화번호·메일·날짜·주소처럼 보이면 칸을 잘못 고른 것으로 보고 멈춥니다.
+    # 센터 칸은 「강동1센터」「역삼동 1센터」처럼 동·로·리 + 숫자 꼴 이름이 있어, 머리글이 센터 후보와 똑같이 맞았거나
+    # 값이 센터·지부·모임 같은 말로 끝나면 주소 모양 검사에서 뺍니다(전화·메일·날짜·긴 값 검사는 그대로).
+    $centerByTitle = $false
+    if ($header -and $map.Contains('center')) { $centerByTitle = $candidates['center'] -ccontains (ConvertTo-HeaderKey ([string]$header.Cells[$map['center']])) }
     foreach ($field in @('name', 'gender', 'course', 'center', 'apart')) {
         if (-not $map.Contains($field)) { continue }
         $filled = 0
@@ -788,7 +836,8 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
             $value = [string]$record[$field]
             if (-not $value.Trim()) { continue }
             $filled++
-            if (Test-ValueLike $value) { $odd++ }
+            $noAddress = $field -eq 'center' -and ($centerByTitle -or $value.Trim() -match '(?:센터|지부|모임|지회|본부|지소|지국|분원|분회|지역|교회|성당|회관)\z')
+            if (Test-ValueLike $value $noAddress) { $odd++ }
         }
         if ($odd -ge 2 -and $odd * 10 -ge $filled * 3) {
             Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $map[$field]) }
@@ -811,8 +860,16 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     $header = $null
     $headerRow = $headerAt + 1
     if ($headerless) { $headerRow = 0 }
+    # 머리글 없이 읽었거나 첫 줄을 제목으로 짐작했으면, 결과를 보이기 전에 직원에게 칸이 맞는지 한 번 확인받습니다(값은 보여 주지 않음).
+    $confirm = ''
+    if ($headerless -or $headerGuessed) {
+        $pairs = @($columnsUsed.Keys | ForEach-Object { '{0}열이 {1}' -f $columnsUsed[$_].column, $_ })
+        if ($headerless) { $confirm = '머리글(제목 줄) 없이 첫 줄부터 사람으로 읽었습니다. ' }
+        else { $confirm = '첫 줄을 제목 줄로 보고 건너뛰었습니다. ' }
+        $confirm += ($pairs -join ', ') + ' 맞나요?'
+    }
     return @{
-        records = $records; header_row = $headerRow; columns = $columnsUsed
+        records = $records; header_row = $headerRow; columns = $columnsUsed; header_guessed = $headerGuessed; confirm_columns = $confirm
         mapped = @($map.Keys); unread_columns = $unread; stamp = $before; sheet = $sheetLabel; file = $File
     }
 }
@@ -1494,12 +1551,27 @@ function Compare-Vector([long[]]$A, [long[]]$B) {
     return 0
 }
 
-# 검사용: 이 조의 남녀(또는 연령) 치우침을 줄이면서 (겹침, 몰림, 남녀 어긋난 조 수, 남녀 치우침[, 연령 어긋난 조 수, 연령 치우침])을
-# 앞에서부터 비교해 더 낫게 만드는 맞바꾸기 또는 옮기기(조 인원 차 1 안에서)가 실제로 있는지 찾습니다.
-# 찾으면 그 배정이 「더 나은 배정」의 실제 예이므로 「프로그램이 못 찾음」으로 적습니다.
+# 검사용 증거 찾기. 「프로그램이 못 찾음」은 프로그램이 더 나은 배정을 실제로 손에 쥐었을 때만 씁니다.
+# 맞바꾸기(두 사람) 또는 옮기기(한 명 많은 조 → 한 명 적은 조) 하나로, 과정 전체의 목표
+# (겹침, 몰림, 남녀 어긋난 조 수, 남녀 치우침, 연령 어긋난 조 수, 연령 치우침)가 앞에서부터 줄고, 그 줄이 가리키는 것
+# (이 조의 남녀·연령 치우침, 또는 이 묶음의 (겹침, 몰림))도 줄어드는 이동을 찾습니다. 두 조와 관련 묶음만 바뀌므로
+# 두 조·관련 묶음의 부분 값 비교가 곧 과정 전체 값의 비교입니다. 찾으면 이동(@{ a; b; to })을, 못 찾으면 $null 을 돌려줍니다.
+function Test-MoveBetter($S, [int]$a, [int]$b, [int]$to) {
+    $from = $S.pg[$a]
+    $keys = New-Object System.Collections.Generic.List[int]
+    foreach ($k in $S.pk[$a]) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
+    if ($b -ge 0) { foreach ($k in $S.pk[$b]) { if (-not $keys.Contains($k)) { $keys.Add($k) } } }
+    $groups = [int[]]@($from, $to)
+    $before = Get-PartVector $S $groups $keys.ToArray()
+    Move-StatePerson $S $a $to
+    if ($b -ge 0) { Move-StatePerson $S $b $from }
+    $after = Get-PartVector $S $groups $keys.ToArray()
+    if ($b -ge 0) { Move-StatePerson $S $b $to }
+    Move-StatePerson $S $a $from
+    return ((Compare-Vector $after $before) -lt 0)
+}
+
 function Find-ShareWitness($S, [int]$Group, [string]$Kind) {
-    $stage = 3
-    if ($Kind -eq 'age') { $stage = 5 }
     if ($Kind -eq 'gender') { $devBefore = $S.dvG[$S.knG[$Group]][$S.men[$Group]] }
     else { $devBefore = $S.dvA[$S.knA[$Group]][$S.young[$Group]] }
     for ($a = 0; $a -lt $S.n; $a++) {
@@ -1508,33 +1580,239 @@ function Find-ShareWitness($S, [int]$Group, [string]$Kind) {
             $targets = @()
             if ($b -ge 0) {
                 if ($S.pg[$b] -eq $Group) { continue }
+                if ($Kind -eq 'gender' -and $S.pgen[$a] -eq $S.pgen[$b]) { continue }
+                if ($Kind -ne 'gender' -and $S.page[$a] -eq $S.page[$b]) { continue }
                 $targets = @($S.pg[$b])
             }
             else {
                 for ($h = 0; $h -lt $S.G; $h++) { if ($h -ne $Group -and $S.size[$Group] -eq $S.size[$h] + 1) { $targets += $h } }
             }
             foreach ($other in $targets) {
-                $keys = New-Object System.Collections.Generic.List[int]
-                foreach ($k in $S.pk[$a]) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
-                if ($b -ge 0) { foreach ($k in $S.pk[$b]) { if (-not $keys.Contains($k)) { $keys.Add($k) } } }
-                $groups = [int[]]@($Group, $other)
-                $before = Get-PartVector $S $groups $keys.ToArray()
                 Move-StatePerson $S $a $other
                 if ($b -ge 0) { Move-StatePerson $S $b $Group }
-                $after = Get-PartVector $S $groups $keys.ToArray()
                 if ($Kind -eq 'gender') { $devAfter = $S.dvG[$S.knG[$Group]][$S.men[$Group]] }
                 else { $devAfter = $S.dvA[$S.knA[$Group]][$S.young[$Group]] }
                 if ($b -ge 0) { Move-StatePerson $S $b $other }
                 Move-StatePerson $S $a $Group
                 if ($devAfter -ge $devBefore) { continue }
-                for ($i = 0; $i -le $stage; $i++) {
-                    if ($after[$i] -lt $before[$i]) { return $true }
-                    if ($after[$i] -gt $before[$i]) { break }
-                }
+                if (Test-MoveBetter $S $a $b $other) { return @{ a = $a; b = $b; to = $other } }
             }
         }
     }
-    return $false
+    return $null
+}
+
+# 묶음 k 의 (겹침, 몰림)을 줄이면서 과정 전체 값도 줄이는 맞바꾸기·옮기기. 묶음 k 의 변화만 먼저 셈해 거르고, 줄어드는 것만 전체를 봅니다.
+function Find-KeyWitness($S, [int]$Key) {
+    for ($pa = 0; $pa -lt $S.n; $pa++) {
+        if ($S.pk[$pa] -notcontains $Key) { continue }
+        $ga = $S.pg[$pa]
+        for ($pb = -1; $pb -lt $S.n; $pb++) {
+            $targets = @()
+            if ($pb -ge 0) {
+                if ($S.pg[$pb] -eq $ga -or $S.pk[$pb] -contains $Key) { continue }
+                $targets = @($S.pg[$pb])
+            }
+            else {
+                for ($h = 0; $h -lt $S.G; $h++) { if ($h -ne $ga -and $S.size[$ga] -eq $S.size[$h] + 1) { $targets += $h } }
+            }
+            foreach ($gb in $targets) {
+                $x = $S.cnt[$ga][$Key]; $l = $S.lead[$ga][$Key]
+                $dC = 0; if ($l -gt 0 -or $x -ge 2) { $dC = -1 }
+                $dQ = -(2 * $x - 1 + 2 * $l)
+                $x = $S.cnt[$gb][$Key]; $l = $S.lead[$gb][$Key]
+                if ($l -gt 0 -or $x -ge 1) { $dC++ }
+                $dQ += 2 * $x + 1 + 2 * $l
+                if ($dC -gt 0 -or ($dC -eq 0 -and $dQ -ge 0)) { continue }
+                if (Test-MoveBetter $S $pa $pb $gb) { return @{ a = $pa; b = $pb; to = $gb } }
+            }
+        }
+    }
+    return $null
+}
+
+function Get-WitnessText($Model, $S, $Move) {
+    $nameA = $Model.People[$S.members[$Move.a]].Display
+    $fromNo = $Model.Groups[$S.groupIdx[$S.pg[$Move.a]]].No
+    $toNo = $Model.Groups[$S.groupIdx[$Move.to]].No
+    if ($Move.b -ge 0) {
+        $nameB = $Model.People[$S.members[$Move.b]].Display
+        return ('예: {0}조 {1}{2} {3}조 {4}{5} 맞바꾸면 더 낫습니다.' -f $fromNo, $nameA, (Get-Josa $nameA '과' '와'), $toNo, $nameB, (Get-Josa $nameB '을' '를'))
+    }
+    return ('예: {0}조 {1}{2} {3}조로 옮기면 더 낫습니다.' -f $fromNo, $nameA, (Get-Josa $nameA '을' '를'), $toNo)
+}
+
+# ---------- 작은 과정의 전수 탐색 ----------
+#
+# 과정 인원 n, 조 수 G 일 때 조 인원은 내림(n/G) 또는 올림이고 올림인 조는 (n mod G)개입니다. 그런 배정의 수가
+# $script:ExhaustLimit 이하이면 모두 따져 봅니다. 사람 순서와 조 순서가 정해져 있어 같은 입력이면 같은 결과입니다.
+
+$script:ExhaustLimit = 6000
+
+function Get-Binomial([int]$Total, [int]$Pick) {
+    $r = 1.0
+    for ($i = 1; $i -le $Pick; $i++) { $r = $r * ($Total - $Pick + $i) / $i }
+    return $r
+}
+
+function Get-AssignmentCount([int]$People, [int]$GroupCount) {
+    if ($GroupCount -le 0 -or $People -lt $GroupCount) { return [double]::MaxValue }
+    $floor = [int][Math]::Floor([double]$People / $GroupCount)
+    $extra = $People - $floor * $GroupCount
+    $count = Get-Binomial $GroupCount $extra
+    $rest = $People
+    for ($slot = 0; $slot -lt $GroupCount; $slot++) {
+        $size = $floor
+        if ($slot -lt $extra) { $size++ }
+        $count = $count * (Get-Binomial $rest $size)
+        $rest -= $size
+    }
+    return $count
+}
+
+# 지금 조장 자리에서 참가자 배정을 모두 따져 $Bound 보다 (앞에서부터) 작은 값을 찾습니다.
+# $FirstOnly 이면 하나 찾는 즉시 멈춥니다. 돌려주는 값: @{ found; vector; pg }. $S 는 바꾸지 않습니다.
+function Find-BestPlacement($S, [long[]]$Bound, [bool]$FirstOnly) {
+    $n = $S.n; $GN = $S.G; $keyCount = $S.K
+    $result = @{ found = $false; vector = $Bound; pg = $null }
+    if ($n -eq 0 -or $GN -eq 0) { return $result }
+    $floor = [int][Math]::Floor([double]$n / $GN)
+    $extra = $n - $floor * $GN
+    $lead = $S.lead; $pk = $S.pk; $pgen = $S.pgen; $page = $S.page; $stG = $S.stG; $dvG = $S.dvG; $stA = $S.stA; $dvA = $S.dvA
+    $cnt = New-Object 'int[][]' $GN
+    for ($g = 0; $g -lt $GN; $g++) { $cnt[$g] = New-Object int[] $keyCount }
+    $size = New-Object int[] $GN; $men = New-Object int[] $GN; $knG = New-Object int[] $GN; $young = New-Object int[] $GN; $knA = New-Object int[] $GN
+    # 큰 묶음의 사람부터 놓아 일찍 잘라 냅니다(같은 크기면 사람 순서).
+    $cluster = New-Object int[] $keyCount
+    for ($i = 0; $i -lt $n; $i++) { foreach ($k in $pk[$i]) { $cluster[$k]++ } }
+    $orderKeys = New-Object string[] $n
+    $order = New-Object int[] $n
+    for ($i = 0; $i -lt $n; $i++) {
+        $biggest = 0
+        foreach ($k in $pk[$i]) { if ($cluster[$k] -gt $biggest) { $biggest = $cluster[$k] } }
+        $orderKeys[$i] = '{0:D5}|{1:D6}' -f (99999 - $biggest), $i
+        $order[$i] = $i
+    }
+    [Array]::Sort([Array]$orderKeys, [Array]$order, [Collections.IComparer][StringComparer]::Ordinal)
+    # 남은 사람이 더할 몰림의 하한(사람마다 묶음 하나에 1 이상)
+    $remQ = New-Object long[] ($n + 1)
+    for ($t = $n - 1; $t -ge 0; $t--) { $remQ[$t] = $remQ[$t + 1] + $pk[$order[$t]].Count }
+    $ch = New-Object int[] $n
+    for ($t = 0; $t -lt $n; $t++) { $ch[$t] = -1 }
+    $dCs = New-Object long[] $n; $dQs = New-Object long[] $n
+    [long]$C = 0; [long]$Q = 0; $tops = 0
+    $best = $Bound
+    $t = 0
+    while ($t -ge 0) {
+        $i = $order[$t]
+        $g = $ch[$t]
+        if ($g -ge 0) {
+            if ($size[$g] -eq $floor + 1) { $tops-- }
+            $size[$g]--
+            foreach ($k in $pk[$i]) { $cnt[$g][$k]-- }
+            if ($pgen[$i] -lt 2) { $knG[$g]--; if ($pgen[$i] -eq 0) { $men[$g]-- } }
+            if ($page[$i] -lt 2) { $knA[$g]--; if ($page[$i] -eq 0) { $young[$g]-- } }
+            $C -= $dCs[$t]; $Q -= $dQs[$t]
+        }
+        $g++
+        while ($g -lt $GN) {
+            $sz = $size[$g]
+            if ($sz -lt $floor -or ($sz -eq $floor -and $tops -lt $extra)) { break }
+            $g++
+        }
+        if ($g -ge $GN) { $ch[$t] = -1; $t--; continue }
+        $ch[$t] = $g
+        $dc = 0; $dq = 0
+        foreach ($k in $pk[$i]) {
+            $x = $cnt[$g][$k]; $l = $lead[$g][$k]
+            if ($l -gt 0 -or $x -ge 1) { $dc++ }
+            $dq += 2 * $x + 1 + 2 * $l
+            $cnt[$g][$k] = $x + 1
+        }
+        $size[$g]++
+        if ($size[$g] -eq $floor + 1) { $tops++ }
+        if ($pgen[$i] -lt 2) { $knG[$g]++; if ($pgen[$i] -eq 0) { $men[$g]++ } }
+        if ($page[$i] -lt 2) { $knA[$g]++; if ($page[$i] -eq 0) { $young[$g]++ } }
+        $C += $dc; $Q += $dq; $dCs[$t] = $dc; $dQs[$t] = $dq
+        if ($null -ne $best -and ($C -gt $best[0] -or ($C -eq $best[0] -and $Q + $remQ[$t + 1] -gt $best[1]))) { continue }
+        if ($t -lt $n - 1) { $t++; continue }
+        $v = New-Object long[] 6
+        $v[0] = $C; $v[1] = $Q
+        for ($h = 0; $h -lt $GN; $h++) {
+            if ($stG[$knG[$h]][$men[$h]] -eq 1) { $v[2]++ }
+            $v[3] += $dvG[$knG[$h]][$men[$h]]
+            if ($stA[$knA[$h]][$young[$h]] -eq 1) { $v[4]++ }
+            $v[5] += $dvA[$knA[$h]][$young[$h]]
+        }
+        if ($null -eq $best -or (Compare-Vector $v $best) -lt 0) {
+            $best = $v
+            $pgBest = New-Object int[] $n
+            for ($u = 0; $u -lt $n; $u++) { $pgBest[$order[$u]] = $ch[$u] }
+            $result.found = $true; $result.vector = $v; $result.pg = $pgBest
+            if ($FirstOnly) { break }
+        }
+    }
+    return $result
+}
+
+function Set-StateLeader($Model, $S, [int]$t, [int]$To) {
+    $from = $S.leaderLocal[$t]
+    if ($from -eq $To) { return }
+    foreach ($k in $S.leaderKeys[$t]) { $S.lead[$from][$k]--; $S.lead[$To][$k]++ }
+    $S.leaderLocal[$t] = $To
+    $Model.LeaderGroup[$S.leaderAt[$t]] = $Model.Groups[$S.groupIdx[$To]].No
+}
+
+# 작은 과정: 조가 정해지지 않은 조장을 어느 조(조가 정해진 조장이 없는 조, 한 조에 한 명)에 둘지까지 포함해 모든 배정을
+# 따져, 지금보다 나은 것이 있으면 그것으로 바꿉니다. 같은 값이면 지금 것을 그대로 둡니다.
+function Invoke-ExhaustiveSearch($Model, $S) {
+    $count = Get-AssignmentCount $S.n $S.G
+    if ($count -gt $script:ExhaustLimit) { return $false }
+    $free = New-Object System.Collections.Generic.List[int]
+    $taken = New-Object bool[] $S.G
+    for ($t = 0; $t -lt $S.leaderAt.Count; $t++) {
+        if ($Model.Leaders[$S.leaderAt[$t]].Fixed -le 0) { $free.Add($t) } else { $taken[$S.leaderLocal[$t]] = $true }
+    }
+    $slots = New-Object System.Collections.Generic.List[int]
+    for ($g = 0; $g -lt $S.G; $g++) { if (-not $taken[$g]) { $slots.Add($g) } }
+    $u = $free.Count; $m = $slots.Count
+    $mapCount = 1.0
+    for ($i = 0; $i -lt $u; $i++) { $mapCount *= [Math]::Max(0, $m - $i) }
+    $usePlaces = ($u -gt 0 -and $mapCount -ge 1 -and $count * $mapCount -le $script:ExhaustLimit)
+    $start = New-Object int[] $u
+    for ($i = 0; $i -lt $u; $i++) { $start[$i] = $S.leaderLocal[$free[$i]] }
+    $all = [int[]](0..($S.G - 1))
+    $keys = [int[]](0..($S.K - 1))
+    $best = Get-PartVector $S $all $keys
+    $bestPlace = $null; $bestPg = $null
+    $digits = New-Object int[] $u
+    while ($true) {
+        $ok = $true
+        if ($usePlaces) {
+            # 서로 다른 자리만(한 조에 조장 한 명)
+            for ($i = 0; $i -lt $u -and $ok; $i++) { for ($j = 0; $j -lt $i; $j++) { if ($digits[$i] -eq $digits[$j]) { $ok = $false; break } } }
+            if ($ok) { for ($i = 0; $i -lt $u; $i++) { Set-StateLeader $Model $S $free[$i] $slots[$digits[$i]] } }
+        }
+        if ($ok) {
+            $found = Find-BestPlacement $S $best $false
+            if ($found.found) {
+                $best = $found.vector; $bestPg = $found.pg
+                $bestPlace = New-Object int[] $u
+                for ($i = 0; $i -lt $u; $i++) { $bestPlace[$i] = $S.leaderLocal[$free[$i]] }
+            }
+        }
+        if (-not $usePlaces) { break }
+        $i = $u - 1
+        while ($i -ge 0) { $digits[$i]++; if ($digits[$i] -lt $m) { break }; $digits[$i] = 0; $i-- }
+        if ($i -lt 0) { break }
+    }
+    if ($null -eq $bestPlace) { $bestPlace = $start }
+    # 가장 나은 조장 자리(없으면 처음 자리)로 돌리고 참가자를 옮깁니다(lead 셈은 더하고 빼기라 옮기는 순서와 무관).
+    for ($i = 0; $i -lt $u; $i++) { Set-StateLeader $Model $S $free[$i] $bestPlace[$i] }
+    if ($null -ne $bestPg) {
+        for ($i = 0; $i -lt $S.n; $i++) { if ($S.pg[$i] -ne $bestPg[$i]) { Move-StatePerson $S $i $bestPg[$i] } }
+    }
+    return $true
 }
 
 # ---------- 배정 (결정적: 같은 입력이면 같은 결과) ----------
@@ -1775,6 +2053,8 @@ function Invoke-CourseAssignment($Model, [int]$CourseIdx) {
             }
         }
     }
+    # 작은 과정(가능한 배정 수가 $script:ExhaustLimit 이하)은 모두 따져 가장 나은 배정으로 바꿉니다(같은 값이면 지금 것 그대로).
+    $null = Invoke-ExhaustiveSearch $Model $S
     for ($i = 0; $i -lt $n; $i++) { $Model.Assign[$memberList[$i]] = $Model.Groups[$S.groupIdx[$pg[$i]]].No }
     # 옮기기로 한 명 많은 조가 바뀌었을 수 있어 정원을 실제 인원으로 맞춥니다(과정 안 인원 차는 1 이하 그대로).
     for ($g = 0; $g -lt $GN; $g++) { $Model.Groups[$S.groupIdx[$g]].Cap = $size[$g] }
@@ -1797,7 +2077,11 @@ function Get-CourseRange($Model, [int]$Course) {
     return ('{0}~{1}조' -f $nos[0], $nos[-1])
 }
 
-$script:KindText = @{ unavoidable = '피할 수 없음'; missing_data = '자료 부족'; staff_edit = '직원 수정 때문'; not_found = '프로그램이 못 찾음'; tradeoff = '다른 기준과 맞섬(추정)' }
+# 분류 세 단계(직원 수정·자료 부족 말고):
+#   unavoidable 피할 수 없음 — 증명된 하한과 같거나(묶음별 최소, 남녀·연령 비율 몫), 작은 과정을 모두 따져 문구대로임을 확인함
+#   not_found   프로그램이 못 찾음 — 과정 전체 목표가 실제로 더 나은 배정(증거)을 프로그램이 찾아 손에 쥐고 있음
+#   unconfirmed 더 고르게 하지 못함(추정) — 위 둘 다 아님. 더 나은 배정이 있는지 확인하지 못함
+$script:KindText = @{ unavoidable = '피할 수 없음'; missing_data = '자료 부족'; staff_edit = '직원 수정 때문'; not_found = '프로그램이 못 찾음'; unconfirmed = '더 고르게 하지 못함(추정)' }
 
 function Set-ViolationKind($Row, [string]$Kind, [string]$Edit) {
     $Row.kind = $Kind
@@ -1805,9 +2089,27 @@ function Set-ViolationKind($Row, [string]$Kind, [string]$Edit) {
     $Row.edit = $Edit
     $prefix = ''
     if ($Kind -eq 'staff_edit') { $prefix = '직원이 고친 결과입니다(' + $Edit + '). ' }
-    elseif ($Kind -eq 'not_found') { $prefix = '피할 수 있었는데 프로그램이 더 나은 배정을 찾지 못했습니다. ' }
-    elseif ($Kind -eq 'tradeoff') { $prefix = '센터 기준(4·5)을 지키면서 이 조를 더 고르게 하는 배정을 프로그램이 찾지 못했습니다. 그런 배정이 없을 수도 있습니다(추정). ' }
+    elseif ($Kind -eq 'not_found') { $prefix = '더 나은 배정이 실제로 있는데(프로그램이 찾아 확인함) 초안에 반영하지 못했습니다. ' }
+    elseif ($Kind -eq 'unconfirmed') { $prefix = '다른 기준을 나쁘게 하지 않고 이 조를 더 고르게 하는 배정을 프로그램이 찾지 못했습니다. 그런 배정이 없을 수도 있습니다(추정). ' }
     $Row.why = ($prefix + $Row.reason).Trim()
+}
+
+# 받침에 맞는 조사(을/를, 과/와, 이/가, 은/는). 끝 글자가 한글이나 숫자가 아니면 「을(를)」처럼 둘 다 씁니다.
+function Get-Josa([string]$Word, [string]$WithFinal, [string]$WithoutFinal) {
+    $text = ([string]$Word).TrimEnd(' ', ')', '」', '』', '"', "'", ']')
+    if (-not $text) { return ('{0}({1})' -f $WithFinal, $WithoutFinal) }
+    $ch = [int]$text[$text.Length - 1]
+    $final = $null
+    if ($ch -ge 0xAC00 -and $ch -le 0xD7A3) { $final = ((($ch - 0xAC00) % 28) -ne 0) }
+    elseif ($ch -ge 0x30 -and $ch -le 0x39) { $final = @(0, 1, 3, 6, 7, 8) -contains ($ch - 0x30) }
+    if ($null -eq $final) { return ('{0}({1})' -f $WithFinal, $WithoutFinal) }
+    if ($final) { return $WithFinal }
+    return $WithoutFinal
+}
+
+function Get-CountText([long]$Lo, [long]$Hi) {
+    if ($Lo -eq $Hi) { return ('{0}명' -f $Lo) }
+    return ('{0}~{1}명' -f $Lo, $Hi)
 }
 
 function New-Violation($Model, [int]$No, [int]$Course, [string]$Criterion, [string]$What, [string]$Why, [string]$Kind, [string]$Signature, [int]$Excess = 0) {
@@ -1819,7 +2121,7 @@ function New-Violation($Model, [int]$No, [int]$Course, [string]$Criterion, [stri
     if ($Course -ge 0) { $courseText = $Model.Courses[$Course] }
     $row = [ordered]@{
         group = $groupText; group_no = $No; course = $courseText; course_index = $Course; criterion = $Criterion; what = $What; why = ''
-        kind = ''; kind_text = ''; edit = ''; excess = $Excess; signature = $Signature; reason = $Why.Trim()
+        kind = ''; kind_text = ''; edit = ''; excess = $Excess; signature = $Signature; reason = $Why.Trim(); basis = ''
     }
     Set-ViolationKind $row $Kind ''
     return $row
@@ -1853,12 +2155,12 @@ function Test-GroupCriteria($Model) {
         foreach ($group in $groups) {
             foreach ($person in $group.Members) {
                 if ($person.Course -ne $c) {
-                    $rows.Add((New-Violation $Model $group.No $c '1' ('{0} 과정의 {1}이(가) {2} 조에 있음' -f $Model.Courses[$person.Course], $person.Display, $courseName) '과정이 다른 사람은 섞지 않습니다.' 'avoidable' ('1|{0}|{1}|{2}' -f $group.No, $person.Key, $person.Row)))
+                    $rows.Add((New-Violation $Model $group.No $c '1' ('{0} 과정의 {1}{3} {2} 조에 있음' -f $Model.Courses[$person.Course], $person.Display, $courseName, (Get-Josa $person.Display '이' '가')) '과정이 다른 사람은 섞지 않습니다.' 'avoidable' ('1|{0}|{1}|{2}' -f $group.No, $person.Key, $person.Row)))
                 }
             }
             foreach ($leader in $group.Leaders) {
                 if ($leader.Course -ge 0 -and $leader.Course -ne $c) {
-                    $rows.Add((New-Violation $Model $group.No $c '1' ('{0} 과정 조장 {1}이(가) {2} 조에 있음' -f $Model.Courses[$leader.Course], $leader.Display, $courseName) '조장 목록의 과정과 조의 과정이 다릅니다.' 'avoidable' ('1L|{0}|{1}|{2}' -f $group.No, $leader.Key, $leader.Row)))
+                    $rows.Add((New-Violation $Model $group.No $c '1' ('{0} 과정 조장 {1}{3} {2} 조에 있음' -f $Model.Courses[$leader.Course], $leader.Display, $courseName, (Get-Josa $leader.Display '이' '가')) '조장 목록의 과정과 조의 과정이 다릅니다.' 'avoidable' ('1L|{0}|{1}|{2}' -f $group.No, $leader.Key, $leader.Row)))
                 }
             }
         }
@@ -1884,7 +2186,15 @@ function Test-GroupCriteria($Model) {
         }
         $S = New-CourseState $Model $c $memberList.ToArray() $placedList.ToArray()
         $M = Get-CourseMeasure $S
-        $measures.Add(@{ course = $c; state = $S; measure = $M })
+        # 작은 과정: 지금 조장 자리에서 참가자 배정을 모두 따져, 과정 전체 목표가 지금보다 나은 배정이 하나도 없으면 「모두 확인함」.
+        $proven = $false
+        $exhausted = $false
+        if ((Get-AssignmentCount $S.n $S.G) -le $script:ExhaustLimit) {
+            $exhausted = $true
+            $nowVector = Get-PartVector $S ([int[]](0..($S.G - 1))) ([int[]](0..($S.K - 1)))
+            $proven = -not (Find-BestPlacement $S $nowVector $true).found
+        }
+        $measures.Add(@{ course = $c; state = $S; measure = $M; proven = $proven; exhausted = $exhausted })
         $all = @($groups | ForEach-Object { $_.Members } | ForEach-Object { $_ })
         # 기준 3: 남녀, 기준 2: 연령
         foreach ($spec in @(
@@ -1923,24 +2233,45 @@ function Test-GroupCriteria($Model) {
                 $known = $a + $b
                 $lo = [long][Math]::Floor([double]($courseA * $known) / ($courseA + $courseB))
                 $hi = [long][Math]::Ceiling([double]($courseA * $known) / ($courseA + $courseB))
+                $range = Get-CountText $lo $hi
                 if ($spec.kind -eq 'gender') {
                     $what = '남 {0}·여 {1}' -f $a, $b
-                    $range = '과정 전체가 남 {0}·여 {1}이라 이 조는 남 {2}~{3}명이면 대등합니다.' -f $courseA, $courseB, $lo, $hi
-                    $skew = '과정 전체가 남 {0}·여 {1}이라 이 조에서 이보다 대등하게 할 수 없습니다.' -f $courseA, $courseB
+                    $intro = '과정 전체가 남 {0}·여 {1}이라 성별을 아는 사람이 {2}명인 이 조는 ' -f $courseA, $courseB, $known
+                    $unit = '남'; $whole = '남녀가 대등할'; $wholeTo = '대등하게'; $more = '남자'; $side = '한쪽 성별로'
                 }
                 else {
                     $what = '연령1 {0}·연령2 {1}' -f $a, $b
-                    $range = '과정 전체가 연령1 {0}·연령2 {1}이라 이 조는 연령1 {2}~{3}명이면 섞인 것으로 봅니다.' -f $courseA, $courseB, $lo, $hi
-                    $skew = '과정 전체가 연령1 {0}·연령2 {1}이라 이 조에서 이보다 고르게 할 수 없습니다.' -f $courseA, $courseB
+                    $intro = '과정 전체가 연령1 {0}·연령2 {1}이라 나이를 아는 사람이 {2}명인 이 조는 ' -f $courseA, $courseB, $known
+                    $unit = '연령1'; $whole = '두 연령 그룹이 반반으로 섞일'; $wholeTo = '반반으로'; $more = '연령1'; $side = '한쪽 연령으로'
                 }
                 if ($state -eq 2) {
-                    $rows.Add((New-Violation $Model $group.No $c $spec.criterion $what $skew 'unavoidable' ('{0}|share|{1}' -f $spec.criterion, $group.No)))
+                    # 비율 몫 안이지만 과정 비율이 기울어 이 조가 대등할 수 없음. 이 조를 대등하게 하면 다른 조들이 합해서 비율에서 벗어납니다(사실).
+                    $fewer = '적어'
+                    if ([long]2 * $lo -gt $known) { $fewer = '많아' }
+                    $why = '{0}과정 비율대로면 {1} {2}이고, 그러면 {3} 수 없습니다. 이 조를 {4} 하려면 다른 조들이 합해서 과정 비율보다 {5}{6} {7}집니다(다른 조를 {8} 몰게 됨).' -f $intro, $unit, $range, $whole, $wholeTo, $more, (Get-Josa $more '이' '가'), $fewer, $side
+                    $row = New-Violation $Model $group.No $c $spec.criterion $what $why 'unavoidable' ('{0}|share|{1}' -f $spec.criterion, $group.No)
+                    $row.basis = 'share_bound'
+                    $rows.Add($row)
+                    continue
+                }
+                $reason = '{0}{1} {2}이면 과정 비율에 맞습니다.' -f $intro, $unit, $range
+                $kind = 'unconfirmed'; $basis = ''
+                if ($proven) {
+                    $kind = 'unavoidable'; $basis = 'exhaustive'
+                    if ($spec.kind -eq 'gender') {
+                        $reason += ' 이 과정의 배정을 모두 따져 보니, 같은 센터·따로 둘 사람을 더 겹치거나 한 조에 더 몰지 않고는, 또는 다른 조를 남녀 비율 밖으로 만들지 않고는 이 조를 비율에 맞출 수 없습니다.'
+                    }
+                    else {
+                        $reason += ' 이 과정의 배정을 모두 따져 보니, 같은 센터·따로 둘 사람을 더 겹치거나 한 조에 더 몰지 않고는, 남녀를 더 치우치게 하지 않고는, 또는 다른 조의 연령을 비율 밖으로 만들지 않고는 이 조를 비율에 맞출 수 없습니다.'
+                    }
                 }
                 else {
-                    $kind = 'tradeoff'
-                    if (Find-ShareWitness $S $g $spec.kind) { $kind = 'not_found' }
-                    $rows.Add((New-Violation $Model $group.No $c $spec.criterion $what $range $kind ('{0}|{1}' -f $spec.criterion, $group.No)))
+                    $move = Find-ShareWitness $S $g $spec.kind
+                    if ($null -ne $move) { $kind = 'not_found'; $basis = 'witness'; $reason += ' ' + (Get-WitnessText $Model $S $move) }
                 }
+                $row = New-Violation $Model $group.No $c $spec.criterion $what $reason $kind ('{0}|{1}' -f $spec.criterion, $group.No)
+                $row.basis = $basis
+                $rows.Add($row)
             }
         }
         # 기준 4·5: 센터 묶음과 따로 둘 묶음. 조장을 그 조의 첫 사람으로 셉니다.
@@ -1967,15 +2298,27 @@ function Test-GroupCriteria($Model) {
                     $why = '이 과정에 이 묶음이 {0}명이고 조가 {1}개라 조마다 {2}명까지 겹칠 수밖에 없습니다.' -f $people, $groupTotal, [Math]::Ceiling([double]$people / $groupTotal)
                 }
                 $kind = 'unavoidable'
+                $basis = 'bound'
             }
             else {
+                # 이 묶음 혼자의 최소보다 큽니다. 묶음끼리(한 사람이 센터 묶음과 따로 둘 묶음에 함께 듦)나 조 인원 한도와 얽히면
+                # 묶음마다의 최소를 모두 함께 이룰 수 없으므로, 그것만으로 「프로그램이 못 찾음」이라 하지 않습니다.
                 if ($M.keyC[$k] -gt $M.minC[$k]) {
-                    $why = '이 과정에 이 묶음 참가자가 {0}명, 조가 {1}개(같은 묶음 조장이 있는 조 {2}개)라 겹침을 {3}까지 줄일 수 있는데 지금은 {4}입니다.' -f $people, $groupTotal, $leaderGroups, $M.minC[$k], $M.keyC[$k]
+                    $why = '이 과정에 이 묶음 참가자가 {0}명, 조가 {1}개(같은 묶음 조장이 있는 조 {2}개)라 이 묶음만 보면 겹침을 {3}까지 줄일 수 있는데 지금은 {4}입니다.' -f $people, $groupTotal, $leaderGroups, $M.minC[$k], $M.keyC[$k]
                 }
                 else {
-                    $why = '겹침 수는 가장 적지만 한 조에 더 몰려 있습니다. 더 고르게 나눌 수 있습니다.'
+                    $why = '이 묶음만 보면 겹침 수는 가장 적지만 한 조에 더 몰려 있습니다.'
                 }
-                $kind = 'avoidable'
+                $basis = ''
+                if ($proven) {
+                    $kind = 'unavoidable'; $basis = 'exhaustive'
+                    $why += ' 이 과정의 배정을 모두 따져 보니, 이 묶음을 더 줄이면 다른 묶음(같은 센터·따로 둘 사이)이 더 겹치거나 한 조에 더 몰립니다(묶음끼리 얽혀 있음).'
+                }
+                else {
+                    $kind = 'unconfirmed'
+                    $move = Find-KeyWitness $S $k
+                    if ($null -ne $move) { $kind = 'not_found'; $basis = 'witness'; $why += ' ' + (Get-WitnessText $Model $S $move) }
+                }
             }
             for ($g = 0; $g -lt $S.G; $g++) {
                 $group = $groups[$g]
@@ -1985,12 +2328,14 @@ function Test-GroupCriteria($Model) {
                 $keyLeaders = @($group.Leaders | Where-Object { $_.Center -eq $S.keyGlobal[$k] -or $_.Apart.Contains($S.keyGlobal[$k]) })
                 if ($info.kind -eq 'center') {
                     if ($x -ge 2) {
-                        $rows.Add((New-Violation $Model $group.No $c '4' ('같은 센터 묶음 「{0}」 {1}명: {2}' -f $info.label, $x, $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) ($x - 1)))
+                        $row = New-Violation $Model $group.No $c '4' ('같은 센터 묶음 「{0}」 {1}명: {2}' -f $info.label, $x, $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) ($x - 1)
+                        $row.basis = $basis; $rows.Add($row)
                     }
                     if ($x -ge 1) {
                         foreach ($leader in $keyLeaders) {
                             if ($leader.Center -ne $S.keyGlobal[$k]) { continue }
-                            $rows.Add((New-Violation $Model $group.No $c '5' ('조장 {0}(「{1}」)과 같은 센터 참가자 {2}명: {3}' -f $leader.Display, $info.label, $x, $names) $why $kind ('5|{0}|{1}|{2}' -f $group.No, $info.key, $leader.Row) $x))
+                            $row = New-Violation $Model $group.No $c '5' ('조장 {0}(「{1}」){2} 같은 센터 참가자 {3}명: {4}' -f $leader.Display, $info.label, (Get-Josa $leader.Display '과' '와'), $x, $names) $why $kind ('5|{0}|{1}|{2}' -f $group.No, $info.key, $leader.Row) $x
+                            $row.basis = $basis; $rows.Add($row)
                         }
                     }
                 }
@@ -2000,7 +2345,8 @@ function Test-GroupCriteria($Model) {
                     if ($x -ge 2 -or ($x -ge 1 -and $keyLeaders.Count -gt 0)) {
                         $excess = $x - 1
                         if ($keyLeaders.Count -gt 0) { $excess = $x }
-                        $rows.Add((New-Violation $Model $group.No $c '4' ('따로 둘 묶음 「{0}」{1} {2}명: {3}' -f $info.label, $leaderText, ($x + $keyLeaders.Count), $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) $excess))
+                        $row = New-Violation $Model $group.No $c '4' ('따로 둘 묶음 「{0}」{1} {2}명: {3}' -f $info.label, $leaderText, ($x + $keyLeaders.Count), $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) $excess
+                        $row.basis = $basis; $rows.Add($row)
                     }
                 }
             }
@@ -2009,9 +2355,11 @@ function Test-GroupCriteria($Model) {
         foreach ($group in $groups) {
             if ($group.Leaders.Count -eq 0) {
                 if (-not $Model.HasLeaderList) { continue }
-                $kind = 'avoidable'
-                $why = '조장 목록에 남는 조장이 있는데 이 조에 조장이 없습니다.'
-                if ($spare.Count -eq 0) { $kind = 'unavoidable'; $why = '조장 수가 조 수보다 적습니다.' }
+                # 증거: 이 과정(또는 과정 칸 없는) 남는 조장이 있으면 그 조장을 이 조에 넣는 배정이 있습니다.
+                $fit = @($spare | Where-Object { $_.Course -eq $c -or $_.Course -lt 0 })
+                $kind = 'unavoidable'
+                $why = '이 조에 넣을 수 있는 남는 조장이 없습니다(이 과정의 조장 수가 조 수보다 적음).'
+                if ($fit.Count -gt 0) { $kind = 'avoidable'; $why = '남는 조장 {0}{1} 이 조에 넣을 수 있습니다.' -f $fit[0].Display, (Get-Josa $fit[0].Display '을' '를') }
                 $rows.Add((New-Violation $Model $group.No $c '5' '조장 없음' $why $kind ('5|none|{0}' -f $group.No)))
                 continue
             }
@@ -2107,7 +2455,7 @@ function Get-Summary($Model, $Check) {
 }
 
 function Get-KindCounts($Rows) {
-    $counts = [ordered]@{ unavoidable = 0; missing_data = 0; staff_edit = 0; not_found = 0; tradeoff = 0 }
+    $counts = [ordered]@{ unavoidable = 0; missing_data = 0; staff_edit = 0; not_found = 0; unconfirmed = 0 }
     foreach ($row in $Rows) { $counts[$row.kind]++ }
     return $counts
 }
@@ -2116,11 +2464,11 @@ function Get-DraftMarkdown($Model, $Summary, $Check, [string]$RoundName, [string
     $lines = New-Object System.Collections.Generic.List[string]
     $rows = (Get-Items $Check.rows)
     $kinds = Get-KindCounts $rows
-    $real = $kinds.unavoidable + $kinds.staff_edit + $kinds.not_found + $kinds.tradeoff
+    $real = $kinds.unavoidable + $kinds.staff_edit + $kinds.not_found + $kinds.unconfirmed
     $lines.Add(('# {0} 조 배정 초안 {1}' -f $RoundName, $VersionName))
     $lines.Add('')
-    $lines.Add(('**결론**: 참가자 {0}명을 {1}개 조로 나눴습니다. 기준 어긋남 {2}건(피할 수 없음 {3}, 다른 기준과 맞섬(추정) {4}, 직원 수정 때문 {5}, 프로그램이 못 찾음 {6}), 자료 부족 {7}건, 배정 못 한 사람 {8}명.' -f
-        $Model.People.Count, $Model.Groups.Count, $real, $kinds.unavoidable, $kinds.tradeoff, $kinds.staff_edit, $kinds.not_found, $kinds.missing_data, $Model.Unassigned.Count))
+    $lines.Add(('**결론**: 참가자 {0}명을 {1}개 조로 나눴습니다. 기준 어긋남 {2}건(피할 수 없음 {3}, 더 고르게 하지 못함(추정) {4}, 직원 수정 때문 {5}, 프로그램이 못 찾음 {6}), 자료 부족 {7}건, 배정 못 한 사람 {8}명.' -f
+        $Model.People.Count, $Model.Groups.Count, $real, $kinds.unavoidable, $kinds.unconfirmed, $kinds.staff_edit, $kinds.not_found, $kinds.missing_data, $Model.Unassigned.Count))
     if (-not $Model.HasLeaderList) { $lines.Add(''); $lines.Add('조장 목록 없음 — 기준 5는 검사하지 않음.') }
     $lines.Add('')
     $lines.Add(('- 회차 시작일: {0}{1}' -f $Info.event_date, $(if ($Info.event_date_source -eq 'today') { ' (말해 주지 않아 오늘로 계산)' } else { '' })))
@@ -2306,12 +2654,14 @@ function Get-InputRecord($Inputs) {
         $leaders = [ordered]@{
             sha256 = $Inputs.leaders.stamp.sha256; size = $Inputs.leaders.stamp.size; sheet = $Inputs.leaders.sheet
             header_row = $Inputs.leaders.header_row; columns = $Inputs.leaders.columns; unread_columns = $Inputs.leaders.unread_columns
+            confirm_columns = $Inputs.leaders.confirm_columns
         }
     }
     return [ordered]@{
         roster = [ordered]@{
             sha256 = $Inputs.roster.stamp.sha256; size = $Inputs.roster.stamp.size; sheet = $Inputs.roster.sheet
             header_row = $Inputs.roster.header_row; columns = $Inputs.roster.columns; unread_columns = $Inputs.roster.unread_columns
+            confirm_columns = $Inputs.roster.confirm_columns
         }
         leaders = $leaders
         config = [ordered]@{ source = $Inputs.config.source; sha256 = $Inputs.config.sha256 }
@@ -2454,7 +2804,7 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
         if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'missing_data') { continue }
         $before = $null
         if ($old.ContainsKey($row.signature)) { $before = $old[$row.signature] }
-        $keep = $before -and @('not_found', 'tradeoff', 'staff_edit') -ccontains [string]$before.kind
+        $keep = $before -and @('not_found', 'unconfirmed', 'staff_edit') -ccontains [string]$before.kind
         if ($nowCourses.ContainsKey([int]$row.course_index)) {
             if ($keep -and [string]$before.what -ceq $row.what) { Set-ViolationKind $row ([string]$before.kind) ([string]$before.edit) }
             else { Set-ViolationKind $row 'staff_edit' ($courseEdits[[int]$row.course_index] -join ', ') }
@@ -2560,6 +2910,7 @@ function Get-ReviewOutput($Built, [string]$RoundName, $Model) {
         state = 'pending'; round = $RoundName; version = $Built.version; digest = $Built.digest
         folder = ('결과/조배정/{0}/{1}' -f $RoundName, $Built.version)
         decision = $Built.review.decision; settings = $Built.review.settings; counts = $Built.review.counts
+        confirm_columns = @(@($Built.review.inputs.roster.confirm_columns, $(if ($Built.review.inputs.leaders) { $Built.review.inputs.leaders.confirm_columns } else { '' })) | Where-Object { $_ })
         violations_summary = $Built.review.violations_summary; leader_list = $Built.review.leader_list; groups = $Built.summary; violations = $rows
         unassigned = (Get-Items $Model.Unassigned); needs_check = (Get-Items $Model.NeedsCheck); changes = $Built.changes
         choices = @('1. 이대로 확정한다 (Confirm)', '2. 수정하고 다시 확인한다 (Update)', '취소')
@@ -2581,7 +2932,7 @@ function Invoke-Plan([string]$Work, [string]$RoundName) {
     if ($inputs.leaders) {
         $leaderInfo = [ordered]@{
             count = $model.Leaders.Count; header_row = $inputs.leaders.header_row; columns = $inputs.leaders.columns
-            unread_columns = $inputs.leaders.unread_columns; sheet = $inputs.leaders.sheet
+            confirm_columns = $inputs.leaders.confirm_columns; unread_columns = $inputs.leaders.unread_columns; sheet = $inputs.leaders.sheet
             fixed_group = @($model.Leaders | Where-Object { $_.Fixed -gt 0 }).Count
             center_unknown = @($model.Leaders | Where-Object { $_.Center -lt 0 }).Count
         }
@@ -2590,7 +2941,7 @@ function Invoke-Plan([string]$Work, [string]$RoundName) {
         state = 'plan'; round = $RoundName
         roster = [ordered]@{
             sheet = $inputs.roster.sheet; header_row = $inputs.roster.header_row; columns = $inputs.roster.columns
-            unread_columns = $inputs.roster.unread_columns; excluded = $model.ExcludedCount; excluded_by_status = $model.Excluded
+            confirm_columns = $inputs.roster.confirm_columns; unread_columns = $inputs.roster.unread_columns; excluded = $model.ExcludedCount; excluded_by_status = $model.Excluded
             participants = $model.People.Count; unassigned = (Get-Items $model.Unassigned)
         }
         leaders = $leaderInfo
@@ -2776,11 +3127,17 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
                 if ($from -gt 0) { $touched += $from }
                 $fromText = '남는 조장'
                 if ($from -gt 0) { $fromText = '{0}조' -f $from }
-                $texts.Add(('{0}: 조장 {1}을(를) {2}에서 {3}조로(그 조의 조장은 {2}로)' -f $label, $model.Leaders[$l].Display, $fromText, $to))
+                $texts.Add(('{0}: 조장 {1}{4} {2}에서 {3}조로(그 조의 조장은 {2}로)' -f $label, $model.Leaders[$l].Display, $fromText, $to, (Get-Josa $model.Leaders[$l].Display '을' '를')))
             }
             default { Stop-Group 'request_invalid' }
         }
         $history.Add([ordered]@{ label = $label; text = $texts[$texts.Count - 1]; groups = @($touched) })
+    }
+    # 옮기기로 조 인원이 바뀌었을 수 있어 조마다 정원을 실제 인원으로 맞춥니다(조별 요약·알림 초안 후보의 조당 인원).
+    foreach ($group in $model.Groups) {
+        $members = 0
+        foreach ($no in $model.Assign) { if ($no -eq $group.No) { $members++ } }
+        $group.Cap = $members
     }
     $decision = @{ groups = @(); basis = $current.review.decision.basis }
     $built = Build-Version $Work $RoundName $inputs $model $decision $current $texts.ToArray() $history.ToArray() ([string]$record.base_version)
@@ -2945,7 +3302,11 @@ function Invoke-Confirm([string]$Work, [string]$RoundName) {
     $routing = Get-Routing $Work $config
     $decision = $current.review.decision
     $sizes = @($decision.by_course | Where-Object { $_.groups -gt 0 } | ForEach-Object { '{0} {1}({2}, 조당 {3})' -f $_.course, $_.group_range, ('{0}명' -f $_.people), $_.sizes })
-    $allCaps = @($current.review.assignment.groups | ForEach-Object { [int]$_[2] })
+    # 조당 인원은 확정 버전의 실제 배정에서 셉니다.
+    $groupSizes = @{}
+    foreach ($item in (Get-Items $current.review.assignment.groups)) { $groupSizes[[int]$item[0]] = 0 }
+    foreach ($pair in (Get-Items $current.review.assignment.participants)) { if ($groupSizes.ContainsKey([int]$pair[1])) { $groupSizes[[int]$pair[1]]++ } }
+    $allCaps = @($groupSizes.Values | ForEach-Object { [int]$_ })
     $capText = '{0}명' -f ($allCaps | Measure-Object -Minimum).Minimum
     if (($allCaps | Measure-Object -Minimum).Minimum -ne ($allCaps | Measure-Object -Maximum).Maximum) {
         $capText = '{0}~{1}명' -f ($allCaps | Measure-Object -Minimum).Minimum, ($allCaps | Measure-Object -Maximum).Maximum
