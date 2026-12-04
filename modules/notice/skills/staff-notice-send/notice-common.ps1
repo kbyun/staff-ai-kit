@@ -874,6 +874,54 @@ function Get-NoticeTargetState {
     return @{ type = $TargetType; status = $status; room = $room; members = $members }
 }
 
+function Get-NoticeMarkdownBody {
+    param([string]$Text)
+    $fenceEnd = $null
+    $inComment = $false
+    foreach ($line in $Text.Split([char]10)) {
+        if ($fenceEnd) {
+            if ($line -cmatch $fenceEnd) { $fenceEnd = $null }
+            ''
+            continue
+        }
+        if ($inComment) {
+            if ($line.Contains('-->')) { $inComment = $false }
+            ''
+            continue
+        }
+        # 인용·들여쓴 코드는 내부의 울타리나 주석도 본문에 영향을 주지 않는다.
+        if ($line -cmatch '^(?: {0,3}>| {4}| {0,3}\t)') {
+            ''
+            continue
+        }
+        if ($line -cmatch '^ {0,3}(?<fence>`{3,}|~{3,})(?<info>.*)\z') {
+            $fence = $Matches.fence
+            if ($fence[0] -eq '~' -or -not $Matches.info.Contains('`')) {
+                $char = [regex]::Escape([string]$fence[0])
+                $fenceEnd = '^ {0,3}' + $char + '{' + $fence.Length + ',}[ \t]*\z'
+                ''
+                continue
+            }
+        }
+        if ($line -cmatch '^ {0,3}<!--') {
+            # HTML 주석 블록의 닫는 줄도 Markdown 본문이 아니다.
+            $inComment = -not $line.Contains('-->')
+            ''
+            continue
+        }
+        $body = [regex]::Replace($line, '<!--.*?-->', '')
+        if ($body.Contains('<!--')) {
+            $inComment = $true
+            ''
+            continue
+        }
+        # 주석을 빼면서 제목·표의 시작 기호를 새로 만들지 않는다.
+        $structure = '^(?:#{2,3} | {0,3}\|)'
+        if ($body -cmatch $structure -and $line -cnotmatch $structure) { '' }
+        else { $body }
+    }
+}
+
 function Read-NoticeTable {
     param([string[]]$Lines, [string]$Title)
     $heading = '^#{2,3} ' + [regex]::Escape($Title) + '\z'
@@ -923,7 +971,8 @@ function Get-NoticeChain {
     }
     if (-not [IO.File]::Exists($path)) { Stop-Notice 'chain_missing' '업무 폴더에서 연쇄순서 파일을 찾지 못했습니다.' }
     $bytes = [IO.File]::ReadAllBytes($path)
-    $blocks = [regex]::Matches((ConvertFrom-NoticeBytes $bytes), '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+    $body = (Get-NoticeMarkdownBody (ConvertFrom-NoticeBytes $bytes)) -join "`n"
+    $blocks = [regex]::Matches($body, '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
     $selected = @($blocks | Where-Object { [string]::Equals($_.Groups['name'].Value.Trim(), $WorkName, [StringComparison]::Ordinal) })
     if ($selected.Count -eq 0) { Stop-Notice 'work_missing' '연쇄순서 파일에서 이 업무를 찾지 못했습니다.' }
     if ($selected.Count -ne 1) { Stop-Notice 'work_duplicate' '연쇄순서 파일에 같은 업무 제목이 여러 번 있습니다.' }

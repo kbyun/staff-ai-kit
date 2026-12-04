@@ -181,9 +181,21 @@ function Get-KakaoNoticeGlobalBlock {
     if ($Now.TimeOfDay -lt $Policy.Start -or $Now.TimeOfDay -ge $Policy.End) { return 'outside_hours' }
 }
 
+# 공지 모듈의 Get-NoticeManualProof와 같은 형식이다.
+function Get-KakaoNoticeManualProof {
+    param([string]$Directory, $Row, $Time)
+    $room = Get-KakaoField $Row 'room'
+    $type = Get-KakaoField $Row 'target_type'
+    $hash = Get-KakaoHash $Row.no $Row.target $room $Row.sha256 ($Time.UtcDateTime.ToString('o', $script:KakaoCulture)) $type
+    "$Directory/$($Row.no):$hash"
+}
+
 function Get-KakaoNoticeManualBlock {
     param($Paths, $Item)
     try {
+        $reviewed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $newExact = $false
+        $newUnknown = $false
         $base = Resolve-KakaoFile $Paths.Root '결과/공지' @('결과') -AllowMissing
         foreach ($container in [IO.Directory]::EnumerateDirectories($base)) {
             $name = [IO.Path]::GetFileName($container)
@@ -197,17 +209,31 @@ function Get-KakaoNoticeManualBlock {
                 if ([IO.Directory]::Exists($file)) { return 'manual_invalid' }
                 if (-not [IO.File]::Exists($file)) { continue }
                 $manual = Read-KakaoJson $file
-                if ($manual.format -cne 'staff-notice-manual/1' -or $manual.items -isnot [array]) { return 'manual_invalid' }
+                if ($manual.format -cne 'staff-notice-manual/1' -or $manual.items -isnot [array] -or $manual.items.Count -eq 0) { return 'manual_invalid' }
+                $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 foreach ($row in $manual.items) {
-                    if (-not (Test-KakaoInteger $row.no 1 99) -or $row.sha256 -cnotmatch '\A[a-f0-9]{64}\z') { return 'manual_invalid' }
-                    if ($row.sha256 -cne $Item.text_sha256) { continue }
-                    # 옛 기록은 방 이름 대신 해당 방에 등록된 알릴 곳을 쓴다.
-                    $matches = if ($null -ne $row.PSObject.Properties['room']) { $row.room -ceq $Item.room }
-                    else { $row.target -ceq $Item.target }
-                    if ($matches -and "$relative/$($row.no)" -cnotin $Item.manual_matches) { return 'manual_resend_required' }
+                    $room = Get-KakaoField $row 'room'
+                    $type = Get-KakaoField $row 'target_type'
+                    if (-not (Test-KakaoInteger $row.no 1 99) -or $row.target -isnot [string] -or
+                        ($row.target.Length -lt 1 -or $row.target.Length -gt 30) -or $row.target -cnotmatch '\A[^\p{Cc}|,→{}]+\z' -or
+                        -not [string]::Equals($row.target, $row.target.Trim(), [StringComparison]::Ordinal) -or
+                        $row.sha256 -isnot [string] -or $row.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+                        ($null -ne $room -and ($room -isnot [string] -or [string]::IsNullOrWhiteSpace($room))) -or
+                        ($null -ne $type -and ($type -isnot [string] -or $type -cnotin @('room','person','unknown') -or ($room -and $type -cne 'room'))) -or
+                        -not $seen.Add("$($row.no):$($row.sha256)")) { return 'manual_invalid' }
+                    $time = ConvertTo-KakaoTime $row.marked_at
+                    if ($row.sha256 -cne $Item.text_sha256 -or $type -ceq 'person' -or
+                        ($room -and -not [string]::Equals($room, $Item.room, [StringComparison]::Ordinal))) { continue }
+                    $proof = Get-KakaoNoticeManualProof $relative $row $time
+                    if ([Array]::IndexOf($Item.manual_matches, $proof) -ge 0) { $null = $reviewed.Add($proof) }
+                    elseif ($room) { $newExact = $true }
+                    else { $newUnknown = $true }
                 }
             }
         }
+        if ($reviewed.Count -ne $Item.manual_matches.Count) { return 'manual_record_changed' }
+        if ($newUnknown) { return 'manual_target_unverified' }
+        if ($newExact) { return 'manual_resend_required' }
     } catch { return 'manual_invalid' }
 }
 

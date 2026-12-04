@@ -101,7 +101,8 @@ description: "「공지 보내기」는 날짜와 장소를 바꿔 여러 카카
 | `input_not_empty` | 그 방 입력칸에 쓰던 글이 있습니다. 보내거나 지운 뒤 다시 말해 주세요. |
 | `same_text_visible`, `duplicate_text` | 같은 글이 화면에 있거나 보낸 기록이 있습니다. 먼저 카톡에서 확인해 주세요. 다시 보내려면 「다시 보내」라고 말해 주세요. |
 | `manual_resend_required` | 이 글은 이 방에 직접 보냈다고 기록돼 있습니다. 먼저 카톡에서 확인해 주세요. 그래도 보내려면 「N번 다시 보내」라고 말해 주세요. 그 번호만 `-Resend`로 넣는다. |
-| `manual_invalid` | 직접 보낸 기록을 읽을 수 없어 멈췄습니다. 관리자에게 확인해 주세요. |
+| `manual_target_unverified` | 같은 글을 직접 보냈다고 기록돼 있지만 어느 방에 보냈는지는 확인할 수 없습니다. 카톡에서 보낸 방을 확인해 주세요. 직원이 다시 보내겠다고 한 번호만 `-Resend`로 새 목록을 만든다. |
+| `manual_record_changed`, `manual_invalid` | 직접 보낸 기록이 바뀌었거나 읽을 수 없어 멈췄습니다. 관리자에게 기록을 확인해 달라고 해 주세요. |
 | `privacy_unavailable`, `privacy_review_required`, `privacy_changed` | 개인정보 규칙을 확인할 수 없거나 달라져 멈췄습니다. 최신 규칙이 허용하는 범위를 확인한 뒤 새 목록으로 검토한다. 규칙을 확인할 수 없거나 허용되지 않으면 발신하지 않는다. |
 | `daily_limit_room`, `daily_limit_total`, `outside_hours` | 오늘 보낼 수 있는 수나 기관이 정한 시간을 넘습니다. 급하면 복사해 직접 보내세요. |
 | `org_notice_off`, `room_notice_off`, `room_unregistered`, `adapter_cannot_send`, `item_not_sendable` | 이 방은 지금 바로 보낼 수 없습니다. 「N번 복사해 줘」로 복사해 직접 보내거나 관리자에게 물어보세요. |

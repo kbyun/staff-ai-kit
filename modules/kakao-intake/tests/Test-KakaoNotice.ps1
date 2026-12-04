@@ -684,6 +684,13 @@ function Get-KakaoUiaRows {
     [IO.File]::AppendAllText($compose, @'
 
 function Start-Sleep { param($Milliseconds, $Seconds) }
+$originalFileHash = ${function:Get-KakaoFileHash}
+function Get-KakaoFileHash {
+    param([string]$Path)
+    $state = $global:NoticeComposeState
+    if ($state.pattern_calls -eq 1 -and $Path -ceq $state.draft) { $state.checked_final_file = $true }
+    & $originalFileHash $Path
+}
 function Get-KakaoUiaRoom {
     param($Room)
     $state = $global:NoticeComposeState
@@ -691,6 +698,8 @@ function Get-KakaoUiaRoom {
     $members = 24
     if ($state.invoke_calls -gt 0 -and $state.variant -ceq 'wrong_window') { $handle = 2 }
     if ($state.set_calls -eq 1 -and $state.variant -ceq 'members_during_input') { $members++ }
+    if ($state.checked_final_file -and $state.variant -ceq 'members_during_final_policy') { $members++ }
+    if ($state.checked_final_file -and $state.variant -ceq 'window_during_final_policy') { $handle = 2 }
     [pscustomobject]@{ room = $Room; members = $members; handle = $handle }
 }
 function Get-KakaoUiaRows {
@@ -738,6 +747,7 @@ function Get-KakaoUiaSendButton {
 function Get-KakaoUiaSendPattern {
     param($Button)
     if (-not $Button.Current.IsEnabled) { throw '비활성 버튼에 접근했습니다.' }
+    $global:NoticeComposeState.pattern_calls++
     $invoke = [pscustomobject]@{}
     $invoke | Add-Member ScriptMethod Invoke {
         $global:NoticeComposeState.invoke_calls++
@@ -753,7 +763,8 @@ function Get-KakaoUiaSendPattern {
         switch_during_input = 'org_notice_off'; room_off_during_input = 'room_notice_off'
         privacy_during_input = 'privacy_changed'; privacy_missing_during_input = 'privacy_unavailable'
         latest_during_input = 'list_superseded'; manual_during_input = 'manual_resend_required'
-        members_during_input = 'members_changed'
+        members_during_input = 'members_changed'; members_during_final_policy = 'members_changed'
+        window_during_final_policy = 'send_preinvoke_failed'
     }
     $mutations = @{
         basis_during_input = { param($State) [IO.File]::AppendAllText($State.basis, '바뀜') }
@@ -791,6 +802,7 @@ function Get-KakaoUiaSendPattern {
         }
         $global:NoticeComposeState = @{
             variant = $variant; edit = $edit; set_calls = 0; invoke_calls = 0; text = $text; mutations = $mutations
+            pattern_calls = 0; checked_final_file = $false
             basis = $basisFile; manifest = Join-Path $list.Folder '초안묶음.json'; list = $list.Path
             draft = Join-Path $list.Folder $list.Data.items[0].file; latest = $list.Latest
             settings = $case.Settings; settingsPath = $case.Paths.Settings
@@ -852,9 +864,16 @@ function Get-KakaoUiaSendPattern {
                 if ($variant -ceq 'staff_edit') {
                     Assert-Notice $edit.Current.Value '직원이 새로 쓰는 글' '바뀐 입력칸을 보존'
                     Assert-Notice $global:NoticeComposeState.set_calls 1 '직원 글을 지우지 않음'
-                } elseif ($variant -ceq 'members_during_input') {
+                } elseif ($variant -cin @('members_during_input','members_during_final_policy','window_during_final_policy')) {
                     Assert-Notice $edit.Current.Value $text '인원이 달라진 창의 입력은 보존'
-                    Assert-Notice $global:NoticeComposeState.set_calls 1 '인원이 달라진 창을 고치지 않음'
+                    Assert-Notice $global:NoticeComposeState.set_calls 1 '창이나 인원이 바뀐 뒤 입력을 고치지 않음'
+                    if ($variant.EndsWith('final_policy', [StringComparison]::Ordinal)) {
+                        Assert-Notice $global:NoticeComposeState.checked_final_file $true '최종 파일 검사 도중에 바뀐 합성 화면'
+                        Assert-Notice $global:NoticeComposeState.pattern_calls 1 '새 창 확인이 실패해 패턴을 다시 얻지 않음'
+                        if ($variant -ceq 'members_during_final_policy') {
+                            Assert-Notice $sent.items[0].members_seen 25 '바뀐 인원을 결과에 표시'
+                        }
+                    }
                 } else {
                     Assert-Notice $edit.Current.Value '' "$variant 우리가 넣은 입력을 지움"
                     Assert-Notice $global:NoticeComposeState.set_calls 2 "$variant 쓰기와 지우기 각 한 번"

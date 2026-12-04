@@ -99,7 +99,7 @@ function Read-KakaoNoticeList {
             $null -eq $item.PSObject.Properties['display']) { throw 'list_format_invalid' }
         $manual = Get-KakaoField $item 'manual_matches'
         if ($manual -isnot [array] -or (-not $item.resend -and $manual.Count -gt 0) -or
-            @($manual | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '\A결과/공지/[^/]+/[^/]+/[0-9]{1,2}\z' }).Count -gt 0) { throw 'list_review_required' }
+            @($manual | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '\A결과/공지/[^/]+/[^/]+/[0-9]{1,2}:[a-f0-9]{64}\z' }).Count -gt 0) { throw 'list_review_required' }
         if (-not $rooms.Add($name)) { throw 'list_duplicate_room' }
         if (-not (Test-KakaoNoticeText $text)) { throw 'text_invalid' }
 
@@ -288,8 +288,13 @@ function Send-KakaoNoticeItem {
                 $proof -cin @('send_button_disabled', 'send_button_not_ready', 'input_value_mismatch',
                     'input_not_empty', 'same_text_visible', 'members_changed', 'send_preinvoke_failed', 'draft_basis_changed',
                     'configuration_changed', 'list_superseded', 'privacy_unavailable', 'privacy_changed', 'privacy_review_required',
-                    'org_notice_off', 'outside_hours', 'room_notice_off', 'room_unregistered', 'manual_resend_required', 'manual_invalid')) {
+                    'org_notice_off', 'outside_hours', 'room_notice_off', 'room_unregistered', 'manual_resend_required', 'manual_target_unverified', 'manual_record_changed', 'manual_invalid')) {
                 $attempt.result = 'not_sent'
+                if ($proof -ceq 'members_changed' -and
+                    [string]::Equals((Get-KakaoField $receipt 'room'), $item.room, [StringComparison]::Ordinal) -and
+                    (Test-KakaoInteger (Get-KakaoField $receipt 'members') 1)) {
+                    $report.members_seen = $receipt.members
+                }
             } elseif ((Get-KakaoExactRoomMembers $receipt $item.room) -eq $report.members_expected) {
                 if ($Entry.AdapterId -ceq 'fake') { $attempt.result = 'simulated' }
                 elseif ($proof -ceq 'uia_one_new_own_message_prefix') {

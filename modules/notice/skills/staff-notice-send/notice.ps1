@@ -734,13 +734,24 @@ function Get-NoticeFirstLine {
 function Read-NoticeManual {
     param([string]$Relative)
     $path = Resolve-NoticePath "$Relative/직접보냄.json" @('결과')
+    if ([IO.Directory]::Exists($path)) { Stop-Notice 'manual_invalid' '직접 보낸 기록의 위치를 확인해 주세요.' }
     if (-not [IO.File]::Exists($path)) { return }
-    try { $data = Read-NoticeJson $path }
-    catch { Stop-Notice 'manual_invalid' '직접 보낸 기록을 읽지 못했습니다.' }
-    if ($data.format -cne 'staff-notice-manual/1' -or $data.items -isnot [array]) {
-        Stop-Notice 'manual_invalid' '직접 보낸 기록의 형식을 확인해 주세요.'
-    }
-    return $data.items
+    try {
+        $data = Read-NoticeJson $path
+        if ($data.format -cne 'staff-notice-manual/1' -or $data.items -isnot [array] -or $data.items.Count -eq 0) { throw '형식 불일치' }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($row in $data.items) {
+            $room = Get-NoticeField $row 'room'
+            $type = Get-NoticeField $row 'target_type'
+            if (-not (Test-NoticeInt $row.no 1 99) -or -not (Test-NoticeTarget $row.target) -or
+                $row.sha256 -isnot [string] -or $row.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
+                ($null -ne $room -and ($room -isnot [string] -or [string]::IsNullOrWhiteSpace($room))) -or
+                ($null -ne $type -and ($type -isnot [string] -or $type -cnotin @('room','person','unknown') -or ($room -and $type -cne 'room'))) -or
+                -not $seen.Add("$($row.no):$($row.sha256)")) { throw '항목 불일치' }
+            $null = Get-NoticeManualTime $row.marked_at
+        }
+        return $data.items
+    } catch { Stop-Notice 'manual_invalid' '직접 보낸 기록이 손상됐거나 형식이 맞지 않습니다. 관리자에게 확인해 주세요.' }
 }
 
 function Get-NoticeCheck {
@@ -1013,13 +1024,26 @@ function Get-NoticeDraftDirectories {
     }
 }
 
-function Get-NoticeManualRoom {
-    param($Entry, $Settings)
-    if ($null -ne $Entry.PSObject.Properties['room']) { return $Entry.room }
-    # 예전 기록에는 방 이름 대신 알릴 곳만 남아 있다.
-    if ($Entry.target -is [string] -and $Settings.rooms.ContainsKey($Entry.target)) {
-        return $Settings.rooms[$Entry.target].name
+function Get-NoticeManualTime {
+    param($Value)
+    if ($Value -is [datetimeoffset] -or ($Value -is [datetime] -and $Value.Kind -ne [DateTimeKind]::Unspecified)) {
+        return [datetimeoffset]$Value
     }
+    $time = [datetimeoffset]::MinValue
+    if ($Value -isnot [string] -or $Value -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?(?:Z|[+-][0-9]{2}:[0-9]{2})\z' -or
+        -not [datetimeoffset]::TryParse($Value, $script:NoticeInvariant, [Globalization.DateTimeStyles]::None, [ref]$time)) {
+        throw '기록 시각 불일치'
+    }
+    return $time
+}
+
+# 카톡 관문의 Get-KakaoNoticeManualProof와 같은 순서와 형식으로 기록 내용을 묶는다.
+function Get-NoticeManualProof {
+    param([string]$Directory, $Row)
+    $parts = @([string]$Row.no, $Row.target, [string]$Row.room, $Row.sha256,
+        (Get-NoticeManualTime $Row.marked_at).UtcDateTime.ToString('o', $script:NoticeInvariant), [string]$Row.target_type)
+    $framed = foreach ($part in $parts) { "$($part.Length):$part" }
+    "$Directory/$($Row.no):$(Get-NoticeTextHash ($framed -join ''))"
 }
 
 function New-NoticeList {
@@ -1031,11 +1055,10 @@ function New-NoticeList {
     $manualTexts = New-NoticeMap
     foreach ($directory in (Get-NoticeDraftDirectories)) {
         foreach ($entry in (Read-NoticeManual $directory)) {
-            $room = Get-NoticeManualRoom $entry $result.settings
-            if (-not $room) { continue }
-            $key = "$($entry.sha256):$room"
-            if (-not $manualTexts.ContainsKey($key)) { $manualTexts[$key] = [Collections.Generic.List[string]]::new() }
-            $manualTexts[$key].Add("$directory/$($entry.no)")
+            if ($entry.target_type -ceq 'person') { continue }
+            $key = $entry.sha256
+            if (-not $manualTexts.ContainsKey($key)) { $manualTexts[$key] = [Collections.Generic.List[object]]::new() }
+            $manualTexts[$key].Add(@{ room = $entry.room; proof = Get-NoticeManualProof $directory $entry })
         }
     }
     $rooms = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -1044,8 +1067,13 @@ function New-NoticeList {
         $item = $byNumber[$number]
         if ($item.blocked) { Stop-Notice 'item_blocked' "$number 번 글에 고칠 곳이 있습니다. 다시 점검해 주세요." }
         if ($item.target_status -cne 'room_ready') { Stop-Notice 'item_not_sendable' "$number 번 글은 복사해 직접 전달해 주세요." }
-        $manualKey = "$($item.sha256):$($item.room)"
-        $manualMatches = @(if ($manualTexts.ContainsKey($manualKey)) { $manualTexts[$manualKey].ToArray() })
+        $manualMatches = @(if ($manualTexts.ContainsKey($item.sha256)) {
+            $manualTexts[$item.sha256] | Where-Object { -not $_.room -or [string]::Equals($_.room, $item.room, [StringComparison]::Ordinal) }
+        })
+        $unknown = @($manualMatches | Where-Object { -not $_.room }).Count -gt 0
+        if ($number -notin $resends -and $unknown) {
+            Stop-Notice 'manual_target_unverified' "$number 번 글과 같은 내용을 직접 보낸 기록에 방 이름이 없습니다. 카톡에서 보낸 방을 확인하고 다시 보낼지 정해 주세요."
+        }
         if ($number -notin $resends -and $manualMatches.Count -gt 0) {
             Stop-Notice 'manual_resend_required' "$number 번 글과 같은 내용이 이 방에 직접 보낸 기록에 있습니다. 다시 보낼지 확인해 주세요."
         }
@@ -1059,7 +1087,7 @@ function New-NoticeList {
         [ordered]@{
             order = $order; no = $number; target = $item.target; room = $item.room; file = $item.file
             file_sha256 = $snapshot.file_sha256; text = $snapshot.text; text_sha256 = $item.sha256
-            resend = ($number -in $resends); manual_matches = $manualMatches; display = $display
+            resend = ($number -in $resends); manual_matches = @($manualMatches | ForEach-Object { $_.proof }); display = $display
         }
     })
     if ($rooms.Count -gt $result.settings.max_rooms) { Stop-Notice 'list_too_many_rooms' "한 번에 $($result.settings.max_rooms)개 방까지 골라 주세요." }
@@ -1129,7 +1157,7 @@ function New-NoticeReview {
         }
     } catch {
         $code = $_.Exception.Data['notice_code']
-        if ($code -cnotin @('review_no_rooms','item_missing','item_blocked','item_not_sendable','manual_resend_required',
+        if ($code -cnotin @('review_no_rooms','item_missing','item_blocked','item_not_sendable','manual_resend_required','manual_target_unverified',
                 'list_duplicate_room','list_too_many_rooms','draft_basis_changed')) { throw }
         Write-NoticeCheck $Result
         $review.list_error = $code
@@ -1161,9 +1189,12 @@ function Add-NoticeManualMark {
             try { $hash = Get-NoticeTextHash (Get-NoticeSendText (Read-NoticeText $source)) }
             catch [Text.DecoderFallbackException] { Stop-Notice 'draft_invalid' "$number 번 초안의 글자를 읽지 못했습니다." }
             if (@($existing | Where-Object { $_.no -eq $number -and [string]::Equals($_.sha256, $hash, [StringComparison]::Ordinal) }).Count -eq 0) {
-                $type = if ($targets.ContainsKey($item.target)) { $targets[$item.target].type }
+                $type = if ($targets.ContainsKey($item.target)) { $targets[$item.target].type } else { 'unknown' }
                 $state = Get-NoticeTargetState $type $item.target $settings
-                [ordered]@{ no = $number; target = $item.target; room = $state.room; sha256 = $hash; marked_at = [datetimeoffset]::Now.ToString('o') }
+                [ordered]@{
+                    no = $number; target = $item.target; room = $state.room; target_type = $type
+                    sha256 = $hash; marked_at = [datetimeoffset]::Now.ToString('o')
+                }
             }
         })
         if ($marked.Count -gt 0) {

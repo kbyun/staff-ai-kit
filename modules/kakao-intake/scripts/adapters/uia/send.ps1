@@ -88,6 +88,22 @@ function Send-KakaoUiaMessage {
         if ($isNotice) {
             $reason = Get-KakaoNoticePreinvokeBlock $permit
             if ($reason) { $receipt.evidence = $reason; return $receipt }
+            # 파일·정책 검사 동안 창이나 인원이 바뀔 수 있다. 방을 새로 찾고 그 창의 버튼만 쓴다.
+            $same = Get-KakaoUiaRoom $Room
+            if ($same.handle -ne $target.handle -or -not [string]::Equals($same.room, $Room, [StringComparison]::Ordinal)) { return $receipt }
+            if ($same.members -ne $ExpectMembers) {
+                $receipt.evidence = 'members_changed'
+                $receipt.room = $same.room
+                $receipt.members = $same.members
+                return $receipt
+            }
+            $currentEdit = @(Get-KakaoUiaInput $same)
+            if ($currentEdit.Count -ne 1) { return $receipt }
+            $button = Get-KakaoUiaSendButton $same
+            if ($null -eq $button) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
+            if (-not $button.Current.IsEnabled) { $receipt.evidence = 'send_button_disabled'; return $receipt }
+            $invoke = Get-KakaoUiaSendPattern $button
+            if ($null -eq $invoke) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
         }
         # 바로 앞에서 입력과 활성을 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
         $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")

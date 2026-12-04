@@ -434,6 +434,35 @@ $tests = [ordered]@{
         [IO.File]::Delete((Join-Path $root '내설정/연쇄순서.md'))
         $null = Invoke-NoticeTest $arg 2 'chain_missing'
     }
+    ActiveChainTables = {
+        $path = '기관설정/연쇄순서.md'
+        $args = @{ Action = 'targets'; Work = $workName; Change = '분반 변동' }
+        $backtick = [string][char]96
+        $examples = @(
+            "<!--`n$($chainText)`n-->",
+            (($chainText -split '\r?\n' | ForEach-Object { "<!-- $_ -->" }) -join "`n"),
+            (($chainText -split '\r?\n' | ForEach-Object { "    $_" }) -join "`n"),
+            (($chainText -split '\r?\n' | ForEach-Object { "`t$_" }) -join "`n"),
+            (($chainText -split '\r?\n' | ForEach-Object { "> $_" }) -join "`n"),
+            (@(('   ' + ($backtick * 4) + 'markdown'), ($backtick * 3), $chainText, ($backtick * 5)) -join "`n"),
+            (@('~~~markdown', '<!--', '~~~~ 글', $chainText, '~~~~') -join "`n"),
+            ("<!--`n--> " + ($chainText -replace '\r?\n', "`n    ")),
+            $chainText.Replace('## 업무:', '#<!-- 합성 --># 업무:')
+        )
+        for ($i = 0; $i -lt $examples.Count; $i++) {
+            $script:testName = "ActiveChainTables $i"
+            $example = $examples[$i]
+            New-FixtureFile $path $example
+            $null = Invoke-NoticeTest $args 2 'work_missing'
+            New-FixtureFile $path ($example + "`n`n" + $chainText.Replace('조장방 | 바뀌면', '조장방<!-- 합성 | 보이지 않는 칸 --> | 바뀌면'))
+            Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '예시 뒤 실제 본문 표의 역할과 순서'
+        }
+        $body = $chainText -replace '(?m)^## 업무:.*\n', ''
+        New-FixtureFile $path ("## 업무: $workName" + "`n~~~text`n" + $body)
+        $null = Invoke-NoticeTest $args 2 'table_missing'
+        New-FixtureFile $path ($chainText.Replace('| 일정 | 방 | 강사방 | 바뀌면 | 상담 내용 |', '<!-- | 예시 | 방 | 가짜 방 | 예시 | 예시 | -->'))
+        Assert-NoticeEqual ((Invoke-NoticeTest @{ Action = 'targets'; Work = $workName } 2 'target_unknown').ok) $false '주석 속 표 행은 근거가 되지 않음'
+    }
     N16 = {
         New-FixtureJson '지식/공지/시험_변경.json' @{ values = @{ 차수 = '4차' } }
         $result = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '분반 변동'; Session = $sessionId; Values = '지식/공지/시험_변경.json' } 1

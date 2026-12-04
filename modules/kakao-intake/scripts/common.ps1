@@ -364,7 +364,31 @@ function Get-KakaoFileHash {
     finally { $stream.Dispose(); $sha.Dispose() }
 }
 
+function Get-KakaoZoneRulesHash {
+    param([TimeZoneInfo]$Zone)
+    $properties = [Reflection.BindingFlags]'Instance, Public, NonPublic'
+    $baseDelta = [TimeZoneInfo+AdjustmentRule].GetProperty('BaseUtcOffsetDelta', $properties)
+    $noTransitions = [TimeZoneInfo+AdjustmentRule].GetProperty('NoDaylightTransitions', $properties)
+    $rules = foreach ($rule in $Zone.GetAdjustmentRules()) {
+        # Windows PowerShell 5.1의 .NET Framework에서는 기준 오프셋 변화량이 내부 속성이다.
+        $delta = $baseDelta.GetValue($rule).Ticks
+        $withoutTransitions = $null -ne $noTransitions -and $noTransitions.GetValue($rule)
+        $transitions = foreach ($point in @($rule.DaylightTransitionStart, $rule.DaylightTransitionEnd)) {
+            [string]::Format($script:KakaoCulture, '{0},{1},{2},{3},{4},{5}', [object[]]@(
+                [int]$point.IsFixedDateRule, $point.Month, $point.Day, $point.Week, [int]$point.DayOfWeek, $point.TimeOfDay.Ticks
+            ))
+        }
+        [string]::Format($script:KakaoCulture, '{0},{1},{2},{3},{4},{5},{6},{7},{8}', [object[]]@(
+            $rule.DateStart.Ticks, [int]$rule.DateStart.Kind, $rule.DateEnd.Ticks, [int]$rule.DateEnd.Kind,
+            $delta, $rule.DaylightDelta.Ticks, [int]$withoutTransitions, $transitions[0], $transitions[1]
+        ))
+    }
+    $base = [string]::Format($script:KakaoCulture, '{0},{1}', $Zone.BaseUtcOffset.Ticks, [int]$Zone.SupportsDaylightSavingTime)
+    Get-KakaoHash '' '' '' "$base;$($rules -join ';')"
+}
+
 function Get-KakaoClock {
+    param([switch]$IncludeLegacyZoneRules)
     $boot = $null
     $ticks = [Diagnostics.Stopwatch]::GetTimestamp()
     $frequency = [Diagnostics.Stopwatch]::Frequency
@@ -393,23 +417,38 @@ public static class StaffKakaoUptime {
     if ([string]::IsNullOrWhiteSpace($boot)) { throw '컴퓨터의 시작 시각을 확인할 수 없습니다.' }
     [TimeZoneInfo]::ClearCachedData()
     $zone = [TimeZoneInfo]::Local
-    [pscustomobject]@{
+    $clock = [pscustomobject]@{
         time_zone = $zone.Id
-        time_zone_rules = Get-KakaoHash '' '' '' ($zone.ToSerializedString())
+        time_zone_rules = Get-KakaoZoneRulesHash $zone
+        time_zone_rules_version = 'adjustments-v1'
         utc = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
         ticks = $ticks
         frequency = $frequency
         counter = $counter
         boot = $boot
     }
+    if ($IncludeLegacyZoneRules) {
+        $clock | Add-Member -NotePropertyName legacy_zone_rules -NotePropertyValue (Get-KakaoHash '' '' '' ($zone.ToSerializedString()))
+    }
+    return $clock
 }
 
 function Test-KakaoClockChange {
     param($Previous, $Current)
     $previousZone = Get-KakaoField $Previous 'time_zone'
     $previousRules = Get-KakaoField $Previous 'time_zone_rules'
-    if (($null -ne $previousZone -and -not [string]::Equals($previousZone, (Get-KakaoField $Current 'time_zone'), [StringComparison]::Ordinal)) -or
-        ($null -ne $previousRules -and -not [string]::Equals($previousRules, (Get-KakaoField $Current 'time_zone_rules'), [StringComparison]::Ordinal))) { return $true }
+    if ($null -ne $previousZone -and -not [string]::Equals($previousZone, (Get-KakaoField $Current 'time_zone'), [StringComparison]::Ordinal)) { return $true }
+    if ($null -ne $previousRules) {
+        $previousVersion = Get-KakaoField $Previous 'time_zone_rules_version'
+        $currentVersion = Get-KakaoField $Current 'time_zone_rules_version'
+        # 한 방향으로만 이전한다. 옛 지문이 안 맞으면 규칙 변화와 표시 이름 차이를 구별할 수 없다.
+        if ($null -eq $previousVersion -and $currentVersion -ceq 'adjustments-v1') {
+            $currentRules = Get-KakaoField $Current 'legacy_zone_rules'
+        } elseif ($previousVersion -ceq $currentVersion) {
+            $currentRules = Get-KakaoField $Current 'time_zone_rules'
+        } else { return $true }
+        if ($previousRules -cne $currentRules) { return $true }
+    }
     $wall = ((ConvertTo-KakaoTime $Current.utc) - (ConvertTo-KakaoTime $Previous.utc)).TotalSeconds
     if ($wall -lt -120) { return $true }
     # 재부팅이나 이전 버전의 계측 방식 전환만으로 시계 급변이라고 판단하지 않는다.
@@ -479,6 +518,11 @@ function Read-KakaoSendLedger {
         $null = ConvertTo-KakaoTime $state.clock.utc
         $zone = Get-KakaoField $state.clock 'time_zone'
         if ($null -ne $zone -and ($zone -isnot [string] -or [string]::IsNullOrWhiteSpace($zone))) { throw '시간대 표식 형식 불일치' }
+        $rules = Get-KakaoField $state.clock 'time_zone_rules'
+        $rulesVersion = Get-KakaoField $state.clock 'time_zone_rules_version'
+        if (($null -ne $rules -and ($rules -isnot [string] -or $rules -cnotmatch '\A[a-f0-9]{64}\z')) -or
+            ($null -ne $rulesVersion -and ($rulesVersion -isnot [string] -or $rulesVersion -cne 'adjustments-v1' -or
+                $null -eq $zone -or $null -eq $rules))) { throw '시간대 규칙 표식 형식 불일치' }
         $recovery = Get-KakaoField $state 'notice_recovery'
         if ($null -ne $recovery) {
             $null = ConvertTo-KakaoTime $recovery.time
@@ -500,7 +544,10 @@ function Read-KakaoSendHistory {
     $history = Read-KakaoSendLedger $Paths
     if ($history.reason -cne 'ok') { return $history }
     try {
-        $clock = Get-KakaoClock
+        $previous = $history.state.clock
+        $legacy = $null -eq (Get-KakaoField $previous 'time_zone_rules_version') -and
+            $null -ne (Get-KakaoField $previous 'time_zone_rules')
+        $clock = Get-KakaoClock -IncludeLegacyZoneRules:$legacy
         $future = @($history.rows | Where-Object { (ConvertTo-KakaoTime $_.time) -gt (ConvertTo-KakaoTime $clock.utc).AddSeconds(120) })
         if ($history.state.clock_blocked -or $future.Count -gt 0 -or (Test-KakaoClockChange $history.state.clock $clock)) {
             $history.state.clock_blocked = $true
@@ -508,6 +555,7 @@ function Read-KakaoSendHistory {
             return [pscustomobject]@{ reason = 'clock_changed'; state = $history.state; rows = $history.rows }
         }
         # 새 시작 정보와 관측 시각을 보관해 다음 발신도 같은 기준에서 검사한다.
+        if ($legacy) { $clock.PSObject.Properties.Remove('legacy_zone_rules') }
         $history.state.clock = $clock
         Write-KakaoAtomic (Join-Path $Paths.State 'send-initialized.json') (ConvertTo-Json -InputObject $history.state -Depth 6 -Compress)
         return [pscustomobject]@{ reason = 'ok'; state = $history.state; rows = $history.rows; clock = $clock }

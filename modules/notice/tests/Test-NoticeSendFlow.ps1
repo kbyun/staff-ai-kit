@@ -329,20 +329,69 @@ try {
     Write-FlowFile $privacyPath '합성 일정 공지 허용'
     $current = Invoke-Flow $sendScript $checkedPrivacy
 
-    # 직접 보낸 곳은 예전 형식과 다른 초안 묶음에서도 대조한다.
-    $null = Invoke-Flow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '4' }
+    # 같은 글을 다른 방과 사람에게 직접 보냈으면 등록된 조장방의 검토는 가능하다.
+    $reviewText = '합성 새 검토 범위의 안내'
+    foreach ($number in @(2,5)) {
+        $otherItem = $checked.items | Where-Object no -EQ $number
+        $otherFile = "$($draft.dir)/$($otherItem.file)"
+        $otherBytes = [IO.File]::ReadAllBytes((Join-Path $root $otherFile))
+        Write-FlowFile $otherFile $reviewText
+        $mark = Invoke-Flow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = "$number" }
+        if ($number -eq 2) { Assert-Flow ($null -ne $mark.marked[0].room) $true '다른 방은 이름을 기록' }
+        else { Assert-Flow $mark.marked[0].target_type 'person' '사람에게 전달했다고 기록' }
+        [IO.File]::WriteAllBytes((Join-Path $root $otherFile), $otherBytes)
+    }
+    $draftArgs = @{ Action = 'review-list'; Dir = $draftAgain.dir; Items = '4' }
+    $list = Invoke-Flow $draftScript $draftArgs
+    $current = Invoke-Flow $sendScript (Get-FlowCommand $list Check)
+    Assert-Flow $current.result 'ready' '정확히 식별되는 다른 대상의 같은 글은 여기서 허용'
+    $checkedPrivacy = Get-FlowCommand $list Check
+
+    # 이전에 점검한 뒤 방 등록을 빼고 직접 보냄을 기록한다. 방 등록을 돌려도 발신은 막힌다.
+    $settingsBackup = [IO.File]::ReadAllBytes((Join-Path $root $roomSettingsPath))
+    $settings.rooms = @($rooms[1])
+    Write-FlowJson $roomSettingsPath $settings
+    $manual = Invoke-Flow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '4' }
+    Assert-Flow ($null -eq $manual.marked[0].room) $true '미등록 때 방 이름을 추정하지 않음'
+    Assert-Flow $manual.marked[0].target '조장방' '알릴 곳을 원문대로 기록'
+    Assert-Flow $manual.marked[0].target_type 'room' '미등록 방을 사람 전달로 처리하지 않음'
+    [IO.File]::WriteAllBytes((Join-Path $root $roomSettingsPath), $settingsBackup)
+    $noSend = Invoke-Flow $sendScript (Get-FlowCommand $list Send $current.check_id) 1
+    Assert-Flow $noSend.result 'not_started' '이미 점검한 목록도 직접 보냈으면 시작하지 않음'
+    Assert-Flow $noSend.items[0].reason 'manual_target_unverified' '방 등록 복원 뒤 방 이름을 알 수 없는 기록을 표시'
+    Assert-Flow (Invoke-Flow $draftScript $draftArgs 1).list_error 'manual_target_unverified' '새 목록에서도 승인 없는 재발송을 차단'
+    Assert-Flow (Invoke-Flow $sendScript $checkedPrivacy 2).reason 'list_already_used' '발신 시도한 목록은 다시 점검해도 되살아나지 않음'
+
     $manualPath = "$($draft.dir)/직접보냄.json"
-    $legacyManual = Get-Content -LiteralPath (Join-Path $root $manualPath) -Raw -Encoding UTF8 | ConvertFrom-Json
-    $legacyManual.items[0].PSObject.Properties.Remove('room')
+    $manualFile = Join-Path $root $manualPath
+    $legacyManual = Get-Content -LiteralPath $manualFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $legacyRow = $legacyManual.items | Where-Object no -EQ 4
+    $legacyRow.PSObject.Properties.Remove('room')
+    $legacyRow.PSObject.Properties.Remove('target_type')
+    $legacyRow.target = '예전 알릴 곳'
     Write-FlowJson $manualPath $legacyManual
-    $manualCheck = Invoke-Flow $sendScript $checkedPrivacy 1
-    Assert-Flow $manualCheck.items[0].reason 'manual_resend_required' '기존 목록의 재점검에서도 방 필드 없는 직접 보냄을 차단'
-    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $updated Send $current.check_id) 2).reason 'check_superseded' '직접 보냄으로 실패한 재점검도 옛 영수증을 끊음'
+    Assert-Flow (Invoke-Flow $draftScript $draftArgs 1).list_error 'manual_target_unverified' '이름이 바뀌었는지 알 수 없는 옛 직접 보냄도 차단'
     $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
-    Assert-Flow @($legacyHistory.rows | Where-Object status -CEQ 'manual').Count 1 '방 필드 없는 직접 보냄 조회'
-    $resend = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $draftAgain.dir; Items = '4'; Resend = '4' }
+    Assert-Flow @($legacyHistory.rows | Where-Object { $_.status -ceq 'manual' -and $_.no -eq 4 }).Count 1 '방 필드 없는 직접 보냄 조회'
+
+    $resendArgs = $draftArgs + @{ Resend = '4' }
+    $resend = Invoke-Flow $draftScript $resendArgs
     $resendCheck = Invoke-Flow $sendScript (Get-FlowCommand $resend Check)
-    Assert-Flow $resendCheck.result 'ready' '이미 알려진 직접 보냄만 명시적인 재발송 검토로 넘김'
+    Assert-Flow $resendCheck.result 'ready' '모호한 기록을 건너뛰려면 명시적인 재발송 검토가 필요'
+    $manualBackup = [IO.File]::ReadAllBytes($manualFile)
+    $legacyRow.target = '변조된 합성 대상'
+    Write-FlowJson $manualPath $legacyManual
+    $changed = Invoke-Flow $sendScript (Get-FlowCommand $resend Send $resendCheck.check_id) 1
+    Assert-Flow $changed.items[0].reason 'manual_record_changed' '승인한 직접 보냄 항목의 값 변경을 차단'
+    [IO.File]::WriteAllBytes($manualFile, $manualBackup)
+    $resend = Invoke-Flow $draftScript $resendArgs
+    $resendCheck = Invoke-Flow $sendScript (Get-FlowCommand $resend Check)
+    [IO.File]::Delete($manualFile)
+    $missing = Invoke-Flow $sendScript (Get-FlowCommand $resend Send $resendCheck.check_id) 1
+    Assert-Flow $missing.items[0].reason 'manual_record_changed' '승인한 직접 보냄 파일의 유실을 차단'
+    [IO.File]::WriteAllBytes($manualFile, $manualBackup)
+    $resend = Invoke-Flow $draftScript $resendArgs
+    $resendCheck = Invoke-Flow $sendScript (Get-FlowCommand $resend Check)
     $null = Invoke-Flow $draftScript @{ Action = 'mark-sent'; Dir = $draftAgain.dir; Items = '4' }
     $noSend = Invoke-Flow $sendScript (Get-FlowCommand $resend Send $resendCheck.check_id) 1
     Assert-Flow $noSend.result 'not_started' '직접 보냄 기록이 새로 생기면 재발송 승인도 멈춤'
