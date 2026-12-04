@@ -472,8 +472,22 @@ $tests = [ordered]@{
             New-FixtureFile $path ($example + "`n`n" + $chainText.Replace('조장방 | 바뀌면', '조장방<!-- 합성 | 보이지 않는 칸 --> | 바뀌면'))
             Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '예시 뒤 실제 본문 표의 역할과 순서'
         }
+        foreach ($rawBlock in @('<div>예시</div>', '<table></table>', '<hr>')) {
+            New-FixtureFile $path ($rawBlock + "`n" + $chainText)
+            $null = Invoke-NoticeTest $args 2 'work_missing'
+            New-FixtureFile $path ($rawBlock + "`n`n" + $chainText)
+            Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '빈 줄로 분리한 실제 표'
+        }
         New-FixtureFile $path "<div hidden>`n<!-- </div> -->`n`n$chainText`n</div>"
         $null = Invoke-NoticeTest $args 2 'work_missing'
+        foreach ($example in @('<div><p>예시</p></div>', '<samp>예시</samp>', "<div><!-- 예시`n</div> -->`n</div>")) {
+            New-FixtureFile $path ($example + "`n`n" + $chainText)
+            Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '유효한 예시 뒤 실제 표'
+        }
+        foreach ($prefix in @('<div>첫 예시</div><div hidden>', '<div hidden>\<div>예시</div>')) {
+            New-FixtureFile $path ($prefix + "`n`n" + $chainText + "`n</div>")
+            $null = Invoke-NoticeTest $args 2 'work_missing'
+        }
         $body = $chainText -replace '(?m)^## 업무:.*\n', ''
         $changes = [regex]::Match($chainText, '(?s)## 변경 종류별 알릴 곳.*').Value
         Assert-NoticeEqual ($changes.Length -gt 0) $true '시험 자료의 변경 표'

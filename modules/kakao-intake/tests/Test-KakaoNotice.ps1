@@ -81,7 +81,7 @@ function New-TestList {
     Write-TestJson $manifest @{ id = $stamp; items = $items }
     $chain = '기관설정/연쇄순서.md'
     $data = [ordered]@{
-        format = 'staff-notice-list/4'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
+        format = 'staff-notice-list/5'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
         draft_manifest_sha256 = Get-KakaoFileHash $manifest
         created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o')
         basis_files = @(@{ path = $chain; sha256 = Get-KakaoFileHash (Join-Path $Case.Work $chain) }); items = $items

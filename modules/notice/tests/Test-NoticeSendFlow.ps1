@@ -320,7 +320,7 @@ try {
     $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
     Assert-Flow ($history.rows.status -join ',') 'send_unconfirmed,send_unconfirmed' '결과 파일 유실 두 방을 확인 안 됨으로 표시'
     Assert-Flow (($history.rows.no | Sort-Object) -join ',') '2,4' '남은 목록에서 초안 번호 찾기'
-    foreach ($version in 1..3) {
+    foreach ($version in 1..4) {
         $listData.format = "staff-notice-list/$version"
         Write-FlowJson $list.list_path $listData
         $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
