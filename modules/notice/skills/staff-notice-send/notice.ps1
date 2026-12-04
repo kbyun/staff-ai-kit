@@ -1043,8 +1043,8 @@ function Get-NoticeCheck {
             if ($null -ne $sendDay -and $sendDay -lt $today) { Get-NoticeFinding 'send_day_passed' 'alert' '원래 공지를 보낼 날이 지났습니다.' }
             if ($state.status -cne 'room_ready') {
                 $description = switch ($state.status) {
-                    'room_unregistered' { '관리자가 방을 등록하면 카톡으로 보낼 수 있습니다. 지금은 복사해 직접 보내세요.' }
-                    'room_not_allowed' { '이 방에 공지 보내기가 꺼져 있습니다. 복사해 직접 보내세요.' }
+                    'room_unregistered' { '방이 등록되지 않았습니다. 방과 실제 수신 여부, 기관 규칙을 확인해 주세요.' }
+                    'room_not_allowed' { '이 방에 공지 보내기가 꺼져 있습니다. 기관의 발송 범위를 확인해 주세요.' }
                     default { '이 글은 직접 전달용입니다.' }
                 }
                 Get-NoticeFinding 'target_not_sendable' 'alert' $description

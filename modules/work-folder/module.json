@@ -2,7 +2,7 @@
   "id": "work-folder",
   "name": "업무 폴더와 업무 지침",
   "summary": "AI가 일하기 전에 읽는 업무 지침, 내 설정, 업무 지식 폴더를 만듭니다. 모든 묶음의 기본입니다.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "requires": [],
   "needs": ["Claude 앱 Code 화면"],
   "skills": ["staff-knowledge", "staff-start-day"],

@@ -445,7 +445,7 @@ function Get-ReviewResult([string]$Phase, $Record, $Review) {
     return @{
         state = $Phase; candidate = $Record.id; digest = $Record.sha256
         folder = "결과/변경영향/후보/$Case/$($Record.id)"; review = $Review
-        delivery = 'not_sent'; choices = @('1. 이 버전으로 확정한다', '2. 수정하고 다시 확인한다', '취소')
+        delivery = 'not_sent'; choices = @('1. 이대로 확정한다 (Confirm)', '2. 수정하고 다시 확인한다 (Update)', '취소')
     }
 }
 

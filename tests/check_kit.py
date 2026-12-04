@@ -603,6 +603,7 @@ def main():
             label = str(path.relative_to(ROOT))
             run_powershell(
                 pwsh, ["-ExecutionPolicy", "Bypass", "-File", label], errors, f"모듈 시험 {label}",
+                timeout=300 if path.name == "Test-Roster-Change.ps1" else 180,
             )
     elif options.release:
         errors.append("공개 점검은 pwsh가 있어야 PowerShell 구문과 설치·모듈 시험을 실행할 수 있습니다.")
