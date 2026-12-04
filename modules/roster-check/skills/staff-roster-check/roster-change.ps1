@@ -17,7 +17,7 @@ $slug = '\A[a-z][a-z0-9-]{0,31}\z'
 $guidPattern = '\A[a-f0-9]{32}\z'
 $hashPattern = '\A[A-F0-9]{64}\z'
 $idPattern = '\ASIM-[0-9]{4}\z'
-$reviewSchema = 'staff-roster-change/6'
+$reviewSchema = 'staff-roster-change/7'
 $valuePatterns = @{ group = '\A[1-9][0-9]?조\z'; status = '\A(?:참가|대기|취소)\z' }
 $unavailable = @{
     print = '인쇄물·현장 물품은 교체 여부와 수량 확인이 필요합니다.'
@@ -418,7 +418,7 @@ function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$R
     if (Compare-Object $expectedNames $actualNames -CaseSensitive) { Stop-Change 'candidate_changed' }
     if ($review.schema -cne $reviewSchema) {
         $hasUncheckedTargets = $review.routing.state -ceq 'verified' -or $review.routing.targets.Count -gt 0
-        if ($IsPending -and ($review.schema -cnotin @('staff-roster-change/2','staff-roster-change/3','staff-roster-change/4','staff-roster-change/5') -or $hasUncheckedTargets)) {
+        if ($IsPending -and ($review.schema -cnotin @('staff-roster-change/2','staff-roster-change/3','staff-roster-change/4','staff-roster-change/5','staff-roster-change/6') -or $hasUncheckedTargets)) {
             Stop-Change 'review_needs_refresh'
         }
         if ($hasUncheckedTargets) {

@@ -9,11 +9,14 @@ function Get-StaffRoutingMarkdownBody {
     $inline = @('code','samp','kbd','em','strong','span','b','i','u','small','mark','sub','sup','abbr')
     $blocks = 'address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul'
     $blockStart = [regex]('(?i:\A {0,3}</?(?:' + $blocks + ')(?=[ \t]|/?>|\z))')
-    $structure = '\A(?:#{2,3} | {0,3}\|)'
+    $structure = '\A(?:#{2,3}[ \t]| {0,3}\|)'
     $markupPattern = '<!--|<!\[CDATA\[|<\?|<![A-Z]|<(?<closing>/)?(?<name>[A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|\z)'
     $token = [regex]('\\.|(?<!`)(?<ticks>`+)(?!`)' + '|' + $markupPattern)
     $rawToken = [regex]$markupPattern
-    $openingEnd = [regex]'\G(?:[^<>"'']|"[^"]*"|''[^'']*'')*>'
+    $attributes = '(?:[^<>"'']|"[^"]*"|''[^'']*'')*'
+    $openingEnd = [regex]('\G' + $attributes + '>')
+    $inlineContent = '(?i:\G(?:[^<]|<(?<inline>' + ($inline -join '|') + ')(?=[ \t>])' + $attributes +
+        '>|</\k<inline>[ \t]*>(?<-inline>))*(?(inline)(?!))</'
     $closingEnd = [regex]'\G[ \t]*>'
     $tags = [Collections.Generic.Stack[string]]::new()
     $fragmentEnd = $null
@@ -30,12 +33,19 @@ function Get-StaffRoutingMarkdownBody {
             continue
         }
         if ($gap -and !$tags.Count -and !$fragmentEnd) {
-            if ($line -cmatch $blank) { $gap = $false }
-            else { $blocked = $true }
-            $lines.Add('')
-            continue
+            if ($line -cmatch $blank) {
+                $gap = $false
+                $lines.Add('')
+                continue
+            }
+            # A structural line inside the raw block cannot begin a routing section.
+            if ($line -cmatch $structure) {
+                $blocked = $true
+                $lines.Add('')
+                continue
+            }
         }
-        $hidden = $tags.Count -gt 0 -or $null -ne $fragmentEnd
+        $hidden = $gap -or $tags.Count -gt 0 -or $null -ne $fragmentEnd
         if (!$hidden) {
             if ($line -cmatch '\A(?: {0,3}>| {4}| {0,3}\t)') { $lines.Add(''); continue }
             if ($line -cmatch '\A {0,3}(?<mark>`{3,}|~{3,})(?<info>.*)\z') {
@@ -64,7 +74,8 @@ function Get-StaffRoutingMarkdownBody {
                 $null = $tags.Pop()
                 continue
             }
-            $part = if ($tags.Count) { $rawToken.Match($line, $index) } else { $token.Match($line, $index) }
+            # HTML treats Markdown backslashes and backticks as literal text.
+            $part = if ($hidden) { $rawToken.Match($line, $index) } else { $token.Match($line, $index) }
             if (!$part.Success) {
                 if (!$tags.Count) { $null = $body.Append($line.Substring($index)) }
                 break
@@ -104,7 +115,7 @@ function Get-StaffRoutingMarkdownBody {
                 continue
             }
             if (!$closing -and $name -in $inline) {
-                $simpleClose = [regex]::new('\G[^<]*</' + $name + '[ \t]*>', [Text.RegularExpressions.RegexOptions]::IgnoreCase).Match($line, $index)
+                $simpleClose = [regex]::new($inlineContent + $name + '[ \t]*>)').Match($line, $index)
                 if ($simpleClose.Success) {
                     $index = $simpleClose.Index + $simpleClose.Length
                     $null = $body.Append($line, $part.Index, $index - $part.Index)
