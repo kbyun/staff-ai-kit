@@ -4,7 +4,7 @@
 #
 #   Sample  : 지어낸 연습 명단·조장 목록 만들기         -WorkDir
 #   Plan    : 칸 찾기·인원·추천 조 수 (파일 안 씀)       -WorkDir -Round -Roster [-Leaders] [-EventDate]
-#   Draft   : 새 초안 버전                               -WorkDir -Round -Roster [-Leaders] -Groups|-GroupSize [-EventDate]
+#   Draft   : 새 초안 버전 (첫 초안에는 조 수 필요)     -WorkDir -Round -Roster [-Leaders] [-Groups|-GroupSize] [-EventDate]
 #   Revise  : 수정 요청으로 새 버전                      -WorkDir -Round -Version -Digest -Request
 #   Status  : 지금 상태                                  -WorkDir -Round
 #   Confirm : 확정 기록과 알림 초안 후보                 -WorkDir -Round -Version -Digest
@@ -65,7 +65,11 @@ $script:CodeText = @{
     unreadable_file = '파일을 읽지 못했습니다. 형식(xlsx, csv, tsv)과 암호 여부를 확인해 주세요.'
     sheet_not_found = '지정한 시트를 찾지 못했거나 읽을 내용이 없습니다.'
     header_unclear = '첫 줄이 제목(머리글) 줄인지 사람인지 알 수 없습니다. 직원에게 「첫 줄이 제목인가요?」를 물어, 제목이면 칸 지정에 머리글=1, 사람이면 머리글=0 을 더해 다시 해 주세요.'
-    needs_column = '어느 칸이 무엇인지 알아보지 못했습니다. 어느 칸이 이름인지(필요하면 성별·생년월일·과정·센터도) 알려 주세요.'
+    needs_column = '어느 칸이 무엇인지 알아보지 못했습니다. 어느 칸이 이름인지(필요하면 성별·생년월일·과정·센터·분반도) 알려 주세요.'
+    division_blank = '분반이 비어 있는 명단 행을 확인해 주세요. 원본 명단을 고친 뒤 다시 해 주세요.'
+    ambiguous_roster_change = '같은 사람인지 확인할 수 없습니다. 앞 확정과 현재 목록의 행을 확인해 주세요.'
+    roster_change_unassigned = '과정이 확인되지 않은 명단 행이 있습니다. 원본 명단을 고친 뒤 다시 해 주세요.'
+    leader_change_conflict = '조장 목록의 조와 과정 칸이 서로 맞지 않습니다. 조장 목록의 표시된 행을 확인해 주세요.'
     config_invalid = '조배정_기준.json 의 모양이 맞지 않습니다.'
     no_participants = '배정할 참가자가 없습니다.'
     groups_required = '조 수나 조당 인원이 필요합니다. 먼저 Plan 의 추천을 보여 주고 직원에게 확인받으세요.'
@@ -350,15 +354,15 @@ function Test-RoundName([string]$Name) {
 
 # ---------- 기관 설정 ----------
 
-$script:FieldOrder = @('name', 'gender', 'birth', 'birth_year', 'age', 'course', 'center', 'status', 'apart', 'group')
+$script:FieldOrder = @('name', 'gender', 'birth', 'birth_year', 'age', 'course', 'center', 'status', 'apart', 'group', 'division')
 $script:FieldLabel = @{
     name = '이름'; gender = '성별'; birth = '생년월일'; birth_year = '출생연도'; age = '나이'; course = '과정'
-    center = '센터'; status = '상태'; apart = '따로 둘 묶음'; group = '조'
+    center = '센터'; status = '상태'; apart = '따로 둘 묶음'; group = '조'; division = '분반'
 }
 $script:FieldAlias = @{
     '이름' = 'name'; '성명' = 'name'; '성별' = 'gender'; '생년월일' = 'birth'; '생일' = 'birth'; '출생연도' = 'birth_year'
     '나이' = 'age'; '과정' = 'course'; '센터' = 'center'; '소속' = 'center'; '상태' = 'status'
-    '따로둘묶음' = 'apart'; '묶음' = 'apart'; '조' = 'group'
+    '따로둘묶음' = 'apart'; '묶음' = 'apart'; '조' = 'group'; '분반' = 'division'
 }
 
 function Get-DefaultConfig {
@@ -374,6 +378,7 @@ function Get-DefaultConfig {
             status = @('상태', '참가상태', '신청상태', '등록상태')
             apart = @('따로둘묶음', '따로 둘 묶음', '분리묶음', '가족묶음')
             group = @('조', '배정조', '조번호', '담당조')
+            division = @('참가자1: 과정 선택', '과정 선택', '분반')
         }
         courses = @()
         center_groups = [pscustomobject]@{}
@@ -420,6 +425,15 @@ function Read-GroupConfig([string]$Work) {
         source = $source; sha256 = $hash; columns = @{}; courses = (New-Object System.Collections.Generic.List[object])
         center_groups = @{}; center_suffixes = @(); gender = @{}; exclude_status = @(); age_split = 'median'
         age_split_number = 0; default_group_size = 8; routing_work = ''; routing_change = '조 배정 확정'
+    }
+    # 기존 작업의 설정에는 분반 의무가 없습니다. 기관이 켠 의무는 명령행이나 내 설정으로 끌 수 없습니다.
+    $config.require_division = $false
+    if ($loaded -and $loaded.PSObject.Properties['require_division']) {
+        if ($loaded.require_division -isnot [bool]) { Stop-Group 'config_invalid' }
+        $config.require_division = $loaded.require_division
+    }
+    if ($loaded -and $loaded.columns -and $loaded.columns.PSObject.Properties['division']) {
+        Stop-Group 'config_invalid'
     }
     foreach ($field in $script:FieldOrder) {
         $list = $default.columns.$field
@@ -614,6 +628,7 @@ function ConvertFrom-ColumnSpec([string]$Spec) {
         if ($script:FieldAlias.ContainsKey($label)) { $field = $script:FieldAlias[$label] }
         elseif ($script:FieldOrder -ccontains $label) { $field = $label }
         if (-not $field) { Stop-Group 'invalid_arguments' }
+        if ($field -eq 'division' -and $map.Contains($field)) { Stop-Group 'invalid_arguments' }
         $map[$field] = $pair[1].Trim()
     }
     return $map
@@ -785,19 +800,28 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
         $headerCols = $cols
         $dataStart = $headerAt + 1
     }
+    $divisionCandidates = @()
+    if ($Fields -ccontains 'division') { $divisionCandidates = $candidates['division'] }
     $map = [ordered]@{}
     $used = @{}
     foreach ($field in $overrides.Keys) {
         $col = -1
         if ($letterOf.Contains($field)) { $col = $letterOf[$field] }
         else {
-            foreach ($k in $headerCols) { if ((ConvertTo-HeaderKey ([string]$header.Cells[$k])) -ceq $titleOf[$field]) { $col = $k; break } }
+            $hits = @($headerCols | Where-Object { (ConvertTo-HeaderKey ([string]$header.Cells[$_])) -ceq $titleOf[$field] })
+            if ($field -eq 'division' -and $hits.Count -gt 1) {
+                Stop-Group 'needs_column' @{ role = $Role; field = '분반'; columns = @($hits | ForEach-Object { Get-ColumnLetter $_ }) }
+            }
+            if ($hits.Count -gt 0) { $col = $hits[0] }
         }
         if ($col -lt 0) {
             if (-not $headerTrusted) { $outline = Get-ColumnOutline $block; $outline['role'] = $Role; $outline['field'] = $script:FieldLabel[$field]; Stop-Group 'needs_column' $outline }
             Stop-Group 'needs_column' @{ role = $Role; field = $script:FieldLabel[$field]; header_found = $true; headers = (Get-HeaderList $header); header_row = $header.Number }
         }
         if ($used.ContainsKey($col)) { Stop-Group 'invalid_arguments' }
+        if ($field -eq 'division' -and (-not $header -or $headerGuessed -or -not ([string]$header.Cells[$col]).Trim())) {
+            Stop-Group 'needs_column' @{ role = $Role; field = '분반'; column = (Get-ColumnLetter $col) }
+        }
         # 지정한 칸이라도 연락처·주소·메일·상담·메모 같은 칸이면 값을 읽지 않고 멈춥니다.
         # 생년월일·나이 칸은 생년월일·출생연도·나이로 지정할 때만 씁니다.
         if ($header) {
@@ -809,17 +833,49 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
             if (-not $isBirthField -and (Test-BirthHeader $title)) {
                 Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $col) }
             }
+            if ($field -ne 'division' -and -not $overrides.Contains('division') -and $divisionCandidates -ccontains $title) {
+                Stop-Group 'invalid_arguments' @{ role = $Role; field = '분반'; column = (Get-ColumnLetter $col) }
+            }
+            if ($field -eq 'division' -and $title) {
+                foreach ($other in $candidates.Keys) {
+                    if ($other -ne 'division' -and $candidates[$other] -ccontains $title) {
+                        Stop-Group 'invalid_arguments' @{ role = $Role; field = '분반'; column = (Get-ColumnLetter $col) }
+                    }
+                }
+            }
         }
         $map[$field] = $col
         $used[$col] = $true
     }
+    if ($Fields -ccontains 'division' -and -not $map.Contains('division')) {
+        $hits = @($headerCols | Where-Object {
+            $divisionCandidates -ccontains (ConvertTo-HeaderKey ([string]$header.Cells[$_]))
+        })
+        if ($hits.Count -gt 1 -or ($hits.Count -eq 0 -and $Config.require_division)) {
+            $choices = $hits
+            if ($choices.Count -eq 0) { $choices = $headerCols }
+            Stop-Group 'needs_column' @{ role = $Role; field = '분반'; header_found = (-not $headerless)
+                columns = @($choices | ForEach-Object { Get-ColumnLetter $_ }) }
+        }
+        if ($hits.Count -eq 1) {
+            $col = $hits[0]
+            $title = ConvertTo-HeaderKey ([string]$header.Cells[$col])
+            foreach ($field in $Fields) {
+                if ($field -ne 'division' -and $candidates[$field] -ccontains $title) {
+                    Stop-Group 'invalid_arguments' @{ role = $Role; field = '분반'; column = (Get-ColumnLetter $col) }
+                }
+            }
+            $map['division'] = $col
+            $used[$col] = $true
+        }
+    }
     foreach ($pass in @('exact', 'contains')) {
         foreach ($field in $Fields) {
-            if ($map.Contains($field)) { continue }
+            if ($field -eq 'division' -or $map.Contains($field)) { continue }
             foreach ($k in $headerCols) {
                 if ($used.ContainsKey($k)) { continue }
                 $title = ConvertTo-HeaderKey ([string]$header.Cells[$k])
-                if (-not $title) { continue }
+                if (-not $title -or $divisionCandidates -ccontains $title) { continue }
                 $hit = $false
                 if ($pass -eq 'exact') {
                     $hit = $candidates[$field] -ccontains $title
@@ -945,7 +1001,7 @@ function Get-OrdinalSorted($Items) {
 function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $ApartLines) {
     $model = @{
         Config = $Config; Courses = (New-Object System.Collections.Generic.List[string]); People = (New-Object System.Collections.Generic.List[object])
-        Leaders = (New-Object System.Collections.Generic.List[object]); Unassigned = (New-Object System.Collections.Generic.List[object])
+        Leaders = (New-Object System.Collections.Generic.List[object]); Unassigned = (New-Object System.Collections.Generic.List[object]); UnassignedDivision = @{}
         NeedsCheck = (New-Object System.Collections.Generic.List[object]); Excluded = [ordered]@{}; ExcludedCount = 0
         KeyIds = @{}; KeyInfo = (New-Object System.Collections.Generic.List[object]); Groups = (New-Object System.Collections.Generic.List[object])
         Assign = $null; LeaderGroup = $null; AgeRule = ''; HasLeaderList = ($null -ne $LeaderTable)
@@ -968,6 +1024,24 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
             }
         }
         $active.Add(@{ record = $record; name = $name; key = $nameKey })
+    }
+    if ($RosterTable.mapped -ccontains 'division') {
+        $blankRows = New-Object System.Collections.Generic.List[int]
+        $sensitiveRows = New-Object System.Collections.Generic.List[int]
+        $column = $RosterTable.columns['분반'].column
+        foreach ($item in $active) {
+            $value = ([string]$item.record['division']).Trim()
+            if (-not $value) { $blankRows.Add([int]$item.record['row']); continue }
+            if ((Test-ValueLike $value) -or $value -match '\A[=+@-]|[\x00-\x1F]|(?:19|20)\d{2}|\d\s*년생|\A\d{1,2}[/.]\d{1,2}[/.]\d{2,4}\z') {
+                $sensitiveRows.Add([int]$item.record['row'])
+            }
+        }
+        if ($sensitiveRows.Count -gt 0) {
+            Stop-Group 'sensitive_column' @{ role = '명단'; field = '분반'; column = $column; rows = $sensitiveRows.ToArray(); count = $sensitiveRows.Count }
+        }
+        if ($blankRows.Count -gt 0) {
+            Stop-Group 'division_blank' @{ field = '분반'; column = $column; rows = $blankRows.ToArray(); count = $blankRows.Count }
+        }
     }
     # 과정 목록
     if ($Config.courses.Count -gt 0) { foreach ($course in $Config.courses) { $model.Courses.Add($course.name) } }
@@ -993,7 +1067,7 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
         if ($nameCount[$item.key] -gt 1) { $display = '{0}({1}행)' -f $item.name, $row }
         $person = @{
             Name = $item.name; Key = $item.key; Display = $display; Row = $row; Course = -1; Gender = 2; GenderText = '모름'
-            AgeGroup = 2; Age = -1; Center = -1; CenterText = ''; CenterKey = ''; Apart = (New-Object System.Collections.Generic.List[int]); Canon = ''
+            Division = ([string]$record['division']).Trim(); AgeGroup = 2; Age = -1; Center = -1; CenterText = ''; CenterKey = ''; Apart = (New-Object System.Collections.Generic.List[int]); Canon = ''
         }
         # 과정
         if ($Config.courses.Count -gt 0 -or $RosterTable.mapped -ccontains 'course') {
@@ -1002,6 +1076,7 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
             $course = Get-CourseIndex $courseValue $Config $courseNames
             if ($course.index -lt 0) {
                 $model.Unassigned.Add([ordered]@{ name = $item.name; row = $row; reason = $course.problem })
+                $model.UnassignedDivision[$row] = $person.Division
                 continue
             }
             $person.Course = $course.index
@@ -1907,7 +1982,7 @@ function Get-LeaderFitScore($Model, $Leader, [int]$Course, $KeyCounts, $KeyGroup
 # 조장 첫 배치: 조가 정해진 조장 → 그 과정 조장 → 과정 칸 없는 조장. 조마다 후보 중에서 그 과정 참가자와 묶음이
 # 덜 겹치는 조장(겹침 하한이 덜 늘고, 같은 묶음 참가자가 적은 조장)을 먼저 둡니다. 같으면 조장 순서(이름 값의 서수 순서).
 # 남는 조장은 이렇게 고르고 남은 사람입니다. 그 뒤 과정 사이·남는 조장과의 맞바꾸기는 Invoke-LeaderRefinement 가 다듬습니다.
-function Set-LeaderPlacement($Model) {
+function Set-LeaderPlacement($Model, $Preferred = $null) {
     $placement = New-Object int[] $Model.Leaders.Count
     $hasLeader = @{}
     $keyCounts = Get-CourseKeyCounts $Model
@@ -1923,6 +1998,7 @@ function Set-LeaderPlacement($Model) {
                 $placement[$l] = $leader.Fixed
                 $fixedCourse = $Model.Groups[$at].Course
                 if ($leader.Course -ge 0 -and $leader.Course -ne $fixedCourse) {
+                    if ($null -ne $Preferred) { Stop-Group 'leader_change_conflict' @{ rows = @($leader.Row); group = $leader.Fixed } }
                     # 조장 목록의 조 칸과 과정 칸이 서로 맞지 않음(입력 모순). 조 칸대로 두고 직원에게 어느 쪽이 맞는지 묻습니다.
                     $Model.NeedsCheck.Add([ordered]@{ name = $leader.Display; row = $leader.Row; what = '조장 조·과정 확인 필요'
                         reason = ('조장 목록의 조 칸은 {0}조({1} 과정), 과정 칸은 {2}. 조 칸대로 두었음' -f $leader.Fixed, $Model.Courses[$fixedCourse], $Model.Courses[$leader.Course]) })
@@ -1936,6 +2012,22 @@ function Set-LeaderPlacement($Model) {
             else {
                 $Model.NeedsCheck.Add([ordered]@{ name = $leader.Display; row = $leader.Row; what = '조장 조 번호 확인 필요'; reason = ('{0}조가 이번 배정에 없음' -f $leader.Fixed) })
                 $leader.Fixed = 0
+            }
+        }
+    }
+    if ($Preferred) {
+        for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
+            if ($placement[$l] -ne 0 -or -not $Preferred.ContainsKey($l)) { continue }
+            $no = $Preferred[$l]
+            if ($no -le 0 -or $hasLeader.ContainsKey($no)) { continue }
+            $at = Get-GroupIndexByNo $Model $no
+            if ($at -lt 0 -or -not (Test-LeaderFitsGroup $Model.Leaders[$l] $Model.Groups[$at])) { continue }
+            $course = $Model.Groups[$at].Course
+            $placement[$l] = $no
+            $hasLeader[$no] = $true
+            foreach ($k in (Get-PersonKeys $Model.Leaders[$l])) {
+                if (-not $keyGroups[$course].ContainsKey($k)) { $keyGroups[$course][$k] = 0 }
+                $keyGroups[$course][$k]++
             }
         }
     }
@@ -2876,6 +2968,9 @@ function Get-CourseRange($Model, [int]$Course) {
     $nos = @($Model.Groups | Where-Object { $_.Course -eq $Course } | ForEach-Object { $_.No })
     if ($nos.Count -eq 0) { return '' }
     if ($nos.Count -eq 1) { return ('{0}조' -f $nos[0]) }
+    if ($nos[-1] - $nos[0] + 1 -ne $nos.Count) {
+        return (($nos | ForEach-Object { '{0}조' -f $_ }) -join ', ')
+    }
     return ('{0}~{1}조' -f $nos[0], $nos[-1])
 }
 
@@ -3357,13 +3452,13 @@ function Get-GroupRows($Model) {
             if ($leader.Course -ge 0) { $courseText = $Model.Courses[$leader.Course] }
             $genderText = $leader.GenderText
             if (-not $genderText) { $genderText = '' }
-            $list.Add(@([string]$group.No, '조장', $leader.Name, $courseText, $genderText, '', $leader.CenterText, ('조장 {0}' -f $leader.Row)))
+            $list.Add(@([string]$group.No, '조장', $leader.Name, $courseText, $genderText, '', $leader.CenterText, ('조장 {0}' -f $leader.Row), ''))
         }
         for ($p = 0; $p -lt $Model.People.Count; $p++) {
             if ($Model.Assign[$p] -ne $group.No) { continue }
             $person = $Model.People[$p]
             $ageText = @('연령1', '연령2', '모름')[$person.AgeGroup]
-            $list.Add(@([string]$group.No, '참가자', $person.Name, $Model.Courses[$person.Course], $person.GenderText, $ageText, $person.CenterText, [string]$person.Row))
+            $list.Add(@([string]$group.No, '참가자', $person.Name, $Model.Courses[$person.Course], $person.GenderText, $ageText, $person.CenterText, [string]$person.Row, $person.Division))
         }
     }
     for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
@@ -3371,10 +3466,10 @@ function Get-GroupRows($Model) {
         $leader = $Model.Leaders[$l]
         $courseText = ''
         if ($leader.Course -ge 0) { $courseText = $Model.Courses[$leader.Course] }
-        $list.Add(@('남는 조장', '조장', $leader.Name, $courseText, $leader.GenderText, '', $leader.CenterText, ('조장 {0}' -f $leader.Row)))
+        $list.Add(@('남는 조장', '조장', $leader.Name, $courseText, $leader.GenderText, '', $leader.CenterText, ('조장 {0}' -f $leader.Row), ''))
     }
     foreach ($item in $Model.Unassigned) {
-        $list.Add(@('배정 못 함', '참가자', $item.name, '', '', '', '', [string]$item.row))
+        $list.Add(@('배정 못 함', '참가자', $item.name, '', '', '', '', [string]$item.row, $Model.UnassignedDivision[[int]$item.row]))
     }
     return , $list
 }
@@ -3440,6 +3535,17 @@ function Get-DraftMarkdown($Model, $Summary, $Check, [string]$RoundName, [string
         $lines.Add('| 조 | 기준 | 무엇이 | 왜 | 분류 |')
         $lines.Add('|---|---|---|---|---|')
         foreach ($row in $rows) { $lines.Add(('| {0} | {1} | {2} | {3} | {4} |' -f $row.group, $row.criterion, $row.what.Replace('|', '/'), $row.why.Replace('|', '/'), $row.kind_text)) }
+    }
+    if ($Info.roster_change) {
+        $change = $Info.roster_change
+        $lines.Add('')
+        $lines.Add(('앞 확정 {0}과 비교해 조 이동 {1}명, 추가 {2}명, 제외 {3}명, 분반 변경 {4}명입니다.' -f
+            $change.previous_version, $change.moved, $change.added, $change.removed, $change.division_changed))
+        foreach ($item in $change.moved_rows) { $lines.Add(('- 명단 {0}행 {1}조 → {2}조' -f $item.row, $item.from, $item.to)) }
+        if ($change.added) { $lines.Add(('- 추가한 현재 명단 행 {0}' -f ($change.added_rows -join ', '))) }
+        if ($change.removed) { $lines.Add(('- 제외한 앞 명단 행 {0}' -f ($change.removed_previous_rows -join ', '))) }
+        if ($change.division_changed) { $lines.Add(('- 분반이 달라진 현재 명단 행 {0}' -f ($change.division_changed_rows -join ', '))) }
+        $lines.Add(('조장 이동 {0}명, 추가 {1}명, 제외 {2}명입니다.' -f $change.leader_moved, $change.leader_added, $change.leader_removed))
     }
     if ($Changes) {
         $lines.Add('')
@@ -3517,13 +3623,35 @@ function Open-RoundState([string]$Work, [string]$RoundName, [bool]$Create) {
     [Array]::Sort([Array]$eventNames, [Array]$eventArray, [Collections.IComparer][StringComparer]::Ordinal)
     $events = $eventArray
     $state = $null
-    if ($events.Count -gt 0) {
-        $latest = $events[-1]
-        if ($latest.Name -cne ('{0:D8}.json' -f $events.Count)) { Stop-Group 'history_invalid' }
-        $state = (Read-JsonFile $latest.FullName 'history_invalid').value
-        if ($state.phase -cnotin @('pending', 'confirmed', 'cancelled', 'invalidated')) { Stop-Group 'history_invalid' }
+    $confirmed = New-Object System.Collections.Generic.List[object]
+    $versions = @{}
+    for ($i = 0; $i -lt $events.Count; $i++) {
+        if ($events[$i].Name -cne ('{0:D8}.json' -f ($i + 1))) { Stop-Group 'history_invalid' }
+        $prior = $state
+        $state = (Read-JsonFile $events[$i].FullName 'history_invalid').value
+        if ($state.phase -cnotin @('pending', 'confirmed', 'cancelled', 'invalidated') -or
+            $state.version -cnotmatch '\Av[0-9]{3}\z' -or $state.digest -cnotmatch '\A[A-F0-9]{64}\z') { Stop-Group 'history_invalid' }
+        if ($state.phase -ceq 'pending') {
+            if ($versions.ContainsKey($state.version) -or ($prior -and $script:Ord.Compare($state.version, $prior.version) -le 0)) {
+                Stop-Group 'history_invalid'
+            }
+            $versions[$state.version] = $state.digest
+        }
+        elseif (-not $prior -or $prior.phase -cne 'pending' -or $state.version -cne $prior.version -or $state.digest -cne $prior.digest) {
+            Stop-Group 'history_invalid'
+        }
+        if ($state.phase -ceq 'confirmed') {
+            if ($state.confirmed.version -cne $state.version -or $state.confirmed.digest -cne $state.digest) { Stop-Group 'history_invalid' }
+            $confirmed.Add($state)
+        }
+        elseif ($confirmed.Count -gt 0) {
+            $anchor = $confirmed[$confirmed.Count - 1].confirmed
+            if ($state.confirmed.version -cne $anchor.version -or $state.confirmed.digest -cne $anchor.digest -or
+                $state.confirmed.receipt_sha256 -cne $anchor.receipt_sha256) { Stop-Group 'history_invalid' }
+        }
+        elseif ($state.confirmed) { Stop-Group 'history_invalid' }
     }
-    return @{ dir = $dir; count = $events.Count; state = $state }
+    return @{ dir = $dir; count = $events.Count; state = $state; confirmed_history = $confirmed; versions = $versions }
 }
 
 function Write-RoundEvent($State, [string]$Phase, $Record) {
@@ -3561,6 +3689,7 @@ function Read-ApartFile([string]$Work, [string]$RoundName) {
     if (-not (Get-SafeItem $path $false $true)) { return @{ lines = $null; stamp = $null } }
     $file = Read-LocalBytes $path 'missing_path' 1048576
     $text = Read-TextFile $path
+    if ((Get-FileStamp $path).sha256 -cne $file.hash) { Stop-Group 'source_changed_during_run' }
     return @{ lines = ($text -split "\r\n|\n|\r"); stamp = [ordered]@{ sha256 = $file.hash; size = $file.size } }
 }
 
@@ -3569,7 +3698,7 @@ function Get-Inputs([string]$Work, [string]$RoundName, $Paths, [string]$EventTex
     $event = Get-EventDate $EventText
     if (-not $Paths.roster) { Stop-Group 'invalid_arguments' }
     $rosterPath = Assert-InputPath $Paths.roster
-    $rosterTable = Read-SourceTable $rosterPath $Paths.roster_sheet $Paths.columns '명단' $config @('name', 'gender', 'birth', 'birth_year', 'age', 'course', 'center', 'status', 'apart')
+    $rosterTable = Read-SourceTable $rosterPath $Paths.roster_sheet $Paths.columns '명단' $config @('name', 'gender', 'birth', 'birth_year', 'age', 'course', 'center', 'status', 'apart', 'division')
     $leaderTable = $null
     $leaderPath = ''
     if ($Paths.leaders) {
@@ -3584,7 +3713,7 @@ function Get-Inputs([string]$Work, [string]$RoundName, $Paths, [string]$EventTex
     }
 }
 
-function Assert-SourcesUnchanged($Inputs) {
+function Assert-SourcesUnchanged($Inputs, [string]$Work, [string]$RoundName) {
     $after = Get-FileStamp $Inputs.roster_path
     if ($after.sha256 -cne $Inputs.roster.stamp.sha256) { Stop-Group 'source_changed_during_run' }
     $result = [ordered]@{ roster = $after; leaders = $null }
@@ -3593,6 +3722,10 @@ function Assert-SourcesUnchanged($Inputs) {
         if ($leaderAfter.sha256 -cne $Inputs.leaders.stamp.sha256) { Stop-Group 'source_changed_during_run' }
         $result.leaders = $leaderAfter
     }
+    $configAfter = Read-GroupConfig $Work
+    $apartAfter = Read-ApartFile $Work $RoundName
+    if ($configAfter.source -cne $Inputs.config.source -or $configAfter.sha256 -cne $Inputs.config.sha256 -or
+        $apartAfter.stamp.sha256 -cne $Inputs.apart.stamp.sha256) { Stop-Group 'source_changed_during_run' }
     return $result
 }
 
@@ -3685,6 +3818,205 @@ function Get-NextVersionName([string]$RoundDir) {
     }
     if ($max -ge 999) { Stop-Group 'history_invalid' }
     return ('v{0:D3}' -f ($max + 1))
+}
+
+# 확정 조편성표와 지금 명단의 네 칸을 비교합니다. 행 번호는 각 버전에서 위치를 알릴 때만 씁니다.
+function Get-RosterIdentity([string]$Name, [string]$Center, [string]$Course, [string]$Gender) {
+    return ConvertTo-StableJson @($Name, $Center, $Course, $Gender)
+}
+
+function Join-ConfirmedPeople($Before, $After, [string]$Role) {
+    $oldByKey = [System.Collections.Generic.Dictionary[string,object]]::new($script:Ord)
+    $newByKey = [System.Collections.Generic.Dictionary[string,object]]::new($script:Ord)
+    foreach ($side in @(@{ list = $Before; map = $oldByKey; label = 'previous_rows' }, @{ list = $After; map = $newByKey; label = 'rows' })) {
+        foreach ($person in $side.list) {
+            if ($side.map.ContainsKey($person.key)) {
+                $detail = @{ role = $Role }
+                $detail[$side.label] = @($side.map[$person.key].row, $person.row)
+                Stop-Group 'ambiguous_roster_change' $detail
+            }
+            $side.map[$person.key] = $person
+        }
+    }
+    $matched = @{}
+    $removed = @($Before | Where-Object { -not $newByKey.ContainsKey($_.key) })
+    $added = @($After | Where-Object { -not $oldByKey.ContainsKey($_.key) })
+    $unmatchedNames = @{}
+    foreach ($person in $removed) {
+        if (-not $unmatchedNames.ContainsKey($person.name_key)) {
+            $unmatchedNames[$person.name_key] = New-Object System.Collections.Generic.List[int]
+        }
+        $unmatchedNames[$person.name_key].Add($person.row)
+    }
+    foreach ($person in $added) {
+        if ($unmatchedNames.ContainsKey($person.name_key)) {
+            $rows = @($added | Where-Object { $_.name_key -ceq $person.name_key } | ForEach-Object { $_.row })
+            Stop-Group 'ambiguous_roster_change' @{ role = $Role; rows = $rows; previous_rows = $unmatchedNames[$person.name_key].ToArray() }
+        }
+    }
+    foreach ($person in $After) {
+        if ($oldByKey.ContainsKey($person.key)) { $matched[$person.index] = $oldByKey[$person.key] }
+    }
+    return @{ matched = $matched; added = $added; removed = $removed }
+}
+
+function Get-ConfirmedPeople($Model, $Previous) {
+    $people = New-Object System.Collections.Generic.List[object]
+    $leaders = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $Previous.csv_rows) {
+        $isLeader = $row.'역할' -ceq '조장'
+        if ($row.'조' -ceq '배정 못 함') { continue }
+        $rowNo = [int]($row.'명단 행' -replace '^조장 ', '')
+        # 앞 조편성표에서 수식 방지용으로 붙인 작은따옴표와 원래 들어 있던 작은따옴표를 구별할 수 없습니다.
+        foreach ($value in @($row.'이름', $row.'센터', $row.'과정', $row.'성별')) {
+            if ($value -cmatch "^'[=+@-]") {
+                Stop-Group 'ambiguous_roster_change' @{ role = $row.'역할'; previous_rows = @($rowNo) }
+            }
+        }
+        $no = 0
+        if ($row.'조' -cmatch '\A\d+\z') { $no = [int]$row.'조' }
+        $entry = @{ key = (Get-RosterIdentity $row.'이름' $row.'센터' $row.'과정' $row.'성별')
+            name_key = (ConvertTo-HeaderKey $row.'이름'); row = $rowNo; group = $no; division = [string]$row.'분반' }
+        if ($isLeader) { $leaders.Add($entry) } else { $people.Add($entry) }
+    }
+    $after = @{}
+    foreach ($role in @('People', 'Leaders')) {
+        $list = New-Object System.Collections.Generic.List[object]
+        $holders = $Model[$role]
+        for ($i = 0; $i -lt $holders.Count; $i++) {
+            $person = $holders[$i]
+            $course = ''
+            if ($person.Course -ge 0) { $course = $Model.Courses[$person.Course] }
+            $list.Add(@{ key = (Get-RosterIdentity $person.Name $person.CenterText $course $person.GenderText)
+                name_key = (ConvertTo-HeaderKey $person.Name); row = [int]$person.Row; index = $i; division = [string]$person.Division })
+        }
+        $after[$role] = $list
+    }
+    return @{ people = (Join-ConfirmedPeople $people $after.People '참가자'); leaders = (Join-ConfirmedPeople $leaders $after.Leaders '조장') }
+}
+
+function Get-ContinuationDecision($Model, $Previous) {
+    if ($script:Opt.Groups -or $script:Opt.GroupSize -ne 0) {
+        return Get-GroupDecision $Model $script:Opt.Groups $script:Opt.GroupSize
+    }
+    $counts = Get-CourseCounts $Model
+    $oldCounts = [System.Collections.Generic.Dictionary[string,int]]::new($script:Ord)
+    foreach ($item in $Previous.review.decision.by_course) { $oldCounts[[string]$item.course] = [int]$item.groups }
+    $groups = New-Object int[] $counts.Count
+    for ($c = 0; $c -lt $groups.Count; $c++) {
+        if ($counts[$c] -eq 0) { continue }
+        $key = $Model.Courses[$c]
+        if ($oldCounts[$key] -gt 0) { $groups[$c] = [Math]::Min($oldCounts[$key], $counts[$c]) }
+        else { $groups[$c] = [int][Math]::Ceiling([double]$counts[$c] / $Model.Config.default_group_size) }
+    }
+    if (($groups | Measure-Object -Sum).Sum -gt 99) { Stop-Group 'invalid_groups' }
+    return @{ groups = $groups; basis = '직전 확정의 과정별 조 수를 유지하고 인원이 부족하거나 새 과정이 있으면 조정' }
+}
+
+function Set-ContinuationAssignment($Model, $Previous, $Links, [int[]]$PerCourse) {
+    $counts = Get-CourseCounts $Model
+    $oldGroups = @{}
+    $highWater = [int]$Previous.review.settings.group_number_high_water
+    foreach ($layout in (Get-Items $Previous.review.assignment.groups)) {
+        $no = [int]$layout[0]
+        $highWater = [Math]::Max($highWater, $no)
+        $course = $Previous.review.decision.by_course[[int]$layout[1]].course
+        $oldGroups[$no] = @{ No = $no; CourseName = $course; Incumbents = (New-Object System.Collections.Generic.List[int]); HasLeader = 0 }
+    }
+    foreach ($old in $Links.leaders.matched.Values) {
+        if ($oldGroups.ContainsKey($old.group)) { $oldGroups[$old.group].HasLeader = 1 }
+    }
+    for ($p = 0; $p -lt $Model.People.Count; $p++) {
+        $old = $Links.people.matched[$p]
+        if (-not $old -or -not $oldGroups.ContainsKey($old.group)) { continue }
+        $group = $oldGroups[$old.group]
+        if ($group.CourseName -ceq $Model.Courses[$Model.People[$p].Course]) { $group.Incumbents.Add($p) }
+    }
+
+    $Model.Assign = New-Object int[] $Model.People.Count
+    $Model.Groups.Clear()
+    for ($c = 0; $c -lt $PerCourse.Count; $c++) {
+        $wanted = $PerCourse[$c]
+        if ($wanted -eq 0) { continue }
+        $floor = [int][Math]::Floor([double]$counts[$c] / $wanted)
+        $extra = $counts[$c] % $wanted
+        $ceiling = $floor + [int]($extra -gt 0)
+        $key = $Model.Courses[$c]
+        # 남길 조 수가 줄면 기존 인원을 가장 많이 수용할 조부터 남깁니다.
+        $kept = @($oldGroups.Values | Where-Object { $_.CourseName -ceq $key } | Sort-Object -Property @(
+            @{ Expression = { [Math]::Min($ceiling, $_.Incumbents.Count) }; Descending = $true },
+            @{ Expression = { $_.HasLeader }; Descending = $true }, @{ Expression = { $_.No } }) | Select-Object -First $wanted)
+        while ($kept.Count -lt $wanted) {
+            $highWater++
+            if ($highWater -gt 99) { Stop-Group 'invalid_groups' }
+            $kept += @{ No = $highWater; Incumbents = (New-Object System.Collections.Generic.List[int]) }
+        }
+
+        # 올림 정원은 기존 인원이 한 명 더 남을 수 있는 조에 먼저 줍니다.
+        $ordered = @($kept | Sort-Object -Property @(
+            @{ Expression = { $_.Incumbents.Count -gt $floor }; Descending = $true }, @{ Expression = { $_.No } }))
+        $vacancies = New-Object System.Collections.Generic.Queue[int]
+        for ($g = 0; $g -lt $ordered.Count; $g++) {
+            $group = $ordered[$g]
+            $cap = $floor + [int]($g -lt $extra)
+            $keptCount = [Math]::Min($cap, $group.Incumbents.Count)
+            for ($i = 0; $i -lt $keptCount; $i++) { $Model.Assign[$group.Incumbents[$i]] = $group.No }
+            for ($i = $keptCount; $i -lt $cap; $i++) { $vacancies.Enqueue($group.No) }
+            $Model.Groups.Add(@{ No = $group.No; Course = $c; Cap = $cap })
+        }
+        for ($p = 0; $p -lt $Model.People.Count; $p++) {
+            if ($Model.People[$p].Course -eq $c -and $Model.Assign[$p] -eq 0) { $Model.Assign[$p] = $vacancies.Dequeue() }
+        }
+    }
+    $orderedGroups = @($Model.Groups | Sort-Object -Property { $_.No })
+    $Model.Groups.Clear()
+    foreach ($group in $orderedGroups) { $Model.Groups.Add($group) }
+    $Model.GroupNumberHighWater = $highWater
+    $preferred = @{}
+    foreach ($l in $Links.leaders.matched.Keys) { $preferred[$l] = $Links.leaders.matched[$l].group }
+    Set-LeaderPlacement $Model $preferred
+}
+
+function Get-RosterChangeRecord($Model, $Previous, $Links, $PreviousChange = $null) {
+    $moved = New-Object System.Collections.Generic.List[object]
+    $divisionRows = New-Object System.Collections.Generic.List[int]
+    $groupCourse = Get-CourseOfNo $Model
+    $priorMoves = @{}
+    if ($PreviousChange) { foreach ($item in $PreviousChange.moved_rows) { $priorMoves[[int]$item.row] = $item } }
+    foreach ($p in ($Links.people.matched.Keys | Sort-Object)) {
+        $old = $Links.people.matched[$p]
+        $row = $Model.People[$p].Row
+        if ($old.group -ne $Model.Assign[$p]) {
+            $reason = 'balance'
+            if (-not $groupCourse.ContainsKey([int]$old.group)) { $reason = 'group_removed' }
+            elseif ($groupCourse[[int]$old.group] -ne $Model.People[$p].Course) { $reason = 'course' }
+            if ($PreviousChange) {
+                if ($priorMoves.ContainsKey($row) -and $priorMoves[$row].to -eq $Model.Assign[$p]) { $reason = $priorMoves[$row].reason }
+                else { $reason = 'staff_edit' }
+            }
+            $moved.Add([ordered]@{ row = $row; previous_row = $old.row; from = $old.group; to = $Model.Assign[$p]; reason = $reason })
+        }
+        if ($old.division -cne $Model.People[$p].Division) { $divisionRows.Add($row) }
+    }
+    $leaderMoves = New-Object System.Collections.Generic.List[object]
+    foreach ($l in ($Links.leaders.matched.Keys | Sort-Object)) {
+        $old = $Links.leaders.matched[$l]
+        if ($old.group -ne $Model.LeaderGroup[$l]) {
+            $leaderMoves.Add([ordered]@{ row = $Model.Leaders[$l].Row; previous_row = $old.row; from = $old.group; to = $Model.LeaderGroup[$l] })
+        }
+    }
+    return [ordered]@{
+        previous_version = $Previous.version; previous_digest = $Previous.digest
+        moved = $moved.Count; added = $Links.people.added.Count; removed = $Links.people.removed.Count; division_changed = $divisionRows.Count
+        moved_rows = $moved.ToArray()
+        added_rows = @($Links.people.added | ForEach-Object { $_.row } | Sort-Object)
+        removed_previous_rows = @($Links.people.removed | ForEach-Object { $_.row } | Sort-Object)
+        division_changed_rows = @($divisionRows.ToArray() | Sort-Object)
+        leader_moved = $leaderMoves.Count; leader_added = $Links.leaders.added.Count; leader_removed = $Links.leaders.removed.Count
+        leader_moved_rows = $leaderMoves.ToArray()
+        leader_added_rows = @($Links.leaders.added | ForEach-Object { $_.row } | Sort-Object)
+        leader_removed_previous_rows = @($Links.leaders.removed | ForEach-Object { $_.row } | Sort-Object)
+    }
 }
 
 function Read-VersionAssignment($Model, $Review) {
@@ -3955,16 +4287,11 @@ function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $P
     if (-not $BaseVersion) { $BaseVersion = $versionName }
     $check = Test-GroupCriteria $Model
     if ($Previous -and (Get-Items $EditHistory).Count -gt 0) {
-        # 초안(첫 버전). 직원이 고친 과정을 초안 배치로 되돌렸으면 초안의 분류를 잇는 데 씁니다(Set-EditClassification).
-        $draft = $null
-        if ($BaseVersion -and $BaseVersion -ceq [string]$Previous.version) { $draft = $Previous }
-        elseif ($BaseVersion) {
-            try { $draft = Read-Version $Work $RoundName $BaseVersion '' } catch { $draft = $null }
-        }
-        Set-EditClassification $Model $check $Previous $EditHistory $versionName $draft
+        Set-EditClassification $Model $check $Previous $EditHistory $versionName $Inputs.base_review
     }
     $summary = Get-Summary $Model $check
-    $info = @{ event_date = $Inputs.event.date.ToString('yyyy-MM-dd'); event_date_source = $Inputs.event.source; basis = $Decision.basis }
+    $info = @{ event_date = $Inputs.event.date.ToString('yyyy-MM-dd'); event_date_source = $Inputs.event.source
+        basis = $Decision.basis; roster_change = $Inputs.roster_change }
     $changeRecord = $null
     if ($Previous) {
         $oldSignatures = @{}
@@ -4004,14 +4331,14 @@ function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $P
     }
     $markdown = Get-DraftMarkdown $Model $summary $check $RoundName $versionName $info $changeRecord
     $files = [ordered]@{}
-    $files['조편성표.csv'] = ConvertTo-CsvBytes @('조', '역할', '이름', '과정', '성별', '연령그룹', '센터', '명단 행') (Get-GroupRows $Model)
+    $files['조편성표.csv'] = ConvertTo-CsvBytes @('조', '역할', '이름', '과정', '성별', '연령그룹', '센터', '명단 행', '분반') (Get-GroupRows $Model)
     $violationRows = @($check.rows | ForEach-Object { , @($_.group, $_.course, $_.criterion, $_.what, $_.why, $_.kind_text, $_.edit) })
     $files['기준어긋남.csv'] = ConvertTo-CsvBytes @('조', '과정', '기준', '무엇이', '왜', '분류', '관련 수정') $violationRows
     $summaryRows = @($summary | ForEach-Object { , @([string]$_.group, $_.course, [string]$_.size, [string]$_.male, [string]$_.female, [string]$_.gender_unknown,
         [string]$_.age1, [string]$_.age2, [string]$_.age_unknown, [string]$_.centers, $_.leader, [string]$_.issues) })
     $files['조별요약.csv'] = ConvertTo-CsvBytes @('조', '과정', '인원', '남', '여', '성별 모름', '연령1', '연령2', '연령 모름', '센터 수', '조장', '어긋남 수') $summaryRows
     $files['초안.md'] = ConvertTo-TextBytes $markdown
-    $after = Assert-SourcesUnchanged $Inputs
+    $after = Assert-SourcesUnchanged $Inputs $Work $RoundName
     $fileList = New-Object System.Collections.Generic.List[object]
     foreach ($name in @($files.Keys)) { $fileList.Add([ordered]@{ name = $name; sha256 = (Get-Hash $files[$name]); size = $files[$name].Length }) }
     $inputRecord = Get-InputRecord $Inputs
@@ -4019,13 +4346,22 @@ function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $P
     if ($after.leaders) { $inputRecord.leaders['sha256_after'] = $after.leaders.sha256 }
     $previousName = $null
     if ($Previous) { $previousName = $Previous.version }
+    elseif ($Inputs.roster_change) { $previousName = $Inputs.roster_change.previous_version }
+    $highWater = [int]$Model.GroupNumberHighWater
+    if ($highWater -eq 0) { $highWater = ($Model.Groups | ForEach-Object { $_.No } | Measure-Object -Maximum).Maximum }
+    $division = [ordered]@{
+        required = $Inputs.config.require_division; column = $Inputs.roster.columns['분반'].column
+        csv_sha256 = (Get-Hash $files['조편성표.csv'])
+    }
     $review = [ordered]@{
         schema = $script:Schema; round = $RoundName; version = $versionName; previous_version = $previousName; base_version = $BaseVersion
         state = 'pending'; inputs = $inputRecord
         settings = [ordered]@{
             event_date = $info.event_date; event_date_source = $Inputs.event.source; age_rule = $Model.AgeRule
-            groups = $Inputs.groups_spec; group_size = $Inputs.group_size
+            groups = $Inputs.groups_spec; group_size = $Inputs.group_size; group_number_high_water = $highWater
         }
+        division = $division
+        roster_change = $Inputs.roster_change
         decision = (Get-DecisionRecord $Model $Decision)
         counts = [ordered]@{
             participants = $Model.People.Count; leaders = $Model.Leaders.Count; excluded = $Model.ExcludedCount; excluded_by_status = $Model.Excluded
@@ -4056,7 +4392,7 @@ function Get-ReviewOutput($Built, [string]$RoundName, $Model) {
         decision = $Built.review.decision; settings = $Built.review.settings; counts = $Built.review.counts
         confirm_columns = @(@($Built.review.inputs.roster.confirm_columns, $(if ($Built.review.inputs.leaders) { $Built.review.inputs.leaders.confirm_columns } else { '' })) | Where-Object { $_ })
         violations_summary = $Built.review.violations_summary; leader_list = $Built.review.leader_list; groups = $Built.summary; violations = $rows
-        unassigned = (Get-Items $Model.Unassigned); needs_check = (Get-Items $Model.NeedsCheck); changes = $Built.changes
+        unassigned = (Get-Items $Model.Unassigned); needs_check = (Get-Items $Model.NeedsCheck); changes = $Built.changes; roster_change = $Built.review.roster_change
         choices = @('1. 이대로 확정한다 (Confirm)', '2. 수정하고 다시 확인한다 (Update)', '취소')
         delivery = 'not_sent'
     }
@@ -4068,7 +4404,7 @@ function Invoke-Plan([string]$Work, [string]$RoundName) {
     $inputs = Get-Inputs $Work $RoundName $paths $script:Opt.EventDate
     $model = $inputs.model
     $recommend = Get-Recommendation $model
-    $null = Assert-SourcesUnchanged $inputs
+    $null = Assert-SourcesUnchanged $inputs $Work $RoundName
     $byCourse = [ordered]@{}
     for ($c = 0; $c -lt $model.Courses.Count; $c++) { if ($recommend.groups[$c] -gt 0) { $byCourse[$model.Courses[$c]] = $recommend.groups[$c] } }
     $spec = (@($byCourse.Keys | ForEach-Object { '{0}={1}' -f $_, $byCourse[$_] }) -join ',')
@@ -4092,7 +4428,7 @@ function Invoke-Plan([string]$Work, [string]$RoundName) {
         courses = (Get-CourseOverview $model)
         event_date = [ordered]@{ value = $inputs.event.date.ToString('yyyy-MM-dd'); source = $inputs.event.source }
         age_rule = $model.AgeRule
-        config = [ordered]@{ source = $inputs.config.source; default_group_size = $inputs.config.default_group_size }
+        config = [ordered]@{ source = $inputs.config.source; default_group_size = $inputs.config.default_group_size; require_division = $inputs.config.require_division }
         recommendation = [ordered]@{ groups = $spec; total = (($recommend.groups | Measure-Object -Sum).Sum); basis = $recommend.basis
             warnings = (Get-PigeonWarnings $model $recommend.groups); ask = '이 조 수로 만들까요?' }
         needs_check = (Get-Items $model.NeedsCheck)
@@ -4103,22 +4439,32 @@ function Invoke-Plan([string]$Work, [string]$RoundName) {
 function Invoke-Draft([string]$Work, [string]$RoundName) {
     $state = Open-RoundState $Work $RoundName $true
     if ($state.state -and $state.state.phase -ceq 'pending') { Stop-Group 'review_pending' @{ version = $state.state.version } }
+    $previous = Read-ConfirmedVersion $Work $RoundName $state
     $paths = @{ roster = $script:Opt.Roster; roster_sheet = $script:Opt.RosterSheet; leaders = $script:Opt.Leaders; leaders_sheet = $script:Opt.LeadersSheet
         columns = $script:Opt.Columns; leader_columns = $script:Opt.LeaderColumns }
-    $inputs = Get-Inputs $Work $RoundName $paths $script:Opt.EventDate
+    $eventDate = $script:Opt.EventDate
+    if (-not $eventDate -and $previous) { $eventDate = $previous.review.settings.event_date }
+    $inputs = Get-Inputs $Work $RoundName $paths $eventDate
     $model = $inputs.model
     if ($model.People.Count -eq 0) { Stop-Group 'no_participants' }
-    $decision = Get-GroupDecision $model $script:Opt.Groups $script:Opt.GroupSize
-    Set-GroupLayout $model $decision.groups
-    Invoke-Assignment $model
-    $previous = $null
-    if ($state.state -and $state.state.version) {
-        try { $previous = Read-Version $Work $RoundName $state.state.version $state.state.digest }
-        catch { $previous = $null }
+    if ($previous) {
+        if ($model.Unassigned.Count -gt 0) {
+            Stop-Group 'roster_change_unassigned' @{ rows = @($model.Unassigned | ForEach-Object { $_.row }); count = $model.Unassigned.Count }
+        }
+        if ($previous.review.division.required -and -not $inputs.config.require_division) { Stop-Group 'config_invalid' }
+        $links = Get-ConfirmedPeople $model $previous
+        $decision = Get-ContinuationDecision $model $previous
+        Set-ContinuationAssignment $model $previous $links $decision.groups
+        $inputs.roster_change = Get-RosterChangeRecord $model $previous $links
+    }
+    else {
+        $decision = Get-GroupDecision $model $script:Opt.Groups $script:Opt.GroupSize
+        Set-GroupLayout $model $decision.groups
+        Invoke-Assignment $model
     }
     $inputs.groups_spec = [string]$script:Opt.Groups
     $inputs.group_size = [int]$script:Opt.GroupSize
-    $built = Build-Version $Work $RoundName $inputs $model $decision $previous $null @() ''
+    $built = Build-Version $Work $RoundName $inputs $model $decision $null $null @() ''
     $record = [ordered]@{
         version = $built.version; digest = $built.digest; base_version = $built.version
         paths = [ordered]@{ roster = $inputs.roster_path; roster_sheet = $script:Opt.RosterSheet; leaders = $inputs.leader_path; leaders_sheet = $script:Opt.LeadersSheet
@@ -4126,12 +4472,12 @@ function Invoke-Draft([string]$Work, [string]$RoundName) {
             groups = $script:Opt.Groups; group_size = $script:Opt.GroupSize }
         confirmed = $null
     }
-    if ($state.state -and $state.state.confirmed) { $record.confirmed = $state.state.confirmed }
+    if ($previous) { $record.confirmed = $previous.confirmed }
     $null = Write-RoundEvent $state 'pending' $record
     return Get-ReviewOutput $built $RoundName $model
 }
 
-function Read-Version([string]$Work, [string]$RoundName, [string]$VersionName, [string]$ExpectedDigest) {
+function Read-Version([string]$Work, [string]$RoundName, [string]$VersionName, [string]$ExpectedDigest, [bool]$ReadAssignmentCsv = $false) {
     if ($VersionName -cnotmatch '\Av[0-9]{3}\z') { Stop-Group 'review_not_current' }
     $roundDir = Get-ResultRoundDir $Work $RoundName $false
     $dir = Join-Path $roundDir $VersionName
@@ -4139,15 +4485,91 @@ function Read-Version([string]$Work, [string]$RoundName, [string]$VersionName, [
     $file = Read-JsonFile (Join-Path $dir 'review.json') 'version_changed'
     if ($ExpectedDigest -and $file.hash -cne $ExpectedDigest) { Stop-Group 'version_changed' }
     $review = $file.value
-    $expected = @('review.json')
-    foreach ($entry in (Get-Items $review.files)) {
-        $expected += $entry.name
-        $local = Read-LocalBytes (Join-Path $dir $entry.name) 'version_changed'
-        if ($local.hash -cne $entry.sha256) { Stop-Group 'version_changed' }
+    if ($review.schema -cne $script:Schema -or $review.round -cne $RoundName -or $review.version -cne $VersionName) {
+        Stop-Group 'version_changed'
+    }
+    $expected = @('조편성표.csv', '기준어긋남.csv', '조별요약.csv', '초안.md')
+    $entries = Get-Items $review.files
+    if ($entries.Count -ne $expected.Count -or (Compare-Object $expected @($entries | ForEach-Object { $_.name }) -CaseSensitive)) {
+        Stop-Group 'version_changed'
     }
     $actual = @(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object { $_.Name })
-    if (Compare-Object $expected $actual -CaseSensitive) { Stop-Group 'version_changed' }
-    return @{ version = $VersionName; digest = $file.hash; review = $review; dir = $dir }
+    if (Compare-Object ($expected + 'review.json') $actual -CaseSensitive) { Stop-Group 'version_changed' }
+    $csv = $null
+    $csvHash = ''
+    foreach ($entry in $entries) {
+        $local = Read-LocalBytes (Join-Path $dir $entry.name) 'version_changed'
+        if ($local.hash -cne $entry.sha256 -or $local.size -ne $entry.size) { Stop-Group 'version_changed' }
+        if ($entry.name -ceq '조편성표.csv') {
+            $csvHash = $local.hash
+            if ($ReadAssignmentCsv) {
+                $csv = @($script:Utf8.GetString($local.bytes).TrimStart([char]0xFEFF) | ConvertFrom-Csv)
+            }
+        }
+    }
+    if ($review.division -and $review.division.csv_sha256 -cne $csvHash) { Stop-Group 'version_changed' }
+    return @{ version = $VersionName; digest = $file.hash; review = $review; dir = $dir; csv_rows = $csv; csv_sha256 = $csvHash }
+}
+
+function Assert-ConfirmationReceipt($Work, [string]$RoundName, $Confirmed, $Version) {
+    $dir = Join-Path (Join-Path (Get-ResultRoundDir $Work $RoundName $false) '확정') $Version.version
+    if (-not (Get-SafeItem $dir $true $true)) { Stop-Group 'version_changed' }
+    $notice = Read-LocalBytes (Join-Path $dir '알림초안_후보.md') 'version_changed'
+    $path = Join-Path $dir 'confirmation.json'
+    if (-not $Confirmed.receipt_sha256) {
+        # 0.6.1 확정에는 별도 확인 파일이 없으며 상태 기록의 review.json 해시가 기준입니다.
+        if (Get-SafeItem $path $false $true) { Stop-Group 'version_changed' }
+        return
+    }
+    $file = Read-JsonFile $path 'version_changed'
+    $receipt = $file.value
+    if ($file.hash -cne $Confirmed.receipt_sha256 -or $receipt.schema -cne 'staff-group-assign-confirmation/1' -or
+        $receipt.round -cne $RoundName -or $receipt.version -cne $Version.version -or $receipt.digest -cne $Version.digest -or
+        $receipt.csv_sha256 -cne $Version.csv_sha256 -or $receipt.notice_sha256 -cne $notice.hash) { Stop-Group 'version_changed' }
+}
+
+function Assert-ContinuationAnchor($Review, $Previous) {
+    if (-not $Review.roster_change) { return }
+    if (-not $Previous -or $Review.roster_change.previous_version -cne $Previous.version -or
+        $Review.roster_change.previous_digest -cne $Previous.digest) { Stop-Group 'version_changed' }
+}
+
+function Read-ConfirmedVersion([string]$Work, [string]$RoundName, $State, [bool]$ReadAssignmentCsv = $true) {
+    $previous = $null
+    for ($i = 0; $i -lt $State.confirmed_history.Count; $i++) {
+        $entry = $State.confirmed_history[$i]
+        $readCsv = $ReadAssignmentCsv -and ($i -eq $State.confirmed_history.Count - 1)
+        $version = Read-Version $Work $RoundName $entry.version $entry.digest $readCsv
+        Assert-ConfirmationReceipt $Work $RoundName $entry.confirmed $version
+        # 확정 v002에서 곧바로 Revise한 v003은 v002와 같은 명단의 첫 변동 근거를 계속 가리킵니다.
+        if ($version.review.roster_change -and $previous -and
+            $version.review.base_version -ceq $previous.review.base_version) {
+            Assert-ContinuationAnchor $version.review $previous.refresh_anchor
+            $version.refresh_anchor = $previous.refresh_anchor
+        }
+        else {
+            Assert-ContinuationAnchor $version.review $previous
+            if ($version.review.roster_change) {
+                $version.refresh_anchor = @{ version = $previous.version; digest = $previous.digest }
+            }
+        }
+        $version.confirmed = $entry.confirmed
+        $previous = $version
+    }
+    return $previous
+}
+
+function Get-ContinuationAnchor($Work, [string]$RoundName, $Current, $Confirmed, [bool]$ReadAssignmentCsv = $false) {
+    if (-not $Current.review.roster_change) { return $null }
+    if ($Confirmed -and $Current.review.base_version -ceq $Confirmed.review.base_version) {
+        Assert-ContinuationAnchor $Current.review $Confirmed.refresh_anchor
+        if ($ReadAssignmentCsv) {
+            return Read-Version $Work $RoundName $Confirmed.refresh_anchor.version $Confirmed.refresh_anchor.digest $true
+        }
+        return $Confirmed.refresh_anchor
+    }
+    Assert-ContinuationAnchor $Current.review $Confirmed
+    return $Confirmed
 }
 
 function Test-Basis($Work, [string]$RoundName, $Record, $Review) {
@@ -4162,6 +4584,7 @@ function Test-Basis($Work, [string]$RoundName, $Record, $Review) {
         }
         $config = Read-GroupConfig $Work
         if ($config.source -cne $Review.inputs.config.source -or $config.sha256 -cne $Review.inputs.config.sha256) { return $false }
+        if ($config.require_division -and (-not $Review.division.required -or -not $Review.division.column)) { return $false }
         $apart = Read-ApartFile $Work $RoundName
         $old = $Review.inputs.apart_file
         if (($null -eq $apart.stamp) -ne ($null -eq $old)) { return $false }
@@ -4277,12 +4700,29 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
         if ($state.state.phase -ceq 'pending') { $null = Write-RoundEvent $state 'invalidated' $record }
         Stop-Group 'basis_changed'
     }
+    $confirmed = Read-ConfirmedVersion $Work $RoundName $state
+    $anchor = Get-ContinuationAnchor $Work $RoundName $current $confirmed $true
+    if ($record.base_version -cne $current.review.base_version -or -not $state.versions.ContainsKey([string]$record.base_version)) {
+        Stop-Group 'history_invalid'
+    }
+    $baseReview = $current
+    if ($record.base_version -cne $current.version) {
+        $baseReview = Read-Version $Work $RoundName $record.base_version $state.versions[$record.base_version]
+    }
     $requestPath = Join-Path (Join-Path (Get-ResultRoundDir $Work $RoundName $false) '요청') ($script:Opt.Request + '.json')
     $request = (Read-JsonFile $requestPath 'request_missing').value
     if ($null -eq $request.changes -or (Get-Items $request.changes).Count -lt 1 -or (Get-Items $request.changes).Count -gt 30) { Stop-Group 'request_invalid' }
     $paths = @{ roster = $record.paths.roster; roster_sheet = $record.paths.roster_sheet; leaders = $record.paths.leaders; leaders_sheet = $record.paths.leaders_sheet
         columns = $record.paths.columns; leader_columns = $record.paths.leader_columns }
     $inputs = Get-Inputs $Work $RoundName $paths $record.paths.event_date
+    $expected = $current.review.inputs
+    if ($inputs.roster.stamp.sha256 -cne $expected.roster.sha256 -or
+        $inputs.leaders.stamp.sha256 -cne $expected.leaders.sha256 -or
+        $inputs.config.source -cne $expected.config.source -or $inputs.config.sha256 -cne $expected.config.sha256 -or
+        $inputs.apart.stamp.sha256 -cne $expected.apart_file.sha256) {
+        if ($state.state.phase -ceq 'pending') { $null = Write-RoundEvent $state 'invalidated' $record }
+        Stop-Group 'basis_changed'
+    }
     $model = $inputs.model
     $inputs.groups_spec = [string]$record.paths.groups
     $inputs.group_size = [int]$record.paths.group_size
@@ -4302,11 +4742,14 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
         $history.Add($entry)
     }
     Update-GroupCaps $model
+    $model.GroupNumberHighWater = [int]$current.review.settings.group_number_high_water
+    $inputs.base_review = $baseReview
+    if ($anchor) { $inputs.roster_change = Get-RosterChangeRecord $model $anchor (Get-ConfirmedPeople $model $anchor) $current.review.roster_change }
     $decision = @{ groups = @(); basis = $current.review.decision.basis }
     $built = Build-Version $Work $RoundName $inputs $model $decision $current $texts.ToArray() $history.ToArray() ([string]$record.base_version)
     $record.version = $built.version
     $record.digest = $built.digest
-    if ($state.state.phase -ceq 'confirmed') { $record.confirmed = [ordered]@{ version = $current.version; digest = $current.digest } }
+    if ($confirmed) { $record.confirmed = $confirmed.confirmed }
     $null = Write-RoundEvent $state 'pending' $record
     return Get-ReviewOutput $built $RoundName $model
 }
@@ -4315,21 +4758,27 @@ function Invoke-Status([string]$Work, [string]$RoundName) {
     $state = Open-RoundState $Work $RoundName $false
     if (-not $state -or -not $state.state) { return [ordered]@{ state = 'empty'; round = $RoundName; delivery = 'not_sent' } }
     $record = Get-StateRecord $state.state
-    $result = [ordered]@{ state = $state.state.phase; round = $RoundName; version = $state.state.version; digest = $state.state.digest; basis = 'same' }
+    $result = [ordered]@{ state = $state.state.phase; round = $RoundName; version = $state.state.version; digest = $state.state.digest
+        basis = 'same'; confirmed = $null; confirmed_current = $false }
     try {
         $current = Read-Version $Work $RoundName $state.state.version $state.state.digest
+        $confirmed = Read-ConfirmedVersion $Work $RoundName $state $false
+        if ($current.version -ne $confirmed.version) { $null = Get-ContinuationAnchor $Work $RoundName $current $confirmed }
         if (-not (Test-Basis $Work $RoundName $record $current.review)) { $result.basis = 'changed'; $result.code = 'basis_changed' }
+        if ($confirmed) {
+            $result.confirmed = $confirmed.confirmed
+            $result.confirmed_current = $state.state.phase -ceq 'confirmed' -and $result.basis -ceq 'same'
+        }
         $result.folder = '결과/조배정/{0}/{1}' -f $RoundName, $state.state.version
         $result.decision = $current.review.decision
         $result.violations_summary = $current.review.violations_summary
         $result.counts = $current.review.counts
+        $result.roster_change = $current.review.roster_change
     }
     catch {
         $result.basis = 'unknown'
         $result.code = Get-GroupCode $_.Exception
     }
-    $result.confirmed = $state.state.confirmed
-    if ($state.state.phase -ceq 'confirmed') { $result.confirmed = [ordered]@{ version = $state.state.version; digest = $state.state.digest } }
     $result.delivery = 'not_sent'
     return $result
 }
@@ -4461,6 +4910,8 @@ function Invoke-Confirm([string]$Work, [string]$RoundName) {
         $null = Write-RoundEvent $state 'invalidated' $record
         Stop-Group 'basis_changed'
     }
+    $confirmed = Read-ConfirmedVersion $Work $RoundName $state $false
+    $null = Get-ContinuationAnchor $Work $RoundName $current $confirmed
     $config = Read-GroupConfig $Work
     $routing = Get-Routing $Work $config
     $decision = $current.review.decision
@@ -4523,21 +4974,41 @@ function Invoke-Confirm([string]$Work, [string]$RoundName) {
     $roundDir = Get-ResultRoundDir $Work $RoundName $false
     $confirmRoot = Get-Folder $roundDir '확정' $true
     $target = Join-Path $confirmRoot $current.version
-    if (Get-SafeItem $target $true $true) { Stop-Group 'round_busy' }
+    $noticeBytes = ConvertTo-TextBytes $text
+    $receipt = [ordered]@{
+        schema = 'staff-group-assign-confirmation/1'; round = $RoundName; version = $current.version
+        digest = $current.digest; csv_sha256 = $current.csv_sha256; division = $current.review.division
+        roster_change = $current.review.roster_change; notice_sha256 = (Get-Hash $noticeBytes)
+    }
+    $receiptBytes = ConvertTo-TextBytes ((ConvertTo-StableJson $receipt) + "`n")
+    $record.confirmed = [ordered]@{ version = $current.version; digest = $current.digest; receipt_sha256 = (Get-Hash $receiptBytes) }
+    if (-not (Test-Basis $Work $RoundName $record $current.review)) {
+        $record.confirmed = $state.state.confirmed
+        $null = Write-RoundEvent $state 'invalidated' $record
+        Stop-Group 'basis_changed'
+    }
     $stage = Join-Path $confirmRoot ('.building-' + [Guid]::NewGuid().ToString('N'))
-    $null = [IO.Directory]::CreateDirectory($stage)
-    try {
-        Write-NewBytes (Join-Path $stage '알림초안_후보.md') (ConvertTo-TextBytes $text)
-        [IO.Directory]::Move($stage, $target)
+    if (Get-SafeItem $target $true $true) {
+        # 기록을 쓰기 직전에 중단되었다면 같은 내용으로 저장된 확인 폴더만 이어받습니다.
+        Assert-ConfirmationReceipt $Work $RoundName $record.confirmed $current
     }
-    catch {
-        if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
-        throw
+    else {
+        $null = [IO.Directory]::CreateDirectory($stage)
+        try {
+            Write-NewBytes (Join-Path $stage '알림초안_후보.md') $noticeBytes
+            Write-NewBytes (Join-Path $stage 'confirmation.json') $receiptBytes
+            [IO.Directory]::Move($stage, $target)
+        }
+        catch {
+            if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
+            throw
+        }
     }
-    $record.confirmed = [ordered]@{ version = $current.version; digest = $current.digest }
     $null = Write-RoundEvent $state 'confirmed' $record
     return [ordered]@{
         state = 'confirmed'; round = $RoundName; version = $current.version; digest = $current.digest; folder = $folder
+        confirmed_current = $true; confirmed = $record.confirmed; roster_change = $current.review.roster_change
+        confirmation = ('결과/조배정/{0}/확정/{1}/confirmation.json' -f $RoundName, $current.version)
         notice_draft = ('결과/조배정/{0}/확정/{1}/알림초안_후보.md' -f $RoundName, $current.version)
         routing = [ordered]@{ source = $routing.source; work = $routing.work; targets = (Get-Items $routing.targets); steps = (Get-Items $routing.steps); problem = $routing.problem }
         notice_module = $hasNotice; delivery = 'not_sent'
@@ -4559,7 +5030,7 @@ function Invoke-Sample([string]$Work) {
     $centers = @('가람센터', '나래센터', '다온센터', '라온센터', '마루센터', '바른센터', '사랑센터', '아라센터', '자람센터')
     $courses = @(@{ name = '과정생'; count = 24 }, @{ name = '희망반'; count = 10 }, @{ name = '행복반'; count = 8 })
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('이름,성별,생년월일,연락처,과정,센터,상태,메모')
+    $lines.Add('이름,성별,생년월일,연락처,과정,센터,상태,메모,분반')
     [long]$seed = 7
     $n = 0
     foreach ($course in $courses) {
@@ -4575,7 +5046,7 @@ function Invoke-Sample([string]$Work) {
             $center = $centers[[int]([Math]::Floor($r / 31)) % $centers.Count]
             $status = '참가'
             if ($n % 17 -eq 0) { $status = '취소' }
-            $lines.Add(('{0},{1},{2},{3},{4},{5},{6},연습 메모' -f $name, $gender, $birth, $phone, $course.name, $center, $status))
+            $lines.Add(('{0},{1},{2},{3},{4},{5},{6},연습 메모,{7}' -f $name, $gender, $birth, $phone, $course.name, $center, $status, @('가반', '나반')[$n % 2]))
         }
     }
     $leaderLines = New-Object System.Collections.Generic.List[string]
