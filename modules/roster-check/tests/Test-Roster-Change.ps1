@@ -386,6 +386,9 @@ try {
         @{ label = '주석이 닫히는 줄'; body = ("<!--`n--> " + $chainText); verify = $false }
         @{ label = '정상 본문 앞뒤 주석'; body = "<!--`n$chainText`n-->`n$chainText`n<!--`n$chainText"; verify = $true }
         @{ label = '한 줄 주석 뒤 정상 본문'; body = "<!-- 예시 -->`n$chainText"; verify = $true }
+        @{ label = '한 줄 주석 뒤 다시 연 주석'; body = "<!-- 첫 안내 --> <!-- 예시`n$chainText`n-->"; verify = $false }
+        @{ label = '여러 줄 주석을 닫자마자 다시 연 주석'; body = "<!--`n첫 안내`n--> <!-- 예시`n$chainText`n-->"; verify = $false }
+        @{ label = '연속 주석 뒤 실제 본문'; body = "<!-- 시작 --> <!-- 중간 --> <!-- 예시`n$chainText`n-->`n$chainText"; verify = $true }
         @{ label = '백틱 울타리'; body = ('```markdown' + "`n$chainText`n" + '```'); verify = $false }
         @{ label = '물결표 울타리'; body = "   ~~~~ markdown`n$chainText`n~~~~"; verify = $false }
         @{ label = '닫히지 않은 울타리'; body = ('```markdown' + "`n$chainText"); verify = $false }

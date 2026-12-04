@@ -17,7 +17,7 @@ $slug = '\A[a-z][a-z0-9-]{0,31}\z'
 $guidPattern = '\A[a-f0-9]{32}\z'
 $hashPattern = '\A[A-F0-9]{64}\z'
 $idPattern = '\ASIM-[0-9]{4}\z'
-$reviewSchema = 'staff-roster-change/3'
+$reviewSchema = 'staff-roster-change/4'
 $valuePatterns = @{ group = '\A[1-9][0-9]?조\z'; status = '\A(?:참가|대기|취소)\z' }
 $unavailable = @{
     print = '인쇄물·현장 물품은 교체 여부와 수량 확인이 필요합니다.'
@@ -309,6 +309,20 @@ function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
     return $plan
 }
 
+function Get-LastRoutingComment([string]$Line) {
+    if (!$Line.Contains('<!--')) { return }
+    # Consume closed comments and inline code before checking for a new open comment.
+    $matches = [regex]::Matches($Line, '\\.|(?<!`)(?<ticks>`+)(?!`).*?(?<!`)\k<ticks>(?!`)|<!--(?:(?:.*?)-->|(?<open>.*)\z)')
+    $matches | Where-Object { $_.Value.StartsWith('<!--') } | Select-Object -Last 1
+}
+
+function Get-RoutingHtmlEnd([string]$Line, [string]$EndPattern) {
+    $end = [regex]::Match($Line, $EndPattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (!$end.Success) { return $EndPattern }
+    $comment = Get-LastRoutingComment $Line.Substring($end.Index + $end.Length)
+    if ($comment -and $comment.Groups['open'].Success) { return '-->' }
+}
+
 function Get-RoutingBody([string]$Text) {
     $fenceEnd = $null
     $htmlEnd = $null
@@ -320,7 +334,7 @@ function Get-RoutingBody([string]$Text) {
             continue
         }
         if ($htmlEnd) {
-            if ($line -match $htmlEnd) { $htmlEnd = $null }
+            $htmlEnd = Get-RoutingHtmlEnd $line $htmlEnd
             ''
             continue
         }
@@ -336,20 +350,19 @@ function Get-RoutingBody([string]$Text) {
             ''
             continue
         }
-        if ($line -cmatch '\A {0,3}(?:<!--|<\?|<!\[CDATA\[|<![A-Z])') {
+        if ($line -cmatch '\A {0,3}(?:<\?|<!\[CDATA\[|<![A-Z])') {
             $htmlEnd = switch -Regex ($Matches[0].TrimStart()) {
-                '^<!--' { '-->' }
                 '^<\?' { '\?>' }
                 '^<!\[' { '\]\]>' }
                 default { '>' }
             }
-            if ($line -match $htmlEnd) { $htmlEnd = $null }
+            $htmlEnd = Get-RoutingHtmlEnd $line $htmlEnd
             ''
             continue
         }
         if ($line -match '\A {0,3}<(?<tag>pre|script|style|textarea)(?=[ \t>]|\z)') {
             $htmlEnd = '</' + $Matches.tag + '>'
-            if ($line -match $htmlEnd) { $htmlEnd = $null }
+            $htmlEnd = Get-RoutingHtmlEnd $line $htmlEnd
             ''
             continue
         }
@@ -359,9 +372,7 @@ function Get-RoutingBody([string]$Text) {
             continue
         }
         if ($line -cnotmatch '\A {0,3}>' -and $line.Contains('<!--')) {
-            # Ignore escaped markers and markers in a closed inline code span.
-            $comments = [regex]::Matches($line, '\\.|(?<!`)(?<ticks>`+)(?!`).*?(?<!`)\k<ticks>(?!`)|<!--(?:(?:.*?)-->|(?<open>.*)\z)')
-            $lastComment = $comments | Where-Object { $_.Value.StartsWith('<!--') } | Select-Object -Last 1
+            $lastComment = Get-LastRoutingComment $line
             if ($lastComment) {
                 if ($lastComment.Groups['open'].Success) { $htmlEnd = '-->' }
                 ''
@@ -470,7 +481,7 @@ function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$R
     if (Compare-Object $expectedNames $actualNames -CaseSensitive) { Stop-Change 'candidate_changed' }
     if ($review.schema -cne $reviewSchema) {
         $hasUncheckedTargets = $review.routing.state -ceq 'verified' -or $review.routing.targets.Count -gt 0
-        if ($IsPending -and ($review.schema -cne 'staff-roster-change/2' -or $hasUncheckedTargets)) {
+        if ($IsPending -and ($review.schema -cnotin @('staff-roster-change/2','staff-roster-change/3') -or $hasUncheckedTargets)) {
             Stop-Change 'review_needs_refresh'
         }
         if ($hasUncheckedTargets) {
