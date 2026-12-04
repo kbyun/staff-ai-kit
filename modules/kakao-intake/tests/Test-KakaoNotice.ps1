@@ -3,6 +3,7 @@ $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts'
 . (Join-Path $scripts 'common.ps1')
 . (Join-Path $scripts 'notice-common.ps1')
 . (Join-Path $scripts 'notice-journal.ps1')
+. (Join-Path $PSScriptRoot 'support/notice-clock.ps1')
 
 $script:checks = 0
 $script:group = ''
@@ -110,17 +111,6 @@ function Publish-TestList {
 $clockName = 'STAFF_KIT_TEST_NOTICE_CLOCK'
 $savedClock = [Environment]::GetEnvironmentVariable($clockName)
 function Set-NoticeClock([string]$Value) { [Environment]::SetEnvironmentVariable($clockName, $Value) }
-
-# 하루 상한(K8)은 「오늘」 발신 기록을 실제 날짜로 셉니다(날짜는 시험 시각으로 바꾸지 않음). 기록을 만든 뒤 자정을 넘지 않게,
-# 자정까지 $Margin 초 이내면 자정을 넘길 때까지 기다립니다. -Now·-Measure 로 계산만 볼 수 있습니다.
-function Wait-NoticeDate {
-    param([int]$Margin = 30, [DateTime]$Now = [DateTime]::Now, [switch]$Measure)
-    $edge = [TimeSpan]::FromDays(1) - [TimeSpan]::FromSeconds($Margin)
-    $milliseconds = 0
-    if ($Now.TimeOfDay -ge $edge) { $milliseconds = [int][Math]::Ceiling(($Now.Date.AddDays(1).AddSeconds(1) - $Now).TotalMilliseconds) }
-    if ($Measure) { return $milliseconds }
-    if ($milliseconds -gt 0) { Start-Sleep -Milliseconds $milliseconds }
-}
 
 function Invoke-TestNotice {
     param($Case, $List, [string]$Mode = 'Check', [string]$Reason = '', [string]$Result = 'ready',
@@ -359,6 +349,13 @@ try {
     Assert-Notice (Wait-NoticeDate 30 ([DateTime]'2026-01-01 23:59:29') -Measure) 0 '자정 31초 전은 기다리지 않음'
     Assert-Notice (Wait-NoticeDate 30 ([DateTime]'2026-01-01 23:59:30') -Measure) 31000 '자정 30초 전은 자정 1초 뒤까지'
     Assert-Notice (Wait-NoticeDate 30 ([DateTime]'2026-01-02 00:00:00') -Measure) 0 '자정은 기다리지 않음'
+    # 계산만: 합성 UIA 시험은 창이 닫히는 23:59보다 1분 앞부터 피합니다.
+    Assert-Notice (Wait-NoticeDate 120 ([DateTime]'2026-01-01 23:57:59.999') -Measure) 0 'UIA 대기 범위 바로 앞'
+    Assert-Notice (Wait-NoticeDate 120 ([DateTime]'2026-01-01 23:58:00') -Measure) 121000 'UIA 대기 범위 시작'
+    Assert-Notice (Wait-NoticeDate 120 ([DateTime]'2026-01-01 23:58:30') -Measure) 91000 '23:58:30은 자정 뒤까지 대기'
+    Assert-Notice (Wait-NoticeDate 120 ([DateTime]'2026-01-01 23:59:02') -Measure) 59000 '23:59:02는 자정 뒤까지 대기'
+    Assert-Notice (Wait-NoticeDate 120 ([DateTime]'2026-01-01 23:59:30') -Measure) 31000 '23:59:30은 자정 뒤까지 대기'
+    Assert-Notice (Wait-NoticeDate 120 ([DateTime]'2026-01-02 00:00:10') -Measure) 0 '00:00:10에는 바로 실행'
     # 실제 시각이 들 수 없는 1분 창(지금 시와 3시간 떨어진 시)을 고릅니다. 고정 시각이 그 창 안이면 실제 시각과 관계없이 준비됨.
     $farHour = ([DateTime]::Now.Hour + 3) % 24
     $farWindow = '{0:00}:00-{0:00}:01' -f $farHour
@@ -850,6 +847,8 @@ function Get-KakaoUiaSendPattern {
     }
     foreach ($variant in @('disabled', 'changed', 'staff_edit', 'invoke_exception',
         'existing_prefix','prefix','prefix_lost_anchor','prefix_unrelated','prefix_twice','prefix_short','prefix_mismatch','prefix_no_marker','prefix_nonempty','wrong_window','prefix_other') + @($preinvokeCases.Keys)) {
+        # UIA는 실제 시각을 씁니다. 느린 Windows에서도 한 사례의 준비부터 버튼 직전 검사까지 1분 여유를 둡니다.
+        Wait-NoticeDate 120
         $case = New-TestCase 1
         $case.Rooms[0].adapter = 'uia'
         $case.Rooms[0].Remove('input_file')

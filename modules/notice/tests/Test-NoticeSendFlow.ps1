@@ -5,6 +5,7 @@ $sendScript = Join-Path $modules 'kakao-intake/scripts/notice-send.ps1'
 if (-not [IO.File]::Exists($sendScript)) {
     throw '공지 연결 시험 대기 — 카카오톡 발신 관문이 아직 없습니다.'
 }
+. (Join-Path $modules 'kakao-intake/tests/support/notice-clock.ps1')
 $utf8 = [Text.UTF8Encoding]::new($false)
 $root = Join-Path ([IO.Path]::GetTempPath()) ('staff-notice-flow-' + [Guid]::NewGuid().ToString('N'))
 $checks = 0
@@ -352,6 +353,8 @@ try {
         }
     }
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'check_superseded' '기준을 되돌려도 실패한 재점검 이전의 영수증은 무효'
+    # 발신 기록을 만들고 오늘 이력(Days = 1)으로 조회할 때까지 날짜가 바뀌지 않게 합니다.
+    Wait-NoticeDate 60
     $ready = Invoke-Flow $sendScript $send
     $receiptPath = Join-Path $root ".상태/kakao-intake/notice-checks/$($ready.check_id).json"
     $send = Get-FlowCommand $list Send
@@ -452,6 +455,8 @@ try {
     $current = Invoke-Flow $sendScript $checkedPrivacy
 
     # 같은 글을 다른 방과 사람에게 직접 보냈으면 등록된 조장방의 검토는 가능하다.
+    # 직접 보냄 기록도 아래에서 오늘 이력으로 조회합니다.
+    Wait-NoticeDate 60
     $reviewText = '합성 새 검토 범위의 안내'
     foreach ($number in @(2,5)) {
         $otherItem = $checked.items | Where-Object no -EQ $number
