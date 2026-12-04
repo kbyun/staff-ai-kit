@@ -587,7 +587,7 @@ function Read-NoticeDrafts {
 
 function Get-NoticeEntryContext {
     param($BundleRef, $Item, $FillValues, $SessionData, $Cache, [datetime]$Today)
-    $context = @{ template = $null; basis_files = @(); data = $null; previous = $null; base = $Today; expected = $null; expanded = $null; spans = $null }
+    $context = @{ template = $null; basis_files = @(); data = $null; previous = $null; previous_selection = $null; base = $Today; expected = $null; expanded = $null; spans = $null }
     if ($null -eq $BundleRef -or $BundleRef.id -cnotmatch $script:NoticeId -or
         [Array]::IndexOf(@('지식','기관설정'), $BundleRef.place) -lt 0 -or
         -not (Test-NoticeInt $Item.template 1 99)) { return $context }
@@ -598,9 +598,15 @@ function Get-NoticeEntryContext {
         $data = $verified.definition.data
         $base = ConvertTo-NoticeDate (Get-NoticeField $SessionData.values $data.base_date)
         $previous = $null
-        if ($null -ne $base) { $previous = Find-NoticePrevious $data.work $data.base_date $base $SessionData.id }
-        else { $base = $Today }
-        $Cache.Add($key, @{ verified = $verified; data = $data; previous = $previous; base = $base })
+        $selection = $null
+        if ($null -ne $base) {
+            $previous = Find-NoticePrevious $data.work $data.base_date $base $SessionData.id
+            $selection = [ordered]@{
+                work = $data.work; date_key = $data.base_date; before = $base.ToString('yyyy-MM-dd', $script:NoticeInvariant)
+                exclude = $SessionData.id; selected = $previous.id
+            }
+        } else { $base = $Today }
+        $Cache.Add($key, @{ verified = $verified; data = $data; previous = $previous; previous_selection = $selection; base = $base })
     }
     $cached = $Cache[$key]
     if ($cached.verified.blocked -or -not $BundleRef.bundle_sha256 -or
@@ -624,6 +630,8 @@ function Get-NoticeEntryContext {
     $context.expected = Get-NoticeSendText $context.expanded
     $context.data = $cached.data
     $context.previous = $cached.previous
+    $context.previous_selection = $cached.previous_selection
+    if ($cached.previous) { $context.basis_files += $cached.previous.basis_files }
     $context.base = $cached.base
     return $context
 }
@@ -987,6 +995,7 @@ function Get-NoticeCheck {
         $context = Get-NoticeEntryContext $(if ($item.bundle) { $item.bundle } else { $data.bundle }) $item $fillValues $sessionData $cache $today
         $snapshots[[int]$item.no].basis_files = $context.basis_files
         $snapshots[[int]$item.no].previous_values = $context.previous.values
+        $snapshots[[int]$item.no].previous_selection = $context.previous_selection
         $slots = @(Get-NoticeSlotMatches $text $context)
         if (-not $previousId -and $context.previous) { $previousId = $context.previous.id }
         $targetType = 'unknown'
@@ -1282,8 +1291,14 @@ function New-NoticeList {
         $basis.Add("지식/공지/회차/$($result.data.session).json", $result.data.session_sha256)
         $basis.Add($result.confirmed.relative, $result.confirmed.sha256)
     }
+    $previousSelections = [Collections.Generic.List[object]]::new()
     foreach ($number in $numbers) {
-        foreach ($row in $result.snapshots[$number].basis_files) {
+        $snapshot = $result.snapshots[$number]
+        # 같은 묶음의 문안은 점검에서 읽은 검색 조건을 함께 쓴다.
+        if ($snapshot.previous_selection -and -not $previousSelections.Contains($snapshot.previous_selection)) {
+            $previousSelections.Add($snapshot.previous_selection)
+        }
+        foreach ($row in $snapshot.basis_files) {
             if ($basis.ContainsKey($row.path) -and -not [string]::Equals($basis[$row.path], $row.sha256, [StringComparison]::Ordinal)) {
                 Stop-Notice 'draft_basis_changed' '기준 자료가 달라졌습니다. 초안을 다시 만들어 주세요.'
             }
@@ -1293,17 +1308,25 @@ function New-NoticeList {
     $basisFiles = @(foreach ($key in (Get-NoticeSorted @($basis.Keys))) {
         try {
             $basisPath = Resolve-NoticePath $key @('지식','기관설정','내설정')
-            $actual = if ([IO.File]::Exists($basisPath)) { Get-NoticeHash ([IO.File]::ReadAllBytes($basisPath)) } else { 'missing' }
+            $actual = if ([IO.File]::Exists($basisPath) -or [IO.Directory]::Exists($basisPath)) {
+                Get-NoticeHash ([IO.File]::ReadAllBytes($basisPath))
+            } else { 'missing' }
             if (-not [string]::Equals($actual, $basis[$key], [StringComparison]::Ordinal)) { throw '기준 변경' }
         } catch { Stop-Notice 'draft_basis_changed' '기준 자료가 달라졌습니다. 초안을 다시 만들어 주세요.' }
         [ordered]@{ path = $key; sha256 = $basis[$key] }
     })
+    try {
+        foreach ($selection in $previousSelections) {
+            if (-not (Test-NoticePreviousSelection $selection $basisFiles)) { throw '지난 회차 기준 변경' }
+        }
+    } catch { Stop-Notice 'draft_basis_changed' '지난 회차 기준이 달라졌습니다. 초안을 다시 점검해 주세요.' }
     $reviewKey = Get-NoticeReviewKey $Result.data
     $list = [ordered]@{
-        format = 'staff-notice-list/6'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
+        format = 'staff-notice-list/7'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
         review_key = $reviewKey
         drafts_id = $report.drafts_id; draft_manifest_sha256 = $Result.manifest_sha256
-        created_at = $now.ToString('o'); expires_at = $expires; basis_files = $basisFiles; items = $listItems
+        created_at = $now.ToString('o'); expires_at = $expires; basis_files = $basisFiles
+        previous_selections = $previousSelections.ToArray(); items = $listItems
     }
     $listText = (ConvertTo-Json -InputObject $list -Depth 24) + "`n"
     $listHash = Get-NoticeTextHash $listText
@@ -1349,7 +1372,7 @@ function Get-NoticeContentBasis {
             $snapshot = $Result.snapshots[[int]$item.no]
             [ordered]@{
                 check = $item; file_sha256 = $snapshot.file_sha256; basis_files = $snapshot.basis_files
-                previous_values = $snapshot.previous_values
+                previous_selection = $snapshot.previous_selection; previous_values = $snapshot.previous_values
             }
         })
     }
@@ -1553,7 +1576,7 @@ function Get-NoticeHistory {
                 try { $record = Read-NoticeJson $recordPath } catch { continue }
                 if (-not [string]::Equals($record.dir, $draftDir, [StringComparison]::Ordinal) -or -not [string]::Equals($record.list_id, $id, [StringComparison]::Ordinal) -or $record.items -isnot [array]) { continue }
                 if ([string]::Equals($kind, '보내기목록', [StringComparison]::Ordinal)) {
-                    if ($record.format -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3', 'staff-notice-list/4', 'staff-notice-list/5', 'staff-notice-list/6')) { $lists[$id] = $record }
+                    if ($record.format -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3', 'staff-notice-list/4', 'staff-notice-list/5', 'staff-notice-list/6', 'staff-notice-list/7')) { $lists[$id] = $record }
                     continue
                 }
                 if ($record.format -cne 'staff-notice-result/1') { continue }
@@ -1635,7 +1658,7 @@ try {
             })
             [ordered]@{ bundles = $list }
         }
-        'new-session' { New-NoticeSession }
+        'new-session' { Invoke-NoticeSendLocked { New-NoticeSession } }
         'targets' { Get-NoticeTargets $Work $Change }
         'copy' {
             $copied = Copy-NoticeDraft

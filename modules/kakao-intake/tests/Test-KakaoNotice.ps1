@@ -81,10 +81,10 @@ function New-TestList {
     Write-TestJson $manifest @{ id = $stamp; items = $items }
     $chain = '기관설정/연쇄순서.md'
     $data = [ordered]@{
-        format = 'staff-notice-list/6'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
+        format = 'staff-notice-list/7'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
         draft_manifest_sha256 = Get-KakaoFileHash $manifest
         created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o')
-        basis_files = @(@{ path = $chain; sha256 = Get-KakaoFileHash (Join-Path $Case.Work $chain) }); items = $items
+        basis_files = @(@{ path = $chain; sha256 = Get-KakaoFileHash (Join-Path $Case.Work $chain) }); previous_selections = @(); items = $items
     }
     $relative = "$dir/보내기목록_$id.json"
     $path = Join-Path $Case.Work $relative
@@ -196,7 +196,7 @@ try {
         $null = New-Item -Path $linkTarget -ItemType SymbolicLink -Target $list.Folder
     }
     $null = Invoke-TestNotice $case $list -Result rejected -Reason list_path_invalid -Code 2 -Relative "결과/공지/연결/$([IO.Path]::GetFileName($list.Path))"
-    foreach ($variant in @('expired', 'future', 'duration', 'root', 'file', 'text', 'hash', 'order', 'missing', 'basis_absent', 'basis_invalid', 'basis_duplicate')) {
+    foreach ($variant in @('expired', 'future', 'duration', 'root', 'file', 'text', 'hash', 'order', 'missing', 'basis_absent', 'basis_invalid', 'basis_duplicate', 'selection_absent')) {
         $list = New-TestList $case
         $now = [DateTimeOffset]::Now
         $reason = 'list_format_invalid'
@@ -219,6 +219,7 @@ try {
             'order' { $list.Data.items[0].order = 2 }
             'missing' { [IO.File]::Delete((Join-Path $list.Folder $list.Data.items[0].file)); $reason = 'draft_changed' }
             'basis_absent' { $list.Data.Remove('basis_files') }
+            'selection_absent' { $list.Data.Remove('previous_selections') }
             'basis_invalid' { $list.Data.basis_files = @(@{ path = '지식/공지/회차/../시험.json'; sha256 = 'a' * 64 }) }
             'basis_duplicate' {
                 $list.Data.basis_files = @(@{ path = '지식/공지/회차/시험.json'; sha256 = 'a' * 64 }, @{ path = '지식/공지/회차/시험.json'; sha256 = 'b' * 64 })
@@ -483,6 +484,7 @@ try {
                     list_format = $proofList.Data.format; dir = $proofList.Data.dir
                     review_key = $proofList.Data.review_key; list_id = $proofList.Data.list_id
                     list_sha256 = Get-KakaoFileHash $proofList.Path; basis_files = $proofList.Data.basis_files
+                    previous_selections = $proofList.Data.previous_selections
                     files = @(
                         @{ path = $proofList.Relative; sha256 = Get-KakaoFileHash $proofList.Path }
                         @{ path = "$($proofList.Data.dir)/초안묶음.json"; sha256 = $proofList.Data.draft_manifest_sha256 }

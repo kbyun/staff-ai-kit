@@ -66,7 +66,8 @@ function Test-KakaoNoticeBasis {
         $paths = @($Basis | ForEach-Object path)
         foreach ($row in $Basis) {
             $file = Resolve-KakaoFile $Root $row.path @('지식','기관설정','내설정') -AllowMissing
-            if (-not [string]::Equals((Get-KakaoOptionalHash $file), $row.sha256, [StringComparison]::Ordinal)) { return $false }
+            if ([IO.Directory]::Exists($file) -or
+                -not [string]::Equals((Get-KakaoOptionalHash $file), $row.sha256, [StringComparison]::Ordinal)) { return $false }
             if ($row.path -cmatch '\A지식/공지/회차/([0-9A-Za-z가-힣][0-9A-Za-z가-힣_-]{0,39}\.json)\z') {
                 $confirmedPath = "지식/공지/회차확정/$($Matches[1])"
                 # 확정 이력이 생긴 뒤에는 그 이력을 고정하지 않은 이전 목록도 다시 검토한다.
@@ -75,6 +76,20 @@ function Test-KakaoNoticeBasis {
                     if ([IO.File]::Exists($confirmed) -or [IO.Directory]::Exists($confirmed)) { return $false }
                 }
             }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Test-KakaoNoticeDraftBasis {
+    param([string]$Root, $Snapshot)
+    if ($Snapshot.previous_selections -isnot [array] -or -not (Test-KakaoNoticeBasis $Root $Snapshot.basis_files)) { return $false }
+    if ($Snapshot.previous_selections.Count -eq 0) { return $true }
+    try {
+        # 배포된 키트와 저장소 모두 같은 모듈 상대 경로를 쓴다.
+        . (Join-Path $PSScriptRoot '../../notice/skills/staff-notice-send/notice-common.ps1')
+        foreach ($selection in $Snapshot.previous_selections) {
+            if (-not (Test-NoticePreviousSelection $selection $Snapshot.basis_files -Root $Root)) { return $false }
         }
         return $true
     } catch { return $false }
@@ -163,7 +178,7 @@ function Get-KakaoNoticeConfigHash {
 function Test-KakaoNoticeLatest {
     param($Paths, $Snapshot)
     try {
-        if ($Snapshot.list_format -cne 'staff-notice-list/6' -or $Snapshot.review_key -cnotmatch '\A[a-f0-9]{64}\z') { return $false }
+        if ($Snapshot.list_format -cne 'staff-notice-list/7' -or $Snapshot.review_key -cnotmatch '\A[a-f0-9]{64}\z') { return $false }
         $file = Resolve-KakaoFile $Paths.Root ".상태/notice/latest/$($Snapshot.review_key).json" @('.상태')
         $current = Read-KakaoJson $file
         return ($current.dir -is [string] -and $current.dir -ceq $Snapshot.dir -and
@@ -175,7 +190,7 @@ function Test-KakaoNoticeLatest {
 function Get-KakaoNoticeSnapshotBlock {
     param($Paths, $Snapshot, [string]$ConfigHash, [string]$PrivacyHash)
     if (-not (Test-KakaoNoticeLatest $Paths $Snapshot)) { return 'list_superseded' }
-    if (-not (Test-KakaoNoticeBasis $Paths.Root $Snapshot.basis_files)) { return 'draft_basis_changed' }
+    if (-not (Test-KakaoNoticeDraftBasis $Paths.Root $Snapshot)) { return 'draft_basis_changed' }
     try {
         if ((Get-KakaoNoticeConfigHash $Paths) -cne $ConfigHash) { return 'configuration_changed' }
         foreach ($row in $Snapshot.files) {

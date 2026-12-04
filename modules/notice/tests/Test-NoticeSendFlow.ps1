@@ -372,7 +372,7 @@ try {
     Assert-Flow ($history.rows.status -join ',') 'send_unconfirmed,send_unconfirmed' '결과 파일 유실 두 방을 확인 안 됨으로 표시'
     Assert-Flow (Get-FlowHash $confirmed.confirmed_path) $confirmedHash '모의 발신과 결과 미확인도 내용 확정 기록을 변경하지 않음'
     Assert-Flow (($history.rows.no | Sort-Object) -join ',') '2,4' '남은 목록에서 초안 번호 찾기'
-    foreach ($version in 1..5) {
+    foreach ($version in 1..6) {
         $listData.format = "staff-notice-list/$version"
         Write-FlowJson $list.list_path $listData
         $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
@@ -391,6 +391,7 @@ try {
     try {
         Assert-Flow (Invoke-IsolatedFlow $draftScript ($inputs + @{ Items = '2' }) 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 새 목록을 공개하지 못함'
         Assert-Flow (Invoke-IsolatedFlow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '4' } 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 직접 보냄 기록을 확정하지 못함'
+        Assert-Flow (Invoke-IsolatedFlow $draftScript @{ Action = 'new-session'; Session = '잠금_시험'; Work = '○○캠프' } 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 지난 회차 후보를 추가하지 못함'
         $edits = New-FlowRevisionInput @{ texts = @{ '4' = '잠금 중 수정 시도' } }
         Assert-Flow (Invoke-IsolatedFlow $draftScript @{ Action = 'revise'; Dir = $draft.dir; Edits = $edits } 2).error 'notice_busy' '발신 잠금 중 새 후보 확정 불가'
         Assert-Flow (Invoke-IsolatedFlow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason 'lock_busy' '발신 프로세스의 경합 차단'
@@ -510,6 +511,111 @@ try {
     $rows = Get-Content -LiteralPath (Join-Path $root '.상태/kakao-intake/sent.jsonl') -Encoding UTF8
     Assert-Flow @($rows).Count 4 '후속 검토와 차단 중 새 발신 예약이나 결과 행 없음'
     Assert-Flow (Get-FlowHash $confirmed.confirmed_path) $confirmedHash '발송 차단, 대체 목록과 직접 보냄 기록에도 확정 내용 유지'
+    # 새 목록은 지난 회차 원본과 확정 이력, 아무 회차도 선택하지 않은 상태까지 고정한다.
+    $formerDate = [datetime]::Today.AddDays(10).ToString('yyyy-MM-dd')
+    $nearerDate = [datetime]::Today.AddDays(15).ToString('yyyy-MM-dd')
+    $currentDate = [datetime]::Today.AddDays(20).ToString('yyyy-MM-dd')
+    $laterDate = [datetime]::Today.AddDays(25).ToString('yyyy-MM-dd')
+    $sourceDate = [datetime]::Today.AddDays(-20).ToString('yyyy-MM-dd')
+    Write-FlowFile '지식/받은자료/회차근거.txt' "회차 근거 합성 안내`n$sourceDate`n구관"
+    $basisSource = Invoke-Flow $draftScript @{ Action = 'save-source'; From = '지식/받은자료/회차근거.txt'; Bundle = '회차근거' }
+    Write-FlowJson '지식/공지/템플릿/회차근거/묶음.json' @{
+        format = 'staff-notice-bundle/1'; id = '회차근거'; name = '회차 근거 합성 공지'; work = '○○캠프'
+        source = $basisSource.path.Substring('지식/공지/'.Length); source_sha256 = $basisSource.sha256
+        source_values = @{ 날짜 = $sourceDate; 장소 = '구관' }; base_date = '날짜'; created = $stamp
+        blanks = @(@{ name = '날짜'; type = 'date' }, @{ name = '장소'; type = 'text' })
+        messages = @(@{ no = 1; title = '회차 안내'; target = '조장방'; lines = @(1,3); fills = @(
+            @{ blank = '날짜'; format = 'yyyy-MM-dd'; original = $sourceDate; occurrence = 'all' }
+            @{ blank = '장소'; original = '구관'; occurrence = 'all' }
+        ) })
+    }
+    $null = Invoke-Flow $draftScript @{ Action = 'build'; Bundle = '회차근거' }
+    function New-FlowBasisSession {
+        param([string]$Id, [string]$Date, [string]$Location)
+        $session = Invoke-Flow $draftScript @{ Action = 'new-session'; Session = $Id; Work = '○○캠프'; BaseDate = $Date }
+        $data = Get-Content -LiteralPath (Join-Path $root $session.path) -Raw -Encoding UTF8 | ConvertFrom-Json
+        $data.values.날짜 = $Date
+        $data.values.장소 = $Location
+        Write-FlowJson $session.path $data
+        return $session.path
+    }
+    $null = New-FlowBasisSession '근거_현재' $currentDate '중앙관'
+    $basisDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '회차근거'; Session = '근거_현재' }
+    $bodyPath = "$($basisDraft.dir)/$($basisDraft.items[0].file)"
+    $bodyText = [IO.File]::ReadAllText((Join-Path $root $bodyPath))
+    $revision = New-FlowRevisionInput @{ texts = @{ '1' = ($bodyText.TrimEnd() + "`n새별관 안내 확인") } }
+    $basisDraft = Invoke-Flow $draftScript @{ Action = 'revise'; Dir = $basisDraft.dir; Edits = $revision }
+    $basisListArgs = @{ Action = 'review-list'; Dir = $basisDraft.dir }
+    $basisReviewArgs = @{ Action = 'review-content'; PrivacySha256 = $script:privacyHash }
+    $basisConfirmArgs = @{ Action = 'confirm'; PrivacySha256 = $script:privacyHash }
+    $basisList = Invoke-Flow $draftScript $basisListArgs
+    $listData = Get-Content -LiteralPath (Join-Path $root $basisList.list_path) -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Flow $listData.previous_selections.Count 1 '선택할 과거 회차가 없어도 검색 조건 저장'
+    Assert-Flow $listData.previous_selections[0].selected $null '지난 회차 선택 없음'
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    $formerPath = New-FlowBasisSession '근거_앞' $laterDate '서관'
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    Assert-Flow $basisReady.result 'ready' '뒤 회차 추가는 지난 회차 선택에 영향 없음'
+    $formerDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '회차근거'; Session = '근거_앞' }
+    $formerRevision = New-FlowRevisionInput @{ values = @{ 날짜 = $formerDate } }
+    $formerDraft = Invoke-Flow $draftScript @{ Action = 'revise'; Dir = $formerDraft.dir; Edits = $formerRevision }
+    $formerReview = Invoke-Flow $draftScript ($basisReviewArgs + @{ Dir = $formerDraft.dir })
+    $formerConfirmed = Invoke-Flow $draftScript ($basisConfirmArgs + @{ Dir = $formerDraft.dir; ReviewSha256 = $formerReview.review_sha256 })
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id) 2).reason 'draft_basis_changed' '날짜 확정으로 지난 회차가 새로 선택되면 이전 발송 승인 거부'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 2).reason 'draft_basis_changed' '선택 없음이 바뀌면 이전 목록 점검 거부'
+
+    $basisReview = Invoke-Flow $draftScript ($basisReviewArgs + @{ Dir = $basisDraft.dir })
+    [IO.File]::AppendAllText((Join-Path $root $formerPath), "`n", $utf8)
+    Assert-Flow (Invoke-Flow $draftScript ($basisConfirmArgs + @{ Dir = $basisDraft.dir; ReviewSha256 = $basisReview.review_sha256 }) 2).error 'content_review_changed' '지난 회차 원본 바이트만 바뀌어도 내용 확정 거부'
+
+    $basisList = Invoke-Flow $draftScript $basisListArgs
+    $listData = Get-Content -LiteralPath (Join-Path $root $basisList.list_path) -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Flow $listData.previous_selections[0].selected '근거_앞' '실제로 읽은 지난 회차를 목록에 저장'
+    Assert-Flow ($listData.basis_files | Where-Object path -CEQ $formerPath).sha256 (Get-FlowHash $formerPath) '지난 회차 원본의 바이트 해시'
+    Assert-Flow ($listData.basis_files | Where-Object path -CEQ $formerConfirmed.confirmed_path).sha256 (Get-FlowHash $formerConfirmed.confirmed_path) '지난 회차 확정 이력의 바이트 해시'
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    $formerFullPath = Join-Path $root $formerPath
+    $formerBytes = [IO.File]::ReadAllBytes($formerFullPath)
+    try {
+        [IO.File]::AppendAllText($formerFullPath, "`n", $utf8)
+        Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id) 2).reason 'draft_basis_changed' '지난 회차 원본만 바뀌어도 발송 승인 거부'
+        Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 2).reason 'draft_basis_changed' '지난 회차 원본만 바뀌어도 목록 점검 거부'
+    } finally { [IO.File]::WriteAllBytes($formerFullPath, $formerBytes) }
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    $formerRevision = New-FlowRevisionInput @{ values = @{ 장소 = '새별관' } }
+    $formerDraft = Invoke-Flow $draftScript @{ Action = 'revise'; Dir = $formerDraft.dir; Edits = $formerRevision; RefreshBasis = $true }
+    $formerReview = Invoke-Flow $draftScript ($basisReviewArgs + @{ Dir = $formerDraft.dir })
+    $null = Invoke-Flow $draftScript ($basisConfirmArgs + @{ Dir = $formerDraft.dir; ReviewSha256 = $formerReview.review_sha256 })
+    $fresh = Invoke-Flow $draftScript @{ Action = 'check'; Dir = $basisDraft.dir } 1
+    Assert-Flow ($fresh.items.findings | Where-Object code -CEQ 'stale_value').text '새별관' '새로 확정한 지난 장소가 현재 초안에 남아 있으면 차단'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id) 2).reason 'draft_basis_changed' '지난 장소 변경 뒤 승인 영수증 발신 거부'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 2).reason 'draft_basis_changed' '지난 장소 변경 뒤 기존 목록 점검 거부'
+
+    $revision = New-FlowRevisionInput @{ texts = @{ '1' = $bodyText } }
+    $basisDraft = Invoke-Flow $draftScript @{ Action = 'revise'; Dir = $basisDraft.dir; Edits = $revision }
+    $basisListArgs.Dir = $basisDraft.dir
+    $basisList = Invoke-Flow $draftScript $basisListArgs
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    $null = New-FlowBasisSession '근거_사이' $nearerDate '중간관'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id) 2).reason 'draft_basis_changed' '더 가까운 과거 회차가 생기면 발신 거부'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 2).reason 'draft_basis_changed' '더 가까운 과거 회차가 생기면 재점검 거부'
+
+    $basisList = Invoke-Flow $draftScript $basisListArgs
+    $listData = Get-Content -LiteralPath (Join-Path $root $basisList.list_path) -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Flow $listData.previous_selections[0].selected '근거_사이' '새 목록은 더 가까운 회차 선택'
+    Assert-Flow ($listData.basis_files | Where-Object path -CEQ '지식/공지/회차확정/근거_사이.json').sha256 'missing' '선택된 지난 회차의 확정값 부재도 저장'
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    $nearerDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '회차근거'; Session = '근거_사이' }
+    $nearerReview = Invoke-Flow $draftScript ($basisReviewArgs + @{ Dir = $nearerDraft.dir })
+    $null = Invoke-Flow $draftScript ($basisConfirmArgs + @{ Dir = $nearerDraft.dir; ReviewSha256 = $nearerReview.review_sha256 })
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id) 2).reason 'draft_basis_changed' '지난 회차 최초 확정이 같은 값이어도 승인 무효'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 2).reason 'draft_basis_changed' '지난 회차 최초 확정이 같은 값이어도 목록 점검 거부'
+    Assert-Flow @(Get-Content -LiteralPath (Join-Path $root '.상태/kakao-intake/sent.jsonl') -Encoding UTF8).Count 4 '지난 회차 검토와 거부 동안 발신 예약과 결과 행 추가 없음'
+    $basisList = Invoke-Flow $draftScript $basisListArgs
+    $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
+    Assert-Flow $basisReady.result 'ready' '새로 검토한 지난 회차 기준으로 모의 점검 정상'
+    $basisSent = Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id)
+    Assert-Flow $basisSent.items[0].status 'simulated' '새 기준의 모의 발송 정상'
     Write-Output "공지 두 모듈 연결 시험 ${checks}개 확인 통과"
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }

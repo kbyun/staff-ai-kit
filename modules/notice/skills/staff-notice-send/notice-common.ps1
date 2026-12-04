@@ -123,12 +123,12 @@ function Assert-NoticePathAttributes {
 }
 
 function Resolve-NoticePath {
-    param([string]$Relative, [string[]]$AllowedRoots = @('지식','기관설정','내설정','결과'))
+    param([string]$Relative, [string[]]$AllowedRoots = @('지식','기관설정','내설정','결과'), [string]$Root = $script:NoticeRoot)
     $parts = $Relative -split '[\\/]'
     if ([Array]::IndexOf($AllowedRoots, $parts[0]) -lt 0) {
         Stop-Notice 'path_invalid' '업무 폴더 안에서 지정된 파일이나 폴더를 골라 주세요.'
     }
-    $path = $script:NoticeRoot
+    $path = $Root
     Assert-NoticePathAttributes $path ([IO.File]::GetAttributes($path))
     foreach ($part in $parts) {
         if ($part -match '^\s*$|^\.{1,2}$|[:*?"<>|\p{Cc}]' -or -not [string]::Equals($part, $part.Trim(), [StringComparison]::Ordinal) -or
@@ -773,9 +773,9 @@ function Get-NoticeWorkBlanks {
 }
 
 function Read-NoticeSession {
-    param([string]$Id, $Types, [ref]$Sha256)
+    param([string]$Id, $Types, [ref]$Sha256, [string]$Root = $script:NoticeRoot)
     if ($Id -cnotmatch $script:NoticeId) { Stop-Notice 'session_invalid' '회차 이름을 확인해 주세요.' }
-    $path = Resolve-NoticePath "지식/공지/회차/$Id.json"
+    $path = Resolve-NoticePath "지식/공지/회차/$Id.json" -Root $Root
     if (-not [IO.File]::Exists($path)) { Stop-Notice 'session_missing' '회차 값 파일을 찾지 못했습니다.' }
     try {
         $bytes = [IO.File]::ReadAllBytes($path)
@@ -783,17 +783,21 @@ function Read-NoticeSession {
         if ($null -ne $Sha256) { $Sha256.Value = Get-NoticeHash $bytes }
     }
     catch { Stop-Notice 'session_invalid' '회차 값 파일을 읽을 수 없습니다.' }
-    if ($data.format -cne 'staff-notice-session/1' -or $data.id -isnot [string] -or
-        -not [string]::Equals($data.id, $Id, [StringComparison]::Ordinal) -or
-        $data.work -isnot [string] -or -not $data.work.Trim() -or -not (Test-NoticeObject $data.values) -or
-        -not (Test-NoticeTimestamp $data.updated)) {
+    $entryId = Get-NoticeField $data 'id'
+    $workName = Get-NoticeField $data 'work'
+    $values = Get-NoticeField $data 'values'
+    if ((Get-NoticeField $data 'format') -cne 'staff-notice-session/1' -or $entryId -isnot [string] -or
+        -not [string]::Equals($entryId, $Id, [StringComparison]::Ordinal) -or
+        $workName -isnot [string] -or -not $workName.Trim() -or -not (Test-NoticeObject $values) -or
+        -not (Test-NoticeTimestamp (Get-NoticeField $data 'updated'))) {
         Stop-Notice 'session_invalid' '회차 값 파일의 이름, 업무와 형식을 확인해 주세요.'
     }
-    Update-NoticeValueText $data.values
-    foreach ($name in $data.values.PSObject.Properties.Name) {
+    Update-NoticeValueText $values
+    foreach ($field in $values.PSObject.Properties) {
+        $name = $field.Name
         $type = 'text'
         if ($null -ne $Types -and $Types.ContainsKey($name)) { $type = $Types[$name] }
-        if (-not (Test-NoticeValue (Get-NoticeField $data.values $name) $type)) {
+        if (-not (Test-NoticeValue $field.Value $type)) {
             Stop-Notice 'session_invalid' "회차 값 파일의 「$name」을 확인해 주세요."
         }
     }
@@ -801,9 +805,9 @@ function Read-NoticeSession {
 }
 
 function Read-NoticeConfirmedSession {
-    param($SessionData)
+    param($SessionData, [string]$Root = $script:NoticeRoot)
     $relative = "지식/공지/회차확정/$($SessionData.id).json"
-    $path = Resolve-NoticePath $relative
+    $path = Resolve-NoticePath $relative -Root $Root
     $result = @{ relative = $relative; path = $path; sha256 = 'missing'; revisions = @(); latest = $null }
     if (-not [IO.File]::Exists($path) -and -not [IO.Directory]::Exists($path)) { return $result }
     try {
@@ -828,30 +832,61 @@ function Read-NoticeConfirmedSession {
 }
 
 function Find-NoticePrevious {
-    param([string]$WorkName, [string]$DateKey, [datetime]$Before, [string]$ExcludeId)
+    param([string]$WorkName, [string]$DateKey, [datetime]$Before, [string]$ExcludeId, [string]$Root = $script:NoticeRoot)
     if (-not $DateKey) { return }
-    $path = Resolve-NoticePath '지식/공지/회차'
+    $path = Resolve-NoticePath '지식/공지/회차' -Root $Root
     if (-not [IO.Directory]::Exists($path)) { return }
     $best = $null
     $bestDate = [datetime]::MinValue
-    $ids = @((Get-ChildItem -LiteralPath $path -File -Filter '*.json').BaseName)
+    $ids = @(Get-ChildItem -LiteralPath $path -File -Filter '*.json' | ForEach-Object BaseName)
     foreach ($id in (Get-NoticeSorted $ids)) {
         if ($id -cnotmatch $script:NoticeId -or [string]::Equals($id, $ExcludeId, [StringComparison]::Ordinal)) { continue }
-        try { $entry = Read-NoticeSession $id $null }
+        $sessionSha = $null
+        try { $entry = Read-NoticeSession $id $null ([ref]$sessionSha) -Root $Root }
         catch {
             if ($_.Exception.Data['notice_code'] -cne 'session_invalid') { throw }
             continue
         }
         if (-not [string]::Equals($entry.work, $WorkName, [StringComparison]::Ordinal)) { continue }
-        $confirmed = Read-NoticeConfirmedSession $entry
+        $confirmed = Read-NoticeConfirmedSession $entry -Root $Root
         $values = if ($confirmed.latest) { $confirmed.latest.values } else { $entry.values }
         $date = ConvertTo-NoticeDate (Get-NoticeField $values $DateKey)
         if ($null -ne $date -and $date -lt $Before -and ($null -eq $best -or $date -gt $bestDate)) {
             $bestDate = $date
-            $best = @{ id = $entry.id; values = $values; date = $date }
+            $best = @{
+                id = $entry.id; values = $values; date = $date
+                basis_files = @(
+                    [ordered]@{ path = "지식/공지/회차/$id.json"; sha256 = $sessionSha }
+                    [ordered]@{ path = $confirmed.relative; sha256 = $confirmed.sha256 }
+                )
+            }
         }
     }
     return $best
+}
+
+# 초안을 읽을 때의 검색 조건으로 같은 회차가 선택되는지 확인한다.
+# 선택되지 않았던 경우에도 다시 검색하고, 선택된 파일은 같은 판독에서 얻은 해시를 비교한다.
+function Test-NoticePreviousSelection {
+    param($Selection, $BasisFiles, [string]$Root = $script:NoticeRoot)
+    $workName = Get-NoticeField $Selection 'work'
+    $dateKey = Get-NoticeField $Selection 'date_key'
+    $before = ConvertTo-NoticeDate (Get-NoticeField $Selection 'before')
+    $exclude = Get-NoticeField $Selection 'exclude'
+    $selected = Get-NoticeField $Selection 'selected' ''
+    if ($workName -isnot [string] -or -not $workName.Trim() -or
+        $dateKey -isnot [string] -or $dateKey -cnotmatch $script:NoticeBlank -or $null -eq $before -or
+        $exclude -isnot [string] -or $exclude -cnotmatch $script:NoticeId -or
+        ($null -ne $selected -and ($selected -isnot [string] -or $selected -cnotmatch $script:NoticeId))) { return $false }
+
+    $previous = Find-NoticePrevious $workName $dateKey $before $exclude -Root $Root
+    if ($null -eq $previous) { return ($null -eq $selected) }
+    if ($previous.id -cne $selected) { return $false }
+    foreach ($row in $previous.basis_files) {
+        $approved = $BasisFiles | Where-Object path -CEQ $row.path
+        if ($approved.sha256 -cne $row.sha256) { return $false }
+    }
+    return $true
 }
 
 function Get-NoticeRoomSettings {

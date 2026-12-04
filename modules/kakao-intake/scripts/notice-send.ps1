@@ -35,15 +35,16 @@ function Read-KakaoNoticeList {
     $draftsId = Get-KakaoField $list 'drafts_id'
     $dirRelative = $relative.Substring(0, $relative.LastIndexOf([char]'/'))
     $items = Get-KakaoField $list 'items'
-    if ((Get-KakaoField $list 'format') -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3', 'staff-notice-list/4', 'staff-notice-list/5')) { throw 'list_review_required' }
-    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/6' -or
+    if ((Get-KakaoField $list 'format') -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3', 'staff-notice-list/4', 'staff-notice-list/5', 'staff-notice-list/6')) { throw 'list_review_required' }
+    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/7' -or
         $id -isnot [string] -or $id -cnotmatch '\A[a-f0-9]{32}\z' -or
         -not [string]::Equals($parts[-1], "보내기목록_${id}.json", [StringComparison]::Ordinal) -or $dir -isnot [string] -or
         -not [string]::Equals($dir.Replace('\', '/'), $dirRelative, [StringComparison]::Ordinal) -or
         $draftsId -isnot [string] -or -not [string]::Equals($draftsId, $parts[-2], [StringComparison]::Ordinal) -or
         $items -isnot [array] -or $items.Count -lt 1) { throw 'list_format_invalid' }
     $basis = Get-KakaoField $list 'basis_files'
-    if (-not (Test-KakaoNoticeBasisFormat $basis)) { throw 'list_format_invalid' }
+    $previousSelections = Get-KakaoField $list 'previous_selections'
+    if ($previousSelections -isnot [array] -or -not (Test-KakaoNoticeBasisFormat $basis)) { throw 'list_format_invalid' }
     $reviewKey = Get-KakaoField $list 'review_key'
     $manifestHash = Get-KakaoField $list 'draft_manifest_sha256'
     $orgChain = @($basis | Where-Object path -CEQ '기관설정/연쇄순서.md')
@@ -56,14 +57,14 @@ function Read-KakaoNoticeList {
     if (-not [string]::Equals($root, $Paths.Root, [StringComparison]::Ordinal)) { throw 'list_work_dir_mismatch' }
     $snapshot = [ordered]@{
         list_format = $list.format; dir = $dirRelative; review_key = $reviewKey
-        list_id = $id; list_sha256 = $ListSha256; basis_files = $basis
+        list_id = $id; list_sha256 = $ListSha256; basis_files = $basis; previous_selections = $previousSelections
     }
     if ($Mode -ceq 'Check' -and (Test-KakaoNoticeLatest $Paths $snapshot)) {
         # 이 목록의 재점검이 시작됐으므로, 뒤 검사에서 막혀도 이전 점검은 쓸 수 없다.
         $Output.list_id = $id
         Write-KakaoNoticeLog $Paths 'start' $Output
     }
-    if (-not (Test-KakaoNoticeBasis $Paths.Root $basis)) { throw 'draft_basis_changed' }
+    if (-not (Test-KakaoNoticeDraftBasis $Paths.Root $snapshot)) { throw 'draft_basis_changed' }
     try {
         $created = ConvertTo-KakaoTime (Get-KakaoField $list 'created_at')
         $expires = ConvertTo-KakaoTime (Get-KakaoField $list 'expires_at')
@@ -226,7 +227,7 @@ function Send-KakaoNoticeItem {
         return 'members_changed'
     }
 
-    if (-not (Test-KakaoNoticeBasis $Paths.Root $List.Data.basis_files)) { return 'draft_basis_changed' }
+    if (-not (Test-KakaoNoticeDraftBasis $Paths.Root $List.Snapshot)) { return 'draft_basis_changed' }
     $id = [Guid]::NewGuid().ToString('N')
     $gateStarted = Get-KakaoProcessStart $PID
     $attempt = [ordered]@{
