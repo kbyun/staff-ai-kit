@@ -17,6 +17,7 @@ $slug = '\A[a-z][a-z0-9-]{0,31}\z'
 $guidPattern = '\A[a-f0-9]{32}\z'
 $hashPattern = '\A[A-F0-9]{64}\z'
 $idPattern = '\ASIM-[0-9]{4}\z'
+$reviewSchema = 'staff-roster-change/3'
 $valuePatterns = @{ group = '\A[1-9][0-9]?조\z'; status = '\A(?:참가|대기|취소)\z' }
 $unavailable = @{
     print = '인쇄물·현장 물품은 교체 여부와 수량 확인이 필요합니다.'
@@ -308,6 +309,70 @@ function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
     return $plan
 }
 
+function Get-RoutingBody([string]$Text) {
+    $fenceEnd = $null
+    $htmlEnd = $null
+    $lines = foreach ($line in ($Text -split '\r\n|\n|\r')) {
+        # Keep block boundaries so removing an example cannot join two table fragments.
+        if ($fenceEnd) {
+            if ($line -cmatch $fenceEnd) { $fenceEnd = $null }
+            ''
+            continue
+        }
+        if ($htmlEnd) {
+            if ($line -match $htmlEnd) { $htmlEnd = $null }
+            ''
+            continue
+        }
+        if ($line -cmatch '\A {0,3}(?<fence>`{3,}|~{3,})(?<info>.*)\z') {
+            $fence = $Matches.fence
+            if ($fence[0] -eq '~' -or -not $Matches.info.Contains('`')) {
+                $fenceEnd = '\A {0,3}' + $fence[0] + '{' + $fence.Length + ',}[ \t]*\z'
+                ''
+                continue
+            }
+        }
+        if ($line -cmatch '\A(?: {4}| {0,3}\t)') {
+            ''
+            continue
+        }
+        if ($line -cmatch '\A {0,3}(?:<!--|<\?|<!\[CDATA\[|<![A-Z])') {
+            $htmlEnd = switch -Regex ($Matches[0].TrimStart()) {
+                '^<!--' { '-->' }
+                '^<\?' { '\?>' }
+                '^<!\[' { '\]\]>' }
+                default { '>' }
+            }
+            if ($line -match $htmlEnd) { $htmlEnd = $null }
+            ''
+            continue
+        }
+        if ($line -match '\A {0,3}<(?<tag>pre|script|style|textarea)(?=[ \t>]|\z)') {
+            $htmlEnd = '</' + $Matches.tag + '>'
+            if ($line -match $htmlEnd) { $htmlEnd = $null }
+            ''
+            continue
+        }
+        if ($line -cmatch '\A {0,3}</?[A-Za-z][A-Za-z0-9-]*(?=[ \t/>]|\z)') {
+            $htmlEnd = '\A[ \t]*\z'
+            ''
+            continue
+        }
+        if ($line -cnotmatch '\A {0,3}>' -and $line.Contains('<!--')) {
+            # Ignore escaped markers and markers in a closed inline code span.
+            $comments = [regex]::Matches($line, '\\.|(?<!`)(?<ticks>`+)(?!`).*?(?<!`)\k<ticks>(?!`)|<!--(?:(?:.*?)-->|(?<open>.*)\z)')
+            $lastComment = $comments | Where-Object { $_.Value.StartsWith('<!--') } | Select-Object -Last 1
+            if ($lastComment) {
+                if ($lastComment.Groups['open'].Success) { $htmlEnd = '-->' }
+                ''
+                continue
+            }
+        }
+        $line
+    }
+    return $lines -join "`n"
+}
+
 function Read-RoutingTable([string[]]$Lines, [string]$Title) {
     $heading = '\A#{2,3} ' + [regex]::Escape($Title) + '\z'
     $index = -1
@@ -319,7 +384,7 @@ function Read-RoutingTable([string[]]$Lines, [string]$Title) {
     if ($index -lt 0) { return }
     while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*(?:>|$)') { $index++ }
     $rows = [Collections.Generic.List[object]]::new()
-    while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*\|') {
+    while ($index -lt $Lines.Count -and $Lines[$index] -match '^ {0,3}\|') {
         $line = $Lines[$index].Trim()
         if ($line.Contains('\|')) { return }
         $line = $line.Substring(1)
@@ -343,7 +408,7 @@ function Test-RoutingTargets($Plan, $Basis) {
     if (-not $Basis -or -not $Plan.routing_work -or -not $Plan.targets.Count) { return $false }
     try { $decoded = Read-Utf8 $Basis.bytes }
     catch { return $false }
-    $body = $decoded.text.Replace("`r`n", "`n")
+    $body = Get-RoutingBody $decoded.text
     $blocks = [regex]::Matches($body, '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
     $workBlock = @($blocks | Where-Object { $_.Groups['name'].Value.Trim() -ceq $Plan.routing_work })
     if ($workBlock.Count -ne 1) { return $false }
@@ -377,7 +442,7 @@ function Test-RoutingTargets($Plan, $Basis) {
     return $true
 }
 
-function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$RoutingHash) {
+function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$RoutingHash, [bool]$IsPending = $false) {
     if ($Record.id -cnotmatch $guidPattern -or $Record.sha256 -cnotmatch $hashPattern) { Stop-Change 'history_invalid' }
     $resultRoot = Get-Folder (Get-Folder $work '결과') '변경영향'
     $caseFolder = Get-Folder (Get-Folder $resultRoot '후보') $Case
@@ -403,6 +468,17 @@ function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$R
     }
     $actualNames = @(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object { $_.Name })
     if (Compare-Object $expectedNames $actualNames -CaseSensitive) { Stop-Change 'candidate_changed' }
+    if ($review.schema -cne $reviewSchema) {
+        $hasUncheckedTargets = $review.routing.state -ceq 'verified' -or $review.routing.targets.Count -gt 0
+        if ($IsPending -and ($review.schema -cne 'staff-roster-change/2' -or $hasUncheckedTargets)) {
+            Stop-Change 'review_needs_refresh'
+        }
+        if ($hasUncheckedTargets) {
+            # Keep confirmed files usable while retiring routing evidence from the old parser.
+            $review.routing | Add-Member -NotePropertyName state -NotePropertyValue 'needs_confirmation' -Force
+            $review.routing | Add-Member -NotePropertyName targets -NotePropertyValue @() -Force
+        }
+    }
     return @{ review = $review; files = $tables }
 }
 
@@ -444,12 +520,18 @@ function Test-BasisFailure([string]$Code) {
         'approved_source_missing','candidate_changed','basis_changed','routing_basis_changed','file_too_large','review_needs_refresh')
 }
 
-function Get-FileCheck($Entry, $Source, [string]$TargetId, $Patch) {
+function Get-FileCheck($Entry, $Source, [string]$TargetId, $Patch, [string]$SourceFailure) {
     $result = @{ id = $Entry.id; candidate_created = $false }
     if ($Entry.kind -cnotin @('csv','tsv')) {
         $result.status = $Entry.kind
         $result.reason = $unavailable[$Entry.kind]
         return @{ result = $result }
+    }
+    if ($SourceFailure) {
+        $result.status = 'source_unavailable'
+        $result.code = $SourceFailure
+        $result.reason = $fileReasons[$SourceFailure]
+        return @{ result = $result; blocked = $SourceFailure }
     }
     try { $table = Read-Table $Source $Entry.kind }
     catch {
@@ -458,6 +540,11 @@ function Get-FileCheck($Entry, $Source, [string]$TargetId, $Patch) {
         $result.code = $code
         $result.reason = $fileReasons[$code]
         return @{ result = $result; blocked = $code }
+    }
+    if (-not $TargetId) {
+        $result.status = 'not_created'
+        $result.reason = '다른 입력 파일을 확인하지 못해 후보 묶음이 만들어지지 않았습니다.'
+        return @{ result = $result }
     }
     $row = $table.rows[$TargetId]
     $blocked = $null
@@ -545,19 +632,32 @@ function Invoke-Change {
             $routingBasis = Read-LocalFile $routingPath 'routing_basis_changed'
             $routingHash = $routingBasis.hash
         }
-        $inputFolder = Get-Folder (Get-Folder (Get-Folder $work '지식') '명단변경연습') $Case
+        $inputFolderFailure = $null
+        try { $inputFolder = Get-Folder (Get-Folder (Get-Folder $work '지식') '명단변경연습') $Case }
+        catch { $inputFolderFailure = Get-ChangeCode $_.Exception }
         $sources = @{}
+        $sourceFailures = @{}
+        $firstSourceFailure = $inputFolderFailure
         foreach ($entry in $scope.files) {
-            if ($entry.kind -cin @('csv','tsv')) {
+            if ($entry.kind -cnotin @('csv','tsv')) { continue }
+            $code = $inputFolderFailure
+            if (-not $code) {
                 try {
                     $sources[$entry.id] = Read-LocalFile (Join-Path $inputFolder ($entry.id + '.' + $entry.kind)) 'approved_source_missing'
                 }
-                catch {
-                    $code = Get-ChangeCode $_.Exception
-                    Stop-Change $code @(@{ id = $entry.id; status = 'source_unavailable'; code = $code
-                        reason = $fileReasons[$code]; candidate_created = $false })
-                }
+                catch { $code = Get-ChangeCode $_.Exception }
             }
+            if ($code) {
+                if (-not $firstSourceFailure) { $firstSourceFailure = $code }
+                if ($code -ceq 'missing_path') { $code = 'approved_source_missing' }
+                $sourceFailures[$entry.id] = $code
+            }
+        }
+        if ($firstSourceFailure) {
+            $files = foreach ($entry in $scope.files) {
+                (Get-FileCheck $entry $sources[$entry.id] '' $null $sourceFailures[$entry.id]).result
+            }
+            Stop-Change $firstSourceFailure $files
         }
     }
     catch {
@@ -566,8 +666,10 @@ function Invoke-Change {
             $state = Write-Event 'invalidated' $state.record $state.accepted
         }
         if ($Action -ceq 'Status' -and $state.phase -cne 'pending') {
-            return @{ state = $state.phase; candidate = $state.record.id; delivery = 'not_sent'
+            $result = @{ state = $state.phase; candidate = $state.record.id; delivery = 'not_sent'
                 accepted = (Get-AcceptedResult $state.accepted $null $code) }
+            if ($_.Exception.Data.Contains('files')) { $result.files = $_.Exception.Data['files'] }
+            return $result
         }
         throw
     }
@@ -581,8 +683,7 @@ function Invoke-Change {
     $pending = $null
     if ($isPending) {
         try {
-            $pending = Read-Version $state.record $scope $sources $scopeFile.hash $routingHash
-            if ($pending.review.schema -cne 'staff-roster-change/2') { Stop-Change 'review_needs_refresh' }
+            $pending = Read-Version $state.record $scope $sources $scopeFile.hash $routingHash $true
             if ($pending.review.base_candidate -and $pending.review.base_candidate -cne $state.accepted.id) {
                 Stop-Change 'history_invalid'
             }
@@ -721,7 +822,7 @@ function Invoke-Change {
         })
     }
     $review = [ordered]@{
-        schema = 'staff-roster-change/2'; scope = $scope.scope; target_id = $targetId
+        schema = $reviewSchema; scope = $scope.scope; target_id = $targetId
         case = $Case; candidate = $id; base_candidate = $baselineId
         previous_candidate = $precedingId; policy_sha256 = $scopeFile.hash; change = $plan.change
         created_utc = [DateTime]::UtcNow.ToString('o'); files = @($files)

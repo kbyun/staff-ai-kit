@@ -329,7 +329,28 @@ try {
         $invalidTsv.files[1].reason -and $invalidTsv.files[2].status -ceq 'target_missing') 'TSV 형식 실패와 다른 파일의 후보 미생성 사유를 구분해야 합니다.'
     $invalidInspect = Invoke-Tool 'Inspect' 0 '' @('-Target','SIM-0001','-UseFreshSources')
     Assert-True ($invalidInspect.files[0].found -and $invalidInspect.files[1].status -ceq 'format_failed') '읽기 전용 확인에서 정상 표와 형식 실패를 구분해야 합니다.'
+    [IO.File]::Delete($badgeFile)
+    foreach ($action in @('Propose', 'Inspect')) {
+        $options = @('-Request', $initialRequest, '-UseFreshSources')
+        if ($action -ceq 'Inspect') { $options = @('-Target', 'SIM-0001', '-UseFreshSources') }
+        $mixedErrors = Invoke-Tool $action 2 'approved_source_missing' $options
+        Assert-True (($mixedErrors.files.id -join ',') -ceq ($scope.files.id -join ',') -and
+            ($mixedErrors.files.status -join ',') -ceq 'not_created,format_failed,source_unavailable,unsupported,print,read-only' -and
+            $mixedErrors.files[1].code -ceq 'unsupported_table' -and $mixedErrors.files[2].code -ceq 'approved_source_missing' -and
+            @($mixedErrors.files | Where-Object { -not $_.reason -or $_.candidate_created }).Count -eq 0) "$action 혼합 오류에 파일별 사유가 빠졌습니다."
+    }
+    [IO.File]::Delete($assignFile)
+    foreach ($action in @('Propose', 'Inspect')) {
+        $options = @('-Request', $initialRequest, '-UseFreshSources')
+        if ($action -ceq 'Inspect') { $options = @('-Target', 'SIM-0001', '-UseFreshSources') }
+        $missing = Invoke-Tool $action 2 'approved_source_missing' $options
+        Assert-True (($missing.files.id -join ',') -ceq ($scope.files.id -join ',') -and
+            $missing.files[0].status -ceq 'not_created' -and
+            ($missing.files[1..2].code -join ',') -ceq 'approved_source_missing,approved_source_missing' -and
+            @($missing.files | Where-Object { -not $_.reason -or $_.candidate_created }).Count -eq 0) "$action 입력 두 개가 누락된 경우 파일별 사유가 빠졌습니다."
+    }
     [IO.File]::WriteAllText($assignFile, $assignments, $plain)
+    [IO.File]::WriteAllText($badgeFile, "id,group,status`nSIM-0003,3조,취소`n", $plain)
     $lock = [IO.File]::Open($rosterFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try { $null = Invoke-Tool 'Propose' 2 'file_busy_or_unreadable' @('-Request',$initialRequest,'-UseFreshSources') }
     finally { $lock.Dispose() }
@@ -353,6 +374,47 @@ try {
     Assert-True (@(Get-ChildItem -LiteralPath $caseFolder -Directory).Count -eq $proposalCount) '차단된 요청이 후보를 새로 만들었습니다.'
     Assert-True ((Hash-File $rosterFile) -ceq $sourceHash -and (Hash-File $assignFile) -ceq $assignmentHash -and
         (Hash-File $badgeFile) -ceq $badgeHash -and (Hash-File $f1Roster) -ceq $oldHash) '원본이나 이전 후보가 달라졌습니다.'
+
+    $rolesIndented = $chainText -replace '(?m)^\| (조장방|운영 담당)', '    | $1'
+    $orderIndented = $chainText -replace '(?m)^\| 조 변경', "`t| 조 변경"
+    $wrongKind = $chainText.Replace('| 조장방 | 방 |', '| 조장방 | 사람 |')
+    $wrongOrder = $chainText.Replace('조장방, 운영 담당', '운영 담당, 조장방')
+    $routingCases = @(
+        @{ label = '닫힌 주석'; body = "<!--`n$chainText`n-->"; verify = $false }
+        @{ label = '열린 주석'; body = "<!--`n$chainText"; verify = $false }
+        @{ label = '주석이 닫히는 줄'; body = ("<!--`n--> " + $chainText); verify = $false }
+        @{ label = '정상 본문 앞뒤 주석'; body = "<!--`n$chainText`n-->`n$chainText`n<!--`n$chainText"; verify = $true }
+        @{ label = '한 줄 주석 뒤 정상 본문'; body = "<!-- 예시 -->`n$chainText"; verify = $true }
+        @{ label = '백틱 울타리'; body = ('```markdown' + "`n$chainText`n" + '```'); verify = $false }
+        @{ label = '물결표 울타리'; body = "   ~~~~ markdown`n$chainText`n~~~~"; verify = $false }
+        @{ label = '닫히지 않은 울타리'; body = ('```markdown' + "`n$chainText"); verify = $false }
+        @{ label = '울타리 길이와 문자 및 닫는 줄'; body = ('````markdown' + "`n~~~`n" + '```' + "`n" + '```` 아직 예시' + "`n$chainText"); verify = $false }
+        @{ label = '울타리 내부 주석 표식과 닫힌 뒤 본문'; body = "~~~markdown`n<!--`n$chainText`n~~~~`n$chainText"; verify = $true }
+        @{ label = '주석 내부 울타리와 닫힌 뒤 본문'; body = ('<!--' + "`n" + '```' + "`n$chainText`n-->`n$chainText"); verify = $true }
+        @{ label = '인용'; body = ($chainText -replace '(?m)^', '> '); verify = $false }
+        @{ label = '인용 안 열린 주석 뒤 정상 본문'; body = "> <!--`n> 예시`n`n$chainText"; verify = $true }
+        @{ label = '들여쓴 대상'; body = $rolesIndented; verify = $false }
+        @{ label = '탭으로 들여쓴 순서'; body = $orderIndented; verify = $false }
+        @{ label = '원시 HTML 블록'; body = "<pre>`n`n$chainText`n</pre>"; verify = $false }
+        @{ label = '종류는 실제 본문과 대조'; body = "$wrongKind`n<!--`n$chainText`n-->"; verify = $false }
+        @{ label = '순서는 실제 본문과 대조'; body = "$wrongOrder`n~~~`n$chainText`n~~~"; verify = $false }
+        @{ label = '인용 안내 아래 정상 표'; body = $chainText.Replace('## 알릴 곳', "## 알릴 곳`n`n> 참고 안내`n"); verify = $true }
+        @{ label = '본문에 인용한 주석 표식'; body = $chainText.Replace('## 알릴 곳', ('`<!--`는 예시 표식입니다.' + "`n`n## 알릴 곳")); verify = $true }
+    )
+    foreach ($scenario in $routingCases) {
+        [IO.File]::WriteAllText($chain, $scenario.body, $plain)
+        $request = New-Request @((New-Patch 'roster' '1조' '2조'))
+        $proposal = Invoke-Tool 'Propose' 0 '' @('-Request', $request, '-UseFreshSources')
+        $routing = $proposal.review.routing
+        if ($scenario.verify) {
+            Assert-True ($routing.state -ceq 'verified' -and ($routing.targets.role -join ',') -ceq '조장방,운영 담당' -and
+                ($routing.targets.kind -join ',') -ceq 'room,person') "$($scenario.label)에서 실제 본문 근거를 확인하지 못했습니다."
+        }
+        else {
+            Assert-True ($routing.state -ceq 'needs_confirmation' -and $routing.targets.Count -eq 0) "$($scenario.label)을 알림 근거로 사용했습니다."
+        }
+        $null = Invoke-Tool 'Cancel' 0 '' (Get-Choice $proposal)
+    }
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $root '결과/공지'))) '공지 관련 결과가 생겼습니다.'
     Write-Output "명단 변경 연습 시험 통과 (도구 호출 $script:calls 건)."
 }
