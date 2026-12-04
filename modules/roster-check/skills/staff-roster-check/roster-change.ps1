@@ -527,6 +527,7 @@ function Get-FileCheck($Entry, $Source, [string]$TargetId, $Patch, [string]$Sour
         $result.reason = $unavailable[$Entry.kind]
         return @{ result = $result }
     }
+    $result.name = $Entry.id + '.' + $Entry.kind
     if ($SourceFailure) {
         $result.status = 'source_unavailable'
         $result.code = $SourceFailure
@@ -787,7 +788,7 @@ function Invoke-Change {
         $table = $check.table
         $patch = $patches[$entry.id]
         $candidateBytes = Update-Table $table $patch
-        $name = $entry.id + '.' + $entry.kind
+        $name = $file.name
         $outputs[$name] = $candidateBytes
         $baseTable = Read-Table $baseline[$entry.id] $entry.kind
         $priorTable = Read-Table $prior[$entry.id] $entry.kind
@@ -801,7 +802,7 @@ function Invoke-Change {
         $file.Remove('row')
         $file.candidate_created = $true
         $file += @{
-            name = $name; patches = [int]($null -ne $patch)
+            patches = [int]($null -ne $patch)
             source_sha256 = $sources[$entry.id].hash; base_sha256 = $baseline[$entry.id].hash
             previous_sha256 = $prior[$entry.id].hash; candidate_sha256 = (Get-Hash $candidateBytes)
             changes_from_base = $baseDiff; changes_from_previous = $priorDiff

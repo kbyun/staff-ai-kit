@@ -336,6 +336,7 @@ try {
         $mixedErrors = Invoke-Tool $action 2 'approved_source_missing' $options
         Assert-True (($mixedErrors.files.id -join ',') -ceq ($scope.files.id -join ',') -and
             ($mixedErrors.files.status -join ',') -ceq 'not_created,format_failed,source_unavailable,unsupported,print,read-only' -and
+            ($mixedErrors.files[0..2].name -join ',') -ceq 'roster.csv,groups.tsv,badges.csv' -and
             $mixedErrors.files[1].code -ceq 'unsupported_table' -and $mixedErrors.files[2].code -ceq 'approved_source_missing' -and
             @($mixedErrors.files | Where-Object { -not $_.reason -or $_.candidate_created }).Count -eq 0) "$action 혼합 오류에 파일별 사유가 빠졌습니다."
     }
