@@ -400,6 +400,12 @@ try {
         @{ label = '들여쓴 대상'; body = $rolesIndented; verify = $false }
         @{ label = '탭으로 들여쓴 순서'; body = $orderIndented; verify = $false }
         @{ label = '원시 HTML 블록'; body = "<pre>`n`n$chainText`n</pre>"; verify = $false }
+        @{ label = '빈 줄이 든 숨은 블록'; body = "<div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = 'HTML 다음 실제 본문'; body = "<div hidden>`n`n$chainText`n</div>`n`n$chainText"; verify = $true }
+        @{ label = '주석 속 닫는 태그'; body = "<div hidden>`n<!-- </div> -->`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '인라인에서 시작한 숨은 블록'; body = "안내 <div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '속성 속 닫는 태그'; body = "<div hidden>`n<span title='</div>'>`n`n$chainText`n</span></div>"; verify = $false }
+        @{ label = 'HTML 예시와 실제 자료가 같은 이름'; body = "<samp>`n`n$chainText`n</samp>`n`n$chainText"; verify = $true }
         @{ label = '종류는 실제 본문과 대조'; body = "$wrongKind`n<!--`n$chainText`n-->"; verify = $false }
         @{ label = '순서는 실제 본문과 대조'; body = "$wrongOrder`n~~~`n$chainText`n~~~"; verify = $false }
         @{ label = '인용 안내 아래 정상 표'; body = $chainText.Replace('## 알릴 곳', "## 알릴 곳`n`n> 참고 안내`n"); verify = $true }

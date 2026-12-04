@@ -17,7 +17,7 @@ $slug = '\A[a-z][a-z0-9-]{0,31}\z'
 $guidPattern = '\A[a-f0-9]{32}\z'
 $hashPattern = '\A[A-F0-9]{64}\z'
 $idPattern = '\ASIM-[0-9]{4}\z'
-$reviewSchema = 'staff-roster-change/4'
+$reviewSchema = 'staff-roster-change/5'
 $valuePatterns = @{ group = '\A[1-9][0-9]?조\z'; status = '\A(?:참가|대기|취소)\z' }
 $unavailable = @{
     print = '인쇄물·현장 물품은 교체 여부와 수량 확인이 필요합니다.'
@@ -309,15 +309,25 @@ function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
     return $plan
 }
 
-function Get-LastRoutingComment([string]$Line) {
-    if (!$Line.Contains('<!--')) { return }
-    # Consume closed comments and inline code before checking for a new open comment.
-    $matches = [regex]::Matches($Line, '\\.|(?<!`)(?<ticks>`+)(?!`).*?(?<!`)\k<ticks>(?!`)|<!--(?:(?:.*?)-->|(?<open>.*)\z)')
-    $matches | Where-Object { $_.Value.StartsWith('<!--') } | Select-Object -Last 1
+function Get-RoutingMarkup([string]$Line) {
+    if (!$Line.Contains('<')) { return }
+    # Escaped characters, inline code and comments are consumed before tags.
+    [regex]::Matches($Line, '\\.|(?<!`)(?<ticks>`+)(?!`).*?(?<!`)\k<ticks>(?!`)|<!--(?:(?:.*?)-->|(?<open>.*)\z)|<(?<tag>[a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>]|\z)')
 }
 
-function Get-RoutingHtmlEnd([string]$Line, [string]$EndPattern) {
+function Get-LastRoutingComment([string]$Line) {
+    Get-RoutingMarkup $Line | Where-Object { $_.Value.StartsWith('<!--') } | Select-Object -Last 1
+}
+
+function Get-RoutingHtmlEnd([string]$Line, [string]$EndPattern, [switch]$RawBlock) {
     $end = [regex]::Match($Line, $EndPattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($RawBlock) {
+        $nested = [regex]::Match($Line, '(?i:<[a-z!?])')
+        if ($nested.Success -and (!$end.Success -or $nested.Index -lt $end.Index)) {
+            # A quoted, nested or comment close-looking tag cannot establish a boundary.
+            return '(?!)'
+        }
+    }
     if (!$end.Success) { return $EndPattern }
     $comment = Get-LastRoutingComment $Line.Substring($end.Index + $end.Length)
     if ($comment -and $comment.Groups['open'].Success) { return '-->' }
@@ -326,6 +336,7 @@ function Get-RoutingHtmlEnd([string]$Line, [string]$EndPattern) {
 function Get-RoutingBody([string]$Text) {
     $fenceEnd = $null
     $htmlEnd = $null
+    $rawTag = $null
     $lines = foreach ($line in ($Text -split '\r\n|\n|\r')) {
         # Keep block boundaries so removing an example cannot join two table fragments.
         if ($fenceEnd) {
@@ -334,7 +345,8 @@ function Get-RoutingBody([string]$Text) {
             continue
         }
         if ($htmlEnd) {
-            $htmlEnd = Get-RoutingHtmlEnd $line $htmlEnd
+            $htmlEnd = Get-RoutingHtmlEnd $line $htmlEnd -RawBlock:([bool]$rawTag)
+            if ($htmlEnd -in @('-->','(?!)') -or !$htmlEnd) { $rawTag = $null }
             ''
             continue
         }
@@ -360,14 +372,22 @@ function Get-RoutingBody([string]$Text) {
             ''
             continue
         }
-        if ($line -match '\A {0,3}<(?<tag>pre|script|style|textarea)(?=[ \t>]|\z)') {
-            $htmlEnd = '</' + $Matches.tag + '>'
-            $htmlEnd = Get-RoutingHtmlEnd $line $htmlEnd
-            ''
-            continue
+        $raw = if ($line -cnotmatch '\A {0,3}>') {
+            Get-RoutingMarkup $line | Where-Object { $_.Groups['tag'].Success } | Select-Object -First 1
         }
-        if ($line -cmatch '\A {0,3}</?[A-Za-z][A-Za-z0-9-]*(?=[ \t/>]|\z)') {
-            $htmlEnd = '\A[ \t]*\z'
+        if ($raw) {
+            $tag = $raw.Groups['tag'].Value
+            $tagPrefixLength = $raw.Index + $raw.Length
+            $opening = [regex]::Match($line.Substring($tagPrefixLength), '\A(?:[^<>"'']|"[^"]*"|''[^'']*'')*>')
+            if (!$opening.Success -or $tag -ieq 'plaintext') {
+                $htmlEnd = '(?!)'
+            } elseif ($tag -notin @('area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr')) {
+                $rawTag = $tag
+                $rest = $line.Substring($tagPrefixLength + $opening.Length)
+                $htmlEnd = '</' + $tag + '[ \t]*>'
+                $htmlEnd = Get-RoutingHtmlEnd $rest $htmlEnd -RawBlock
+                if ($htmlEnd -in @('-->','(?!)') -or !$htmlEnd) { $rawTag = $null }
+            }
             ''
             continue
         }
@@ -481,7 +501,7 @@ function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$R
     if (Compare-Object $expectedNames $actualNames -CaseSensitive) { Stop-Change 'candidate_changed' }
     if ($review.schema -cne $reviewSchema) {
         $hasUncheckedTargets = $review.routing.state -ceq 'verified' -or $review.routing.targets.Count -gt 0
-        if ($IsPending -and ($review.schema -cnotin @('staff-roster-change/2','staff-roster-change/3') -or $hasUncheckedTargets)) {
+        if ($IsPending -and ($review.schema -cnotin @('staff-roster-change/2','staff-roster-change/3','staff-roster-change/4') -or $hasUncheckedTargets)) {
             Stop-Change 'review_needs_refresh'
         }
         if ($hasUncheckedTargets) {
