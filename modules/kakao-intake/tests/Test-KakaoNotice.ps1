@@ -104,9 +104,22 @@ function Publish-TestList {
     Write-TestJson $List.Latest @{ dir = $List.Data.dir; list_id = $List.Data.list_id; list_sha256 = Get-KakaoFileHash $List.Path }
 }
 
+# 시험 설정의 공지 시간은 '00:00-23:59' 입니다(제품 규칙상 끝 시각은 23:59 까지만 적을 수 있고, 시작보다 늦어야 함).
+# 그래서 23시 59분대에는 어떤 창도 지금 시각을 담지 못해 outside_hours 가 됩니다. 제품 코드의 시간 검사는 그대로 두고,
+# 시험이 그 1분을 피합니다: 23:59 보다 $Margin 초 이내로 가까우면 자정을 넘길 때까지(최대 $Margin + 61초) 기다립니다.
+function Wait-NoticeClock {
+    param([int]$Margin = 0, [DateTime]$Now = [DateTime]::Now, [switch]$Measure)
+    $edge = [TimeSpan]::FromMinutes(23 * 60 + 59) - [TimeSpan]::FromSeconds($Margin)
+    $milliseconds = 0
+    if ($Now.TimeOfDay -ge $edge) { $milliseconds = [int][Math]::Ceiling(($Now.Date.AddDays(1).AddSeconds(1) - $Now).TotalMilliseconds) }
+    if ($Measure) { return $milliseconds }
+    if ($milliseconds -gt 0) { Start-Sleep -Milliseconds $milliseconds }
+}
+
 function Invoke-TestNotice {
     param($Case, $List, [string]$Mode = 'Check', [string]$Reason = '', [string]$Result = 'ready',
         [int]$Code = 0, [string]$Hash, [string]$Relative, [string]$CheckId, [string]$PrivacyHash)
+    Wait-NoticeClock
     if (-not $Hash) { $Hash = Get-KakaoFileHash $List.Path }
     if (-not $Relative) { $Relative = $List.Relative }
     if ($Mode -ceq 'Send' -and -not $PSBoundParameters.ContainsKey('CheckId') -and $Result -cne 'rejected') {
@@ -336,6 +349,8 @@ try {
     Assert-Notice $check.items[0].reason 'same_text_visible' '재발신이어도 화면에 같은 글이 있으면 정지'
 
     $script:group = 'K8'
+    # K8 은 「오늘」 발신 기록으로 하루 상한을 봅니다. 기록을 만든 뒤 자정을 넘지 않게 미리 기다립니다.
+    Wait-NoticeClock 30
     $case = New-TestCase 5
     Initialize-KakaoSendHistory $case.Paths
     for ($n = 0; $n -lt 4; $n++) { Add-KakaoSendRecord $case.Paths (New-TestRecord $case 1) }

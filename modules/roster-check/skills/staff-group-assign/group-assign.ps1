@@ -1899,6 +1899,12 @@ function Set-LeaderPlacement($Model) {
             $at = Get-GroupIndexByNo $Model $leader.Fixed
             if ($at -ge 0) {
                 $placement[$l] = $leader.Fixed
+                $fixedCourse = $Model.Groups[$at].Course
+                if ($leader.Course -ge 0 -and $leader.Course -ne $fixedCourse) {
+                    # 조장 목록의 조 칸과 과정 칸이 서로 맞지 않음(입력 모순). 조 칸대로 두고 직원에게 어느 쪽이 맞는지 묻습니다.
+                    $Model.NeedsCheck.Add([ordered]@{ name = $leader.Display; row = $leader.Row; what = '조장 조·과정 확인 필요'
+                        reason = ('조장 목록의 조 칸은 {0}조({1} 과정), 과정 칸은 {2}. 조 칸대로 두었음' -f $leader.Fixed, $Model.Courses[$fixedCourse], $Model.Courses[$leader.Course]) })
+                }
                 if (-not $hasLeader.ContainsKey($leader.Fixed)) {
                     $course = $Model.Groups[$at].Course
                     foreach ($k in (Get-PersonKeys $leader)) { if (-not $keyGroups[$course].ContainsKey($k)) { $keyGroups[$course][$k] = 0 }; $keyGroups[$course][$k]++ }
@@ -1912,6 +1918,35 @@ function Set-LeaderPlacement($Model) {
         }
     }
     foreach ($scope in @('course', 'any')) {
+        if ($scope -eq 'any') {
+            # 과정 칸 없는 조장이 빈 조보다 적으면 조 번호 순서로 채우지 않고, (조장, 빈 조) 짝 가운데 그 조장 묶음의 겹침 하한이
+            # 덜 늘고 같은 묶음 참가자가 적은 과정의 짝부터 둡니다(같으면 앞 조, 앞 조장). 그래야 뒤 과정 조가 빈다는 이유로
+            # 같은 센터 참가자가 많은 과정에 조장이 놓이지 않습니다.
+            $emptyGroups = @($Model.Groups | Where-Object { -not $hasLeader.ContainsKey($_.No) })
+            $freeLeft = New-Object System.Collections.Generic.List[int]
+            for ($l = 0; $l -lt $Model.Leaders.Count; $l++) { if ($placement[$l] -eq 0 -and $Model.Leaders[$l].Course -lt 0) { $freeLeft.Add($l) } }
+            if ($freeLeft.Count -gt 0 -and $freeLeft.Count -lt $emptyGroups.Count) {
+                while ($freeLeft.Count -gt 0) {
+                    $bestGroup = $null; $bestLeader = -1; $bestScore = $null
+                    foreach ($group in $Model.Groups) {
+                        if ($hasLeader.ContainsKey($group.No)) { continue }
+                        foreach ($l in $freeLeft) {
+                            $score = Get-LeaderFitScore $Model $Model.Leaders[$l] $group.Course $keyCounts $keyGroups $groupCount[$group.Course]
+                            if ($bestLeader -lt 0 -or (Compare-Vector $score $bestScore) -lt 0) { $bestGroup = $group; $bestLeader = $l; $bestScore = $score }
+                        }
+                    }
+                    if ($bestLeader -lt 0) { break }
+                    $placement[$bestLeader] = $bestGroup.No
+                    $hasLeader[$bestGroup.No] = $true
+                    $null = $freeLeft.Remove($bestLeader)
+                    foreach ($k in (Get-PersonKeys $Model.Leaders[$bestLeader])) {
+                        if (-not $keyGroups[$bestGroup.Course].ContainsKey($k)) { $keyGroups[$bestGroup.Course][$k] = 0 }
+                        $keyGroups[$bestGroup.Course][$k]++
+                    }
+                }
+                continue
+            }
+        }
         foreach ($group in $Model.Groups) {
             if ($hasLeader.ContainsKey($group.No)) { continue }
             $best = -1; $bestScore = $null
@@ -2169,11 +2204,15 @@ function Invoke-Assignment($Model) {
 # 둘지도 목표에 영향을 줍니다. 두 가지 맞바꾸기를 봅니다.
 #   swap : 과정이 다른 두 조장(둘 다 조가 정해지지 않았고 상대 과정에 둘 수 있음)을 맞바꿈
 #   spare: 놓인 조장(조가 정해지지 않음)을 그 과정에 둘 수 있는 남는 조장과 맞바꿈
+#   shift: 놓인 조장(조가 정해지지 않음)을 다른 과정의 조장 없는 조로 옮김(조장이 조보다 적을 때)
 # 맞바꾼 뒤 영향받는 과정의 참가자를 다시 다듬고(작은 과정은 전수, 큰 과정은 지역 탐색) 그 과정들의 목표 합이 앞에서부터
-# 줄 때만 받아들입니다. 다시 다듬기는 비싸므로 값싼 어림(묶음 하한의 변화, 지금 자리에서의 변화)이 줄어드는 후보만
-# 정해진 순서로 따져 보고, 따져 보는 수에 상한을 둡니다(같은 입력이면 같은 결과).
+# 줄 때만 받아들입니다. 다시 다듬기는 비싸므로 값싼 어림(묶음 하한의 변화, 지금 자리에서의 변화)이 줄어드는 후보를 먼저,
+# 어림이 나빠지지 않는 후보(남녀·연령만 나아질 수 있음)를 그다음에 정해진 순서로 따져 보고, 따져 보는 수에 상한을 둡니다
+# (같은 입력이면 같은 결과).
 
 $script:LeaderEvalLimit = 40
+# 어림이 나빠지지 않을 뿐인 후보(남녀·연령만 나아질 수 있음)를 다듬기에서 따져 보는 수의 상한
+$script:LeaderLooseLimit = 8
 $script:LeaderWitnessLimit = 12
 $script:LeaderCycleBudget = 300
 
@@ -2232,6 +2271,8 @@ function Get-LeaderMoves($Model, [int]$Course = -1) {
     $count = $Model.Leaders.Count
     $keyTexts = New-Object string[] $count
     for ($l = 0; $l -lt $count; $l++) { $keyTexts[$l] = Get-KeyText $Model.Leaders[$l] }
+    $hasLeader = @{}
+    for ($l = 0; $l -lt $count; $l++) { if ($Model.LeaderGroup[$l] -gt 0) { $hasLeader[[int]$Model.LeaderGroup[$l]] = $true } }
     for ($a = 0; $a -lt $count; $a++) {
         $la = $Model.Leaders[$a]
         $noA = $Model.LeaderGroup[$a]
@@ -2258,13 +2299,23 @@ function Get-LeaderMoves($Model, [int]$Course = -1) {
                 $moves.Add(@{ kind = 'spare'; a = $a; b = $b; groupA = $noA; groupB = 0; courses = [int[]]@($ca) })
             }
         }
+        # shift: 놓인 조장을 다른 과정의 조장 없는 조로 옮김(조장이 조보다 적을 때 어느 과정 조를 비울지)
+        foreach ($group in $Model.Groups) {
+            $no = [int]$group.No
+            if ($hasLeader.ContainsKey($no)) { continue }
+            $cb = [int]$group.Course
+            if ($cb -eq $ca -or ($la.Course -ge 0 -and $la.Course -ne $cb)) { continue }
+            if ($Course -ge 0 -and $ca -ne $Course -and $cb -ne $Course) { continue }
+            $moves.Add(@{ kind = 'shift'; a = $a; b = -1; groupA = $noA; groupB = $no; courses = [int[]]@([Math]::Min($ca, $cb), [Math]::Max($ca, $cb)) })
+        }
     }
     return , $moves
 }
 
 # 맞바꾸기를 하면 과정 하나에서 (묶음 하한 합, 지금 자리에서의 값)이 어떻게 바뀌는지 어림합니다. $S 의 lead 는 돌려놓습니다.
+# 다섯째 값은 이 과정 참가자가 있는 묶음을 건드리는지(1)입니다(건드리지 않으면 맞바꿔도 목표가 그대로).
 function Get-LeaderHintPart($S, [int]$GroupNo, [int[]]$OutKeys, [int[]]$InKeys, $Cache) {
-    $result = New-Object long[] 4
+    $result = New-Object long[] 5
     if (-not $S.localOf.ContainsKey($GroupNo)) { return , $result }
     $g = $S.localOf[$GroupNo]
     if (-not $S.ContainsKey('keyIndex')) {
@@ -2283,6 +2334,7 @@ function Get-LeaderHintPart($S, [int]$GroupNo, [int[]]$OutKeys, [int[]]$InKeys, 
     foreach ($key in $InKeys) { if ($index.ContainsKey($key)) { $k = [int]$index[$key]; if ($S.keyMembers[$k] -gt 0) { $inLocal.Add($k); if (-not $touched.Contains($k)) { $touched.Add($k) } } } }
     # 참가자가 없는 묶음은 겹침에 들지 않습니다.
     if ($touched.Count -eq 0) { return , $result }
+    $result[4] = 1
     foreach ($pass in @(-1, 1)) {
         if ($pass -gt 0) {
             foreach ($k in $outLocal) { $S.lead[$g][$k]-- }
@@ -2308,10 +2360,11 @@ function Get-LeaderHintPart($S, [int]$GroupNo, [int[]]$OutKeys, [int[]]$InKeys, 
     return , $result
 }
 
-# 어림이 줄어드는(하한 합 또는 지금 자리 값이 앞에서부터 작아지는) 후보만, 어림이 좋은 차례로 돌려줍니다.
+# 어림이 줄어드는(하한 합 또는 지금 자리 값이 앞에서부터 작아지는) 후보를 어림이 좋은 차례로, 그다음 어림이 나빠지지 않고
+# 참가자가 있는 묶음을 건드리는 후보(조장이 바뀌면 참가자를 다시 나눌 수 있어 남녀·연령만 나아질 수 있음)를 돌려줍니다.
 function Get-ScreenedLeaderMoves($Model, [int]$Course = -1) {
     $list = New-Object System.Collections.Generic.List[object]
-    if ($Model.Leaders.Count -lt 2 -or -not (Test-LeaderMovesUsable $Model)) { return , $list }
+    if ($Model.Leaders.Count -lt 1 -or -not (Test-LeaderMovesUsable $Model)) { return , $list }
     $moves = Get-LeaderMoves $Model $Course
     if ($moves.Count -eq 0) { return , $list }
     $states = @{}
@@ -2320,22 +2373,47 @@ function Get-ScreenedLeaderMoves($Model, [int]$Course = -1) {
     $order = 0
     $courseOf = Get-CourseOfNo $Model
     $minCache = @{}
+    $unbalanced = @{}
     $leaderKeys = New-Object 'object[]' $Model.Leaders.Count
     for ($l = 0; $l -lt $Model.Leaders.Count; $l++) { $leaderKeys[$l] = [int[]](Get-PersonKeys $Model.Leaders[$l]) }
     foreach ($move in $moves) {
-        $hint = New-Object long[] 4
-        $legs = @(@{ no = $move.groupA; leaving = $leaderKeys[$move.a]; coming = $leaderKeys[$move.b] })
-        if ($move.kind -eq 'swap') { $legs += @{ no = $move.groupB; leaving = $leaderKeys[$move.b]; coming = $leaderKeys[$move.a] } }
+        $hint = New-Object long[] 5
+        $none = New-Object int[] 0
+        if ($move.kind -eq 'shift') {
+            $legs = @(@{ no = $move.groupA; leaving = $leaderKeys[$move.a]; coming = $none }, @{ no = $move.groupB; leaving = $none; coming = $leaderKeys[$move.a] })
+        }
+        else {
+            $legs = @(@{ no = $move.groupA; leaving = $leaderKeys[$move.a]; coming = $leaderKeys[$move.b] })
+            if ($move.kind -eq 'swap') { $legs += @{ no = $move.groupB; leaving = $leaderKeys[$move.b]; coming = $leaderKeys[$move.a] } }
+        }
         foreach ($leg in $legs) {
             $c = $courseOf[[int]$leg.no]
             if (-not $states.ContainsKey($c)) { $states[$c] = Get-ModelCourseState $Model $c }
             $part = Get-LeaderHintPart $states[$c] $leg.no $leg.leaving $leg.coming $minCache
-            for ($i = 0; $i -lt 4; $i++) { $hint[$i] += $part[$i] }
+            for ($i = 0; $i -lt 5; $i++) { $hint[$i] += $part[$i] }
         }
         $boundBetter = ($hint[0] -lt 0 -or ($hint[0] -eq 0 -and $hint[1] -lt 0))
         $directBetter = ($hint[2] -lt 0 -or ($hint[2] -eq 0 -and $hint[3] -lt 0))
-        if (-not ($boundBetter -or $directBetter)) { $order++; continue }
-        $keys.Add(('{0:D9}|{1:D12}|{2:D9}|{3:D12}|{4:D6}' -f (500000000 + $hint[0]), (500000000000 + $hint[1]), (500000000 + $hint[2]), (500000000000 + $hint[3]), $order))
+        $boundSame = ($hint[0] -lt 0 -or ($hint[0] -eq 0 -and $hint[1] -le 0))
+        $directSame = ($hint[2] -lt 0 -or ($hint[2] -eq 0 -and $hint[3] -le 0))
+        $tier = 1
+        if ($boundBetter -or $directBetter) { $tier = 0 }
+        elseif (-not ($boundSame -and $directSame -and $hint[4] -gt 0)) { $order++; continue }
+        else {
+            # 남녀·연령이 과정 비율 몫 밖인 조가 있는 과정에 닿을 때만(그래야 조장을 바꾼 뒤 참가자를 다시 나눠 나아질 여지가 있음)
+            $loose = $false
+            foreach ($c in $move.courses) {
+                if (-not $unbalanced.ContainsKey($c)) {
+                    if (-not $states.ContainsKey($c)) { $states[$c] = Get-ModelCourseState $Model $c }
+                    $measure = Get-CourseMeasure $states[$c]
+                    $unbalanced[$c] = (($measure.g1 + $measure.a1) -gt 0)
+                }
+                if ($unbalanced[$c]) { $loose = $true }
+            }
+            if (-not $loose) { $order++; continue }
+        }
+        $move['tier'] = $tier
+        $keys.Add(('{5}|{0:D9}|{1:D12}|{2:D9}|{3:D12}|{4:D6}' -f (500000000 + $hint[0]), (500000000000 + $hint[1]), (500000000 + $hint[2]), (500000000000 + $hint[3]), $order, $tier))
         $items.Add($move)
         $order++
     }
@@ -2364,6 +2442,9 @@ function Invoke-LeaderMove($Model, $Move, [bool]$Keep, [int]$WatchCourse = -1) {
         $Model.LeaderGroup[$Move.a] = $savedLeaders[$Move.b]
         $Model.LeaderGroup[$Move.b] = $savedLeaders[$Move.a]
     }
+    elseif ($Move.kind -eq 'shift') {
+        $Model.LeaderGroup[$Move.a] = $Move.groupB
+    }
     else {
         $Model.LeaderGroup[$Move.b] = $savedLeaders[$Move.a]
         $Model.LeaderGroup[$Move.a] = 0
@@ -2390,13 +2471,18 @@ function Invoke-LeaderMove($Model, $Move, [bool]$Keep, [int]$WatchCourse = -1) {
 function Invoke-LeaderRefinement($Model) {
     $Model.LeaderEvals = 0
     $Model.LeaderCapped = $false
-    if ($Model.Leaders.Count -lt 2) { return }
+    if ($Model.Leaders.Count -lt 1) { return }
+    $loose = 0
     while ($true) {
         $moves = Get-ScreenedLeaderMoves $Model -1
         if ($moves.Count -eq 0) { return }
         $accepted = $false
         foreach ($move in $moves) {
             if ($Model.LeaderEvals -ge $script:LeaderEvalLimit) { $Model.LeaderCapped = $true; return }
+            if ($move.tier -eq 1) {
+                if ($loose -ge $script:LeaderLooseLimit) { $Model.LeaderCapped = $true; continue }
+                $loose++
+            }
             $Model.LeaderEvals++
             $result = Invoke-LeaderMove $Model $move $true
             if ($result.better) { $accepted = $true; break }
@@ -2407,6 +2493,9 @@ function Invoke-LeaderRefinement($Model) {
 
 function Get-LeaderMoveText($Model, $Move) {
     $nameA = $Model.Leaders[$Move.a].Display
+    if ($Move.kind -eq 'shift') {
+        return ('예: {0}조 조장 {1}{2} 조장이 없는 {3}조로 옮기고 두 과정의 참가자를 다시 나누면 더 낫습니다.' -f $Move.groupA, $nameA, (Get-Josa $nameA '을' '를'), $Move.groupB)
+    }
     $nameB = $Model.Leaders[$Move.b].Display
     if ($Move.kind -eq 'swap') {
         return ('예: {0}조 조장 {1}{2} {3}조 조장 {4}{5} 맞바꾸고 두 과정의 참가자를 다시 나누면 더 낫습니다.' -f $Move.groupA, $nameA, (Get-Josa $nameA '과' '와'), $Move.groupB, $nameB, (Get-Josa $nameB '을' '를'))
@@ -2508,7 +2597,8 @@ function Get-KeyGlobalBound($Model, $Limits, $Pre, [int]$Key, $Cache) {
         for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
             $leader = $Model.Leaders[$l]
             $no = $Model.LeaderGroup[$l]
-            if ($leader.Fixed -le 0 -or $no -le 0 -or -not $S.localOf.ContainsKey($no)) { continue }
+            # 조 칸 값이 지금 조와 같을 때만 고정으로 셉니다(직원이 옮긴 조장은 고정이 아님).
+            if ($leader.Fixed -le 0 -or $no -ne $leader.Fixed -or -not $S.localOf.ContainsKey($no)) { continue }
             $fixedTaken[$S.localOf[$no]] = $true
             if ((Get-PersonKeys $leader) -contains $Key) { $column[$S.localOf[$no]]++ }
         }
@@ -2540,6 +2630,31 @@ function Get-KeyGlobalBound($Model, $Limits, $Pre, [int]$Key, $Cache) {
     }
     $Cache[$Key] = $result
     return $result
+}
+
+# 조장 목록(조 칸·과정 칸)과 다르게 놓인 조장이 닿는 과정들. 직원이 「○조 조장을 ○○ 님으로」 고쳐 조장을 목록과 다른 조·과정에
+# 두었거나(조 칸이 있는데 그 조가 아님, 과정 칸이 있는데 다른 과정 조), 조장 목록의 조 칸과 과정 칸이 서로 맞지 않을 때입니다.
+# 그 조장이 지금 있는 과정, 조 칸의 과정, 과정 칸의 과정을 모두 돌려줍니다. 이 과정들은 「잠김」으로 보지 않습니다
+# (조장 목록대로의 배치가 아니므로 지금 조장 자리를 고정으로 세면 하한이 거짓이 됩니다).
+function Get-OffListCourses($Model) {
+    $courseOf = Get-CourseOfNo $Model
+    $courses = @{}
+    for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
+        $leader = $Model.Leaders[$l]
+        $no = [int]$Model.LeaderGroup[$l]
+        $here = -1
+        if ($no -gt 0 -and $courseOf.ContainsKey($no)) { $here = [int]$courseOf[$no] }
+        $off = $false
+        if ($leader.Fixed -gt 0 -and $courseOf.ContainsKey([int]$leader.Fixed)) {
+            if ($no -ne $leader.Fixed) { $off = $true; $courses[[int]$courseOf[[int]$leader.Fixed]] = $true }
+            if ($leader.Course -ge 0 -and $leader.Course -ne $courseOf[[int]$leader.Fixed]) { $off = $true; $courses[[int]$courseOf[[int]$leader.Fixed]] = $true }
+        }
+        elseif ($leader.Course -ge 0 -and $here -ge 0 -and $here -ne $leader.Course) { $off = $true }
+        if (-not $off) { continue }
+        if ($here -ge 0) { $courses[$here] = $true }
+        if ($leader.Course -ge 0) { $courses[[int]$leader.Course] = $true }
+    }
+    return $courses
 }
 
 # 조장 배치가 이 과정의 목표에 영향을 줄 수 없는지(바뀔 수 없음): 이 과정에 둘 수 있는 조장(그 과정 조장, 과정 칸 없는 조장)이
@@ -2659,6 +2774,7 @@ function Test-GroupCriteria($Model) {
     $witnessCache = @{}
     $globalCache = @{}
     $leaderMovesUsable = Test-LeaderMovesUsable $Model
+    $offList = Get-OffListCourses $Model
     $pre = @{}
     for ($c = 0; $c -lt $Model.Courses.Count; $c++) {
         if (@($Model.Groups | Where-Object { $_.Course -eq $c }).Count -eq 0) { continue }
@@ -2679,7 +2795,16 @@ function Test-GroupCriteria($Model) {
             }
             foreach ($leader in $group.Leaders) {
                 if ($leader.Course -ge 0 -and $leader.Course -ne $c) {
-                    $rows.Add((New-Violation $Model $group.No $c '1' ('{0} 과정 조장 {1}{3} {2} 조에 있음' -f $Model.Courses[$leader.Course], $leader.Display, $courseName, (Get-Josa $leader.Display '이' '가')) '조장 목록의 과정과 조의 과정이 다릅니다.' 'avoidable' ('1L|{0}|{1}|{2}' -f $group.No, $leader.Key, $leader.Row)))
+                    $what1 = '{0} 과정 조장 {1}{3} {2} 조에 있음' -f $Model.Courses[$leader.Course], $leader.Display, $courseName, (Get-Josa $leader.Display '이' '가')
+                    $signature1 = '1L|{0}|{1}|{2}' -f $group.No, $leader.Key, $leader.Row
+                    if ($leader.Fixed -eq $group.No) {
+                        # 조장 목록의 조 칸과 과정 칸이 서로 맞지 않음(입력 모순). 프로그램이 더 나은 배정을 찾은 것이 아니므로 「확인 필요」로 알립니다.
+                        $why1 = '확인 필요: 조장 목록의 조 칸은 {0}조({1} 과정)인데 과정 칸은 {2}입니다. 조 칸대로 두었습니다. 어느 쪽이 맞는지 확인해 주세요.' -f $group.No, $courseName, $Model.Courses[$leader.Course]
+                        $rows.Add((New-Violation $Model $group.No $c '1' $what1 $why1 'missing_data' $signature1))
+                    }
+                    else {
+                        $rows.Add((New-Violation $Model $group.No $c '1' $what1 '조장 목록의 과정과 조의 과정이 다릅니다. 조장을 목록의 과정 조로 옮기면 맞습니다.' 'avoidable' $signature1))
+                    }
                 }
             }
         }
@@ -2698,7 +2823,7 @@ function Test-GroupCriteria($Model) {
         $S = $pre[$c].S
         $M = $pre[$c].M
         # 조장 배치가 이 과정에 영향을 줄 수 없으면(locked) 지금 조장 자리에서 따진 것이 곧 모든 배치에서 따진 것입니다.
-        $locked = Test-CourseLeaderLocked $Model $limits $S $M $c
+        $locked = (-not $offList.ContainsKey($c)) -and (Test-CourseLeaderLocked $Model $limits $S $M $c)
         # 작은 과정: 지금 조장 자리에서 참가자 배정을 모두 따져, 과정 전체 목표가 지금보다 나은 배정이 하나도 없으면 「모두 확인함」.
         # 조장을 다른 과정 조장·남는 조장과 바꿀 수 있으면(locked 아님) 그것까지 따진 것은 아니므로 증명으로 쓰지 않습니다.
         $proven = $false
@@ -2819,7 +2944,8 @@ function Test-GroupCriteria($Model) {
                     $fixedHere = 0; $allFixed = $true
                     foreach ($leader in $groups[$g].Leaders) {
                         if (-not ((Get-PersonKeys $leader) -contains [int]$S.keyGlobal[$k])) { continue }
-                        if ($leader.Fixed -gt 0) { $fixedHere++ } else { $allFixed = $false }
+                        # 고정은 조장 목록의 조 칸 값이 이 조 번호일 때만입니다. 직원이 다른 조에서 옮겨 온 조장은 고정이 아닙니다.
+                        if ($leader.Fixed -gt 0 -and $leader.Fixed -eq $groups[$g].No) { $fixedHere++ } else { $allFixed = $false }
                     }
                     $column[$g] = $fixedHere
                     if ($fixedHere -gt 0) { $fixedGroups++ }
@@ -2872,7 +2998,7 @@ function Test-GroupCriteria($Model) {
                     $why = '이 묶음만 보면 겹침 수는 가장 적지만 한 조에 더 몰려 있습니다.'
                 }
                 else {
-                    $why = '지금 조장 자리에서는 이 묶음이 가장 고르게 나뉘었지만, 이 묶음 조장을 다른 과정 조장이나 남는 조장과 바꾸면 겹침이 줄 수도 있습니다(조장 {0}명 중 이 과정에 꼭 와야 하는 조장은 {1}명).' -f $leaderGroups, $mustLead
+                    $why = '지금 조장 자리에서는 이 묶음이 가장 고르게 나뉘었지만, 이 묶음 조장을 다른 과정 조장이나 남는 조장과 바꾸거나 조장이 없는 다른 과정 조로 옮기면 겹침이 줄 수도 있습니다(조장 {0}명 중 이 과정에 꼭 와야 하는 조장은 {1}명).' -f $leaderGroups, $mustLead
                 }
                 $basis = ''
                 if ($proven) {
@@ -3354,33 +3480,74 @@ function Restore-Layout($Model, $Review) {
     }
 }
 
-# 직원 수정 뒤의 분류: 앞 버전 줄과 (조, 기준, 묶음) 확인 이름으로 짝을 맞춥니다.
-#   - 이번 요청의 수정이 닿은 과정: 「피할 수 없음」·「자료 부족」이 아닌 줄은 「직원 수정 때문」(그 과정에 닿은 수정 번호 모두).
-#     다만 앞 버전에 똑같은 줄(무엇이 까지 같음)이 있었으면 앞 분류를 그대로 둡니다.
-#   - 수정이 닿지 않은 과정: 앞 버전에 같은 줄이 있으면 앞 분류를 그대로 둡니다.
+# 직원 수정 뒤의 분류: 앞 버전 줄과 (조, 기준, 묶음) 확인 이름으로 짝을 맞춥니다. 원칙은 「이번 수정 전에는 없던 어긋남 줄은
+# 직원 수정 때문」이고, 수정 전에도 같은 줄(무엇이 까지 같음)이 있었으면 그 분류를 그대로 둡니다(「자료 부족」은 그대로).
+#   - 조장을 옮긴 수정(이번 요청이든 앞 수정이든, 처음 자리와 지금 자리가 다른 조장): 그 조장이 지금 있는 조의 그 조장 센터·
+#     따로 둘 묶음 줄(기준 4·5)은 근거가 무엇이든 「직원 수정 때문」. 앞 버전에서 이미 「직원 수정 때문」이던 같은 줄은 그 수정 번호를 둡니다.
+#   - 새 줄(앞 버전에 없던 줄): 「직원 수정 때문」(그 과정에 닿은 수정 번호 모두, 과정이 없는 줄은 이번 요청의 수정 번호).
+#   - 같은 확인 이름인데 무엇이가 달라진 줄: 이번 요청이 닿은 과정이면 「직원 수정 때문」, 아니면 앞 분류를 이어받음.
+#   - 같은 줄: 앞 분류가 「못 찾음」·「추정」·「직원 수정 때문」이면 이어받고(「못 찾음」은 이 버전에서 증거를 다시 찾았을 때만),
+#     앞이 「피할 수 없음」인데 지금 분류가 달라졌으면 이번 요청이 닿은 과정에서만 「직원 수정 때문」.
 function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string]$VersionName) {
     $prefix = $VersionName
     $courseOfNo = @{}
     foreach ($group in $Model.Groups) { $courseOfNo[[int]$group.No] = [int]$group.Course }
     $nowCourses = @{}
     $courseEdits = @{}
+    $nowLabels = New-Object System.Collections.Generic.List[string]
+    $origin = @{}
     foreach ($item in (Get-Items $EditHistory)) {
         $label = [string]$item.label
+        $isNow = $label.StartsWith($prefix + ' ', [StringComparison]::Ordinal)
+        if ($isNow -and -not $nowLabels.Contains($label)) { $nowLabels.Add($label) }
         foreach ($no in (Get-Items $item.groups)) {
             if (-not $courseOfNo.ContainsKey([int]$no)) { continue }
             $course = $courseOfNo[[int]$no]
             if (-not $courseEdits.ContainsKey($course)) { $courseEdits[$course] = New-Object System.Collections.Generic.List[string] }
             if (-not $courseEdits[$course].Contains($label)) { $courseEdits[$course].Add($label) }
-            if ($label.StartsWith($prefix + ' ', [StringComparison]::Ordinal)) { $nowCourses[$course] = $true }
+            if ($isNow) { $nowCourses[$course] = $true }
+        }
+        $moves = $null
+        if ($item -is [System.Collections.IDictionary]) { if ($item.Contains('leaders')) { $moves = $item['leaders'] } }
+        elseif ($null -ne $item.PSObject.Properties['leaders']) { $moves = $item.leaders }
+        foreach ($move in (Get-Items $moves)) {
+            $parts = @(Get-Items $move)
+            if ($parts.Count -lt 3) { continue }
+            if (-not $origin.ContainsKey([int]$parts[0])) { $origin[[int]$parts[0]] = [int]$parts[1] }
+        }
+    }
+    # 처음 자리와 지금 자리가 다른 조장의 묶음 줄(확인 이름)
+    $movedLines = @{}
+    for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
+        $leader = $Model.Leaders[$l]
+        $no = [int]$Model.LeaderGroup[$l]
+        if (-not $origin.ContainsKey([int]$leader.Row) -or $origin[[int]$leader.Row] -eq $no -or $no -le 0) { continue }
+        foreach ($kid in (Get-PersonKeys $leader)) {
+            $info = $Model.KeyInfo[$kid]
+            $movedLines[('4|{0}|{1}' -f $no, $info.key)] = $true
+            $movedLines[('5|{0}|{1}|{2}' -f $no, $info.key, $leader.Row)] = $true
         }
     }
     $old = @{}
     foreach ($row in (Get-Items $Previous.review.violations)) { $old[[string]$row.signature] = $row }
     foreach ($row in $Check.rows) {
-        if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'missing_data') { continue }
+        if ($row.kind -ceq 'missing_data') { continue }
+        $course = [int]$row.course_index
+        $labels = ($nowLabels -join ', ')
+        if ($courseEdits.ContainsKey($course)) { $labels = ($courseEdits[$course] -join ', ') }
         $before = $null
-        if ($old.ContainsKey($row.signature)) { $before = $old[$row.signature] }
-        $keep = $before -and @('not_found', 'unconfirmed', 'staff_edit') -ccontains [string]$before.kind
+        if ($old.ContainsKey([string]$row.signature)) { $before = $old[[string]$row.signature] }
+        $sameLine = ($null -ne $before -and [string]$before.what -ceq $row.what)
+        if ($movedLines.ContainsKey([string]$row.signature)) {
+            if ($sameLine -and [string]$before.kind -ceq 'staff_edit') { Set-ViolationKind $row 'staff_edit' ([string]$before.edit) }
+            else { Set-ViolationKind $row 'staff_edit' $labels }
+            continue
+        }
+        if ($null -eq $before) {
+            if ($labels) { Set-ViolationKind $row 'staff_edit' $labels }
+            continue
+        }
+        $keep = @('not_found', 'unconfirmed', 'staff_edit') -ccontains [string]$before.kind
         # 「프로그램이 못 찾음」은 이 버전에서 다시 찾은 증거가 있을 때만 이어받습니다. 없으면 「더 고르게 하지 못함(추정)」.
         $keptKind = ''
         if ($keep) {
@@ -3388,9 +3555,10 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
             if ($keptKind -ceq 'not_found' -and $row.kind -cne 'not_found') { $keptKind = 'unconfirmed' }
             elseif ($keptKind -ceq 'unconfirmed' -and $row.kind -ceq 'not_found') { $keptKind = 'not_found' }
         }
-        if ($nowCourses.ContainsKey([int]$row.course_index)) {
-            if ($keep -and [string]$before.what -ceq $row.what) { Set-ViolationKind $row $keptKind ([string]$before.edit) }
-            else { Set-ViolationKind $row 'staff_edit' ($courseEdits[[int]$row.course_index] -join ', ') }
+        if ($nowCourses.ContainsKey($course)) {
+            if ($sameLine -and $keep) { Set-ViolationKind $row $keptKind ([string]$before.edit) }
+            elseif ($sameLine -and [string]$before.kind -ceq $row.kind) { }
+            else { Set-ViolationKind $row 'staff_edit' $labels }
         }
         elseif ($keep) { Set-ViolationKind $row $keptKind ([string]$before.edit) }
     }
@@ -3633,6 +3801,78 @@ function Resolve-Person($Model, $Ref, [string]$Label) {
     return $found[0]
 }
 
+# 직원 수정 하나를 모델에 적용하고 수정 기록 한 줄(label, text, groups, 조장을 옮겼으면 leaders)을 돌려줍니다.
+function Invoke-EditChange($Model, $Change, [string]$Label) {
+    $label = $Label
+    $touched = @()
+    $leaderMoves = @()
+    $text = ''
+    switch ($Change.op) {
+        'swap' {
+            $a = Resolve-Person $Model $Change.a '첫 사람'
+            $b = Resolve-Person $Model $Change.b '둘째 사람'
+            if ($a -eq $b) { Stop-Group 'request_invalid' }
+            $ga = $Model.Assign[$a]; $gb = $Model.Assign[$b]
+            $Model.Assign[$a] = $gb; $Model.Assign[$b] = $ga
+            $touched = @($ga, $gb)
+            $text = ('{0}: {1}조 {2} ↔ {3}조 {4} 맞바꿈' -f $label, $ga, $Model.People[$a].Display, $gb, $Model.People[$b].Display)
+        }
+        'move' {
+            $a = Resolve-Person $Model $Change.person '사람'
+            $to = 0
+            if ($null -ne $Change.to) { $to = [int]$Change.to }
+            if ((Get-GroupIndexByNo $Model $to) -lt 0) { Stop-Group 'group_not_found' @{ group = $to } }
+            $from = $Model.Assign[$a]
+            if ($from -eq $to) { Stop-Group 'request_invalid' }
+            $Model.Assign[$a] = $to
+            $touched = @($from, $to)
+            $text = ('{0}: {1} {2}조 → {3}조 옮김' -f $label, $Model.People[$a].Display, $from, $to)
+        }
+        'leader' {
+            $to = 0
+            if ($null -ne $Change.group) { $to = [int]$Change.group }
+            if ((Get-GroupIndexByNo $Model $to) -lt 0) { Stop-Group 'group_not_found' @{ group = $to } }
+            if ($Change.name -isnot [string]) { Stop-Group 'request_invalid' }
+            $key = ConvertTo-NameKey ($Change.name -replace '\(.*\)\s*\z', '')
+            $wantRow = 0
+            if ($null -ne $Change.row) { $wantRow = [int]$Change.row }
+            $hits = @()
+            for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
+                if ($Model.Leaders[$l].Key -ceq $key -and ($wantRow -eq 0 -or $Model.Leaders[$l].Row -eq $wantRow)) { $hits += $l }
+            }
+            if ($hits.Count -eq 0) { Stop-Group 'leader_not_found' @{ name = (Get-CleanText $Change.name 40) } }
+            if ($hits.Count -gt 1) { Stop-Group 'ambiguous_person' @{ name = (Get-CleanText $Change.name 40); rows = @($hits | ForEach-Object { $Model.Leaders[$_].Row }) } }
+            $l = $hits[0]
+            $from = $Model.LeaderGroup[$l]
+            if ($from -eq $to) { Stop-Group 'request_invalid' }
+            for ($o = 0; $o -lt $Model.Leaders.Count; $o++) {
+                if ($o -ne $l -and $Model.LeaderGroup[$o] -eq $to) { $Model.LeaderGroup[$o] = $from; $leaderMoves += , @([int]$Model.Leaders[$o].Row, [int]$to, [int]$from) }
+            }
+            $Model.LeaderGroup[$l] = $to
+            $leaderMoves = @(, @([int]$Model.Leaders[$l].Row, [int]$from, [int]$to)) + $leaderMoves
+            $touched = @($to)
+            if ($from -gt 0) { $touched += $from }
+            $fromText = '남는 조장'
+            if ($from -gt 0) { $fromText = '{0}조' -f $from }
+            $text = ('{0}: 조장 {1}{4} {2}에서 {3}조로(그 조의 조장은 {2}{5})' -f $label, $Model.Leaders[$l].Display, $fromText, $to, (Get-Josa $Model.Leaders[$l].Display '을' '를'), (Get-Josa $fromText '으로' '로'))
+        }
+        default { Stop-Group 'request_invalid' }
+    }
+    $entry = [ordered]@{ label = $label; text = $text; groups = @($touched) }
+    # 조장을 옮긴 수정은 누가 어디서 어디로 갔는지(조장 목록 행, 전 조, 새 조; 0 은 남는 조장)를 남깁니다. 분류가 씁니다.
+    if ($leaderMoves.Count -gt 0) { $entry['leaders'] = $leaderMoves }
+    return $entry
+}
+
+# 옮기기로 조 인원이 바뀌었을 수 있어 조마다 정원을 실제 인원으로 맞춥니다(조별 요약·알림 초안 후보의 조당 인원).
+function Update-GroupCaps($Model) {
+    foreach ($group in $Model.Groups) {
+        $members = 0
+        foreach ($no in $Model.Assign) { if ($no -eq $group.No) { $members++ } }
+        $group.Cap = $members
+    }
+}
+
 function Invoke-Revise([string]$Work, [string]$RoundName) {
     if ($script:Opt.Request -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9-]{0,39}\z') { Stop-Group 'invalid_arguments' }
     $state = Open-RoundState $Work $RoundName $false
@@ -3655,6 +3895,8 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
     $inputs.group_size = [int]$record.paths.group_size
     Restore-Layout $model $current.review
     Read-VersionAssignment $model $current.review
+    # 초안 때와 같이, 이번 배정에 없는 조를 적은 조장 목록의 조 칸은 없는 것으로 봅니다(초안은 「조장 조 번호 확인 필요」로 알림).
+    foreach ($leader in $model.Leaders) { if ($leader.Fixed -gt 0 -and (Get-GroupIndexByNo $model $leader.Fixed) -lt 0) { $leader.Fixed = 0 } }
     $history = New-Object System.Collections.Generic.List[object]
     foreach ($item in (Get-Items $current.review.edit_history)) { $history.Add($item) }
     $nextVersion = Get-NextVersionName (Get-ResultRoundDir $Work $RoundName $false)
@@ -3662,66 +3904,11 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
     $index = 0
     foreach ($change in (Get-Items $request.changes)) {
         $index++
-        $label = '{0} 수정 {1}' -f $nextVersion, $index
-        $touched = @()
-        switch ($change.op) {
-            'swap' {
-                $a = Resolve-Person $model $change.a '첫 사람'
-                $b = Resolve-Person $model $change.b '둘째 사람'
-                if ($a -eq $b) { Stop-Group 'request_invalid' }
-                $ga = $model.Assign[$a]; $gb = $model.Assign[$b]
-                $model.Assign[$a] = $gb; $model.Assign[$b] = $ga
-                $touched = @($ga, $gb)
-                $texts.Add(('{0}: {1}조 {2} ↔ {3}조 {4} 맞바꿈' -f $label, $ga, $model.People[$a].Display, $gb, $model.People[$b].Display))
-            }
-            'move' {
-                $a = Resolve-Person $model $change.person '사람'
-                $to = 0
-                if ($null -ne $change.to) { $to = [int]$change.to }
-                if ((Get-GroupIndexByNo $model $to) -lt 0) { Stop-Group 'group_not_found' @{ group = $to } }
-                $from = $model.Assign[$a]
-                if ($from -eq $to) { Stop-Group 'request_invalid' }
-                $model.Assign[$a] = $to
-                $touched = @($from, $to)
-                $texts.Add(('{0}: {1} {2}조 → {3}조 옮김' -f $label, $model.People[$a].Display, $from, $to))
-            }
-            'leader' {
-                $to = 0
-                if ($null -ne $change.group) { $to = [int]$change.group }
-                if ((Get-GroupIndexByNo $model $to) -lt 0) { Stop-Group 'group_not_found' @{ group = $to } }
-                if ($change.name -isnot [string]) { Stop-Group 'request_invalid' }
-                $key = ConvertTo-NameKey ($change.name -replace '\(.*\)\s*\z', '')
-                $wantRow = 0
-                if ($null -ne $change.row) { $wantRow = [int]$change.row }
-                $hits = @()
-                for ($l = 0; $l -lt $model.Leaders.Count; $l++) {
-                    if ($model.Leaders[$l].Key -ceq $key -and ($wantRow -eq 0 -or $model.Leaders[$l].Row -eq $wantRow)) { $hits += $l }
-                }
-                if ($hits.Count -eq 0) { Stop-Group 'leader_not_found' @{ name = (Get-CleanText $change.name 40) } }
-                if ($hits.Count -gt 1) { Stop-Group 'ambiguous_person' @{ name = (Get-CleanText $change.name 40); rows = @($hits | ForEach-Object { $model.Leaders[$_].Row }) } }
-                $l = $hits[0]
-                $from = $model.LeaderGroup[$l]
-                if ($from -eq $to) { Stop-Group 'request_invalid' }
-                for ($o = 0; $o -lt $model.Leaders.Count; $o++) {
-                    if ($o -ne $l -and $model.LeaderGroup[$o] -eq $to) { $model.LeaderGroup[$o] = $from }
-                }
-                $model.LeaderGroup[$l] = $to
-                $touched = @($to)
-                if ($from -gt 0) { $touched += $from }
-                $fromText = '남는 조장'
-                if ($from -gt 0) { $fromText = '{0}조' -f $from }
-                $texts.Add(('{0}: 조장 {1}{4} {2}에서 {3}조로(그 조의 조장은 {2}{5})' -f $label, $model.Leaders[$l].Display, $fromText, $to, (Get-Josa $model.Leaders[$l].Display '을' '를'), (Get-Josa $fromText '으로' '로')))
-            }
-            default { Stop-Group 'request_invalid' }
-        }
-        $history.Add([ordered]@{ label = $label; text = $texts[$texts.Count - 1]; groups = @($touched) })
+        $entry = Invoke-EditChange $model $change ('{0} 수정 {1}' -f $nextVersion, $index)
+        $texts.Add($entry.text)
+        $history.Add($entry)
     }
-    # 옮기기로 조 인원이 바뀌었을 수 있어 조마다 정원을 실제 인원으로 맞춥니다(조별 요약·알림 초안 후보의 조당 인원).
-    foreach ($group in $model.Groups) {
-        $members = 0
-        foreach ($no in $model.Assign) { if ($no -eq $group.No) { $members++ } }
-        $group.Cap = $members
-    }
+    Update-GroupCaps $model
     $decision = @{ groups = @(); basis = $current.review.decision.basis }
     $built = Build-Version $Work $RoundName $inputs $model $decision $current $texts.ToArray() $history.ToArray() ([string]$record.base_version)
     $record.version = $built.version

@@ -15,8 +15,21 @@ function Assert-Flow {
     $script:checks++
 }
 
+# 시험 설정의 공지 시간은 '00:00-23:59' 입니다(제품 규칙상 끝 시각은 23:59 까지만 적을 수 있고, 시작보다 늦어야 함).
+# 그래서 23시 59분대에는 어떤 창도 지금 시각을 담지 못해 outside_hours 가 됩니다. 제품 코드의 시간 검사는 그대로 두고,
+# 시험이 그 1분을 피합니다: 23:59 보다 $Margin 초 이내로 가까우면 자정을 넘길 때까지(최대 $Margin + 61초) 기다립니다.
+function Wait-NoticeClock {
+    param([int]$Margin = 0, [DateTime]$Now = [DateTime]::Now, [switch]$Measure)
+    $edge = [TimeSpan]::FromMinutes(23 * 60 + 59) - [TimeSpan]::FromSeconds($Margin)
+    $milliseconds = 0
+    if ($Now.TimeOfDay -ge $edge) { $milliseconds = [int][Math]::Ceiling(($Now.Date.AddDays(1).AddSeconds(1) - $Now).TotalMilliseconds) }
+    if ($Measure) { return $milliseconds }
+    if ($milliseconds -gt 0) { Start-Sleep -Milliseconds $milliseconds }
+}
+
 function Invoke-Flow {
     param([string]$Script, [hashtable]$Parameters, [int]$ExpectedCode = 0)
+    if ($Script -ceq $sendScript) { Wait-NoticeClock }
     $json = @(& $Script -WorkDir $root @Parameters)
     $exitCode = $LASTEXITCODE
     Assert-Flow $json.Count 1 '명령 출력 JSON 1개'
@@ -27,6 +40,7 @@ function Invoke-Flow {
 
 function Invoke-IsolatedFlow {
     param([string]$Script, [hashtable]$Parameters, [int]$ExpectedCode)
+    if ($Script -ceq $sendScript) { Wait-NoticeClock }
     $job = Start-Job -ScriptBlock {
         param($Path, $WorkDir, $Arguments)
         $json = @(& $Path -WorkDir $WorkDir @Arguments)

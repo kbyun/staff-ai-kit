@@ -1425,17 +1425,37 @@ try {
         }
         $linvCases.Add(@(('LR{0:D2}' -f $case), $people, $leaderRowsL, ($spec -join ',')))
     }
+    # 검수 r4 M4-1: 조장이 조보다 적음 — 과정 칸 없는 조장을 같은 센터 참가자가 없는 과정의 빈 조에 두어야 최소
+    $linvCases.Add(@('M4', @((New-LinvPerson 4800 '남' 1984 '과정생' '가람센터'), (New-LinvPerson 4801 '여' 1966 '과정생' '누리센터'), (New-LinvPerson 4802 '여' 1976 '희망반' '가람센터'),
+        (New-LinvPerson 4803 '여' 1989 '희망반' '다솜센터'), (New-LinvPerson 4804 '남' 1988 '희망반' '별빛센터'), (New-LinvPerson 4805 '남' 1979 '희망반' '누리센터')),
+        @((New-LinvLeader 4890 '가람센터'), (New-LinvLeader 4891 '솔빛센터' '희망반')), '과정생=1,희망반=2'))
+    # 무작위(결정적) 조장이 조보다 적음: 2과정, 과정마다 2개 조·4~6명, 조장 1~3명(셋 중 둘은 과정 칸 없음)
+    for ($case = 0; $case -lt [Math]::Max(1, [int]($linvRandom / 3)); $case++) {
+        $pool = @('가람센터', '나래센터', '다온센터', '라온센터')[0..(2 + (Get-LRand 2))]
+        $people = @(); $first = 8000 + $case * 30
+        foreach ($courseName in @('과정생', '희망반')) {
+            $size = 4 + (Get-LRand 3)
+            for ($i = 0; $i -lt $size; $i++) { $people += (New-LinvPerson ($first + $people.Count) @('남', '여')[(Get-LRand 2)] (1945 + (Get-LRand 50)) $courseName $pool[(Get-LRand $pool.Count)]) }
+        }
+        $leaderRowsL = @()
+        $leaderCount = 1 + (Get-LRand 3)
+        for ($l = 0; $l -lt $leaderCount; $l++) {
+            $course = ''; if ((Get-LRand 3) -eq 0) { $course = @('과정생', '희망반')[(Get-LRand 2)] }
+            $leaderRowsL += (New-LinvLeader ($first + 20 + $l) $pool[(Get-LRand $pool.Count)] $course)
+        }
+        $linvCases.Add(@(('LS{0:D2}' -f $case), $people, $leaderRowsL, '과정생=2,희망반=2'))
+    }
     foreach ($item in $linvCases) {
         $result = Invoke-LeaderInvariantCase $item[0] $item[1] $item[2] $item[3]
         $linvTotals.cases++
         foreach ($name in @('rows', 'unavoidable', 'unconfirmed', 'optimal')) { $linvTotals[$name] += $result[$name] }
-        if (@('R1', 'R2', 'R3', 'AB') -ccontains $item[0]) {
+        if (@('R1', 'R2', 'R3', 'AB', 'M4') -ccontains $item[0]) {
             Assert-True ($result.optimal -eq 1) ("조장 불변식 {0}: 프로그램이 조장 배치까지 따진 전체 최소가 아님" -f $item[0])
             Assert-True ($result.unconfirmed -eq 0) ("조장 불변식 {0}: 「더 고르게 하지 못함(추정)」이 남음" -f $item[0])
         }
     }
     $linvWatch.Stop()
-    $script:timings['불변식 조장 배치 열거'] = ('{0}개(재현 R1~R3·AB 포함), {1}초, 줄 {2}(피할 수 없음 {3}·추정 {4}), 프로그램 = 조장 배치까지 따진 전체 최소 {5}개' -f $linvTotals.cases, [Math]::Round($linvWatch.Elapsed.TotalSeconds, 1), $linvTotals.rows, $linvTotals.unavoidable, $linvTotals.unconfirmed, $linvTotals.optimal)
+    $script:timings['불변식 조장 배치 열거'] = ('{0}개(재현 R1~R3·AB·M4, 조장이 조보다 적은 무작위 포함), {1}초, 줄 {2}(피할 수 없음 {3}·추정 {4}), 프로그램 = 조장 배치까지 따진 전체 최소 {5}개' -f $linvTotals.cases, [Math]::Round($linvWatch.Elapsed.TotalSeconds, 1), $linvTotals.rows, $linvTotals.unavoidable, $linvTotals.unconfirmed, $linvTotals.optimal)
     $invWatch.Stop()
     $script:timings['불변식 전체 초'] = [Math]::Round($invWatch.Elapsed.TotalSeconds, 1)
     Pass ('14 전수 불변식(A~G, 검수 r2 재현 H 삼각형·I 인원 한도·J/K N-M1·L 남녀 비율 몫, 무작위 {0}개, 조장 배치까지 열거한 {1}개: 검수 r3 재현 R1~R3·과정 칸 없는 조장·남는 조장): 최소 계산 = 전수 최소, 전수 탐색 초안 = 전수 최소, 「피할 수 없음」은 하한이거나 문구대로, 「프로그램이 못 찾음」은 전체 목표가 더 나은 배정이 있을 때만' -f $randomTotals.cases, $linvTotals.cases)
@@ -1575,6 +1595,157 @@ try {
     Assert-True ($watch.Elapsed.TotalSeconds -lt 60) "e9(과정 칸 없는 조장) 초안이 60초를 넘었습니다: $($watch.Elapsed.TotalSeconds)"
     Assert-True (@($d200.violations | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) 'e9(과정 칸 없는 조장)에서 「프로그램이 못 찾음」이 나옴'
     Pass ('16 128명 과정 칸 없는 조장 5벌: 기준 5 줄이 과정 칸을 채운 경우보다 많지 않음, 거짓 「피할 수 없음」 0, 200명 과정 칸 없는 조장 {0}초' -f $script:timings['e9 과정 칸 없는 조장 30명 Draft 초'])
+
+    # ---------- 17. 직원이 조장을 다른 과정 조에 넣은 뒤의 분류(검수 r4 H4-1), 조장이 비는 조(M4-1), 조장 목록의 조·과정 칸 모순(L4-a) ----------
+    $w17 = New-Work 'leader-edit'
+    function New-GroupLeader([int]$Index, [string]$Center, [string]$Course, [string]$Group) { return [ordered]@{ '이름' = (Get-FakeName $Index); '센터' = $Center; '과정' = $Course; '조' = $Group } }
+    $h4People = @((New-LinvPerson 7000 '남' 1964 '과정생' '누리센터'), (New-LinvPerson 7001 '여' 1980 '과정생' '별빛센터'), (New-LinvPerson 7002 '남' 1970 '과정생' '누리센터'),
+        (New-LinvPerson 7003 '여' 1978 '희망반' '가람센터'), (New-LinvPerson 7004 '남' 1995 '희망반' '별빛센터'))
+    $h4Roster = Join-Path $inputs 'r4재현H.csv'
+    Write-FakeCsv $h4Roster $h4People @('이름', '성별', '생년월일', '과정', '센터')
+    $leaderB = Get-FakeName 7091
+    foreach ($variant in @(
+            @('A', @((New-GroupLeader 7090 '가람센터' '' ''), (New-GroupLeader 7091 '누리센터' '희망반' '2')), @('이름', '센터', '과정', '조')),
+            @('B', @((New-LinvLeader 7090 '솔빛센터' '희망반'), (New-LinvLeader 7091 '누리센터' '희망반')), @('이름', '센터', '과정')))) {
+        $leaderPath = Join-Path $inputs ('r4재현H_' + $variant[0] + '_조장.csv')
+        Write-FakeCsv $leaderPath $variant[1] $variant[2]
+        $round = 'h4' + $variant[0]
+        $d17 = Invoke-Tool $w17 'Draft' 0 @('-Round', $round, '-Roster', $h4Roster, '-Leaders', $leaderPath, '-Groups', '과정생=1,희망반=1', '-EventDate', '2027-03-06')
+        Write-Request $w17 $round 'h4' ('{{"changes":[{{"op":"leader","group":1,"name":"{0}"}}]}}' -f $leaderB)
+        $v17 = Invoke-Tool $w17 'Revise' 0 @('-Round', $round, '-Version', 'v001', '-Digest', $d17.digest, '-Request', 'h4')
+        $rows17 = @($v17.violations | Where-Object { $_.group -ceq '1조' -and ($_.criterion -eq '4' -or $_.criterion -eq '5') })
+        Assert-True ($rows17.Count -ge 2 -and @($rows17 | Where-Object { $_.criterion -eq '5' -and $_.what -match $leaderB }).Count -eq 1) ("H4-1 재현 {0}: 1조 기준 4·5 줄이 있어야 함: {1}" -f $variant[0], (($rows17 | ForEach-Object { $_.what }) -join ' / '))
+        Assert-True (@($rows17 | Where-Object { $_.kind -cne 'staff_edit' }).Count -eq 0) ("H4-1 재현 {0}: 조장을 다른 과정 조에 넣어 생긴 줄은 직원 수정 때문: {1}" -f $variant[0], (($rows17 | ForEach-Object { $_.what + ' ' + $_.kind }) -join ' / '))
+        Assert-True (@($v17.violations | Where-Object { $_.kind -ceq 'not_found' -or ($_.kind -ceq 'unavoidable' -and $_.why -match '지금이 그 배치') -and $_.group -ceq '1조' }).Count -eq 0) ("H4-1 재현 {0}: 거짓 「피할 수 없음」·「못 찾음」" -f $variant[0])
+        # 첫 겹(검사): 직원이 옮긴 조장을 고정으로 세지 않으므로, 분류 전 검사부터 1조 줄이 「피할 수 없음」이 아니어야 함
+        $model17 = (Get-Inputs $w17 ($round + 'm') @{ roster = $h4Roster; leaders = $leaderPath } '2027-03-06').model
+        Set-GroupLayout $model17 (Get-GroupDecision $model17 '과정생=1,희망반=1' 0).groups
+        Invoke-Assignment $model17
+        $null = Invoke-EditChange $model17 @{ op = 'leader'; group = 1; name = $leaderB } 'v002 수정 1'
+        $raw17 = @((Test-GroupCriteria $model17).rows | Where-Object { $_.group -ceq '1조' -and ($_.criterion -eq '4' -or $_.criterion -eq '5') })
+        Assert-True ($raw17.Count -ge 2 -and @($raw17 | Where-Object { $_.kind -ceq 'unavoidable' }).Count -eq 0) ("H4-1 재현 {0}: 검사가 직원이 옮긴 조장 자리를 고정으로 셈: {1}" -f $variant[0], (($raw17 | ForEach-Object { $_.what + ' ' + $_.kind + ' ' + $_.basis }) -join ' / '))
+    }
+    # M4-1: 조장이 조보다 적을 때 과정 칸 없는 조장을 같은 센터 참가자가 없는 과정의 빈 조에 둠 → 기준 4·5 어긋남 0
+    $m4People = @((New-LinvPerson 7100 '남' 1984 '과정생' '가람센터'), (New-LinvPerson 7101 '여' 1966 '과정생' '누리센터'), (New-LinvPerson 7102 '여' 1976 '희망반' '가람센터'),
+        (New-LinvPerson 7103 '여' 1989 '희망반' '다솜센터'), (New-LinvPerson 7104 '남' 1988 '희망반' '별빛센터'), (New-LinvPerson 7105 '남' 1979 '희망반' '누리센터'))
+    $m4Roster = Join-Path $inputs 'r4재현M.csv'; Write-FakeCsv $m4Roster $m4People @('이름', '성별', '생년월일', '과정', '센터')
+    $m4Leaders = Join-Path $inputs 'r4재현M_조장.csv'; Write-FakeCsv $m4Leaders @((New-LinvLeader 7190 '가람센터' ''), (New-LinvLeader 7191 '솔빛센터' '희망반')) @('이름', '센터', '과정')
+    $m17 = Invoke-Tool $w17 'Draft' 0 @('-Round', 'm4', '-Roster', $m4Roster, '-Leaders', $m4Leaders, '-Groups', '과정생=1,희망반=2', '-EventDate', '2027-03-06')
+    Assert-True (@($m17.violations | Where-Object { $_.criterion -eq '4' -or ($_.criterion -eq '5' -and $_.what -match '같은 센터') }).Count -eq 0) ('M4-1 재현: 기준 4·5 어긋남 0이어야 함: ' + (($m17.violations | ForEach-Object { $_.group + ' ' + $_.what }) -join ' / '))
+    # M4-1 다듬기: 첫 배치가 앞 조에 둔 경우에도 「빈 조로 옮기기」가 찾음(첫 배치를 일부러 1조에 두고 다듬기만 돌림)
+    $mm = (Get-Inputs $w17 'm4m' @{ roster = $m4Roster; leaders = $m4Leaders } '2027-03-06').model
+    Set-GroupLayout $mm (Get-GroupDecision $mm '과정생=1,희망반=2' 0).groups
+    $mm.Assign = New-Object int[] $mm.People.Count
+    $freeAt = -1; for ($l = 0; $l -lt $mm.Leaders.Count; $l++) { if ($mm.Leaders[$l].Course -lt 0) { $freeAt = $l } }
+    $mm.LeaderGroup = New-Object int[] 2
+    $mm.LeaderGroup[$freeAt] = 1; $mm.LeaderGroup[1 - $freeAt] = 2
+    for ($c = 0; $c -lt $mm.Courses.Count; $c++) { Invoke-CourseAssignment $mm $c }
+    Invoke-LeaderRefinement $mm
+    Assert-True ($mm.LeaderGroup[$freeAt] -eq 3) ('M4-1 다듬기: 과정 칸 없는 조장을 희망반의 빈 조로 옮겨야 함: ' + ($mm.LeaderGroup -join ','))
+    # L4-a: 조장 목록의 조 칸(희망반 조)과 과정 칸(과정생)이 어긋남 → 「프로그램이 못 찾음」이 아니라 자료 부족(확인 필요)과 needs_check
+    $l4People = @((New-LinvPerson 7200 '남' 1984 '과정생' '가람센터'), (New-LinvPerson 7201 '여' 1966 '과정생' '누리센터'), (New-LinvPerson 7202 '여' 1976 '희망반' '별빛센터'), (New-LinvPerson 7203 '남' 1989 '희망반' '다솜센터'))
+    $l4Roster = Join-Path $inputs 'r4재현L.csv'; Write-FakeCsv $l4Roster $l4People @('이름', '성별', '생년월일', '과정', '센터')
+    $l4Leaders = Join-Path $inputs 'r4재현L_조장.csv'; Write-FakeCsv $l4Leaders @((New-GroupLeader 7290 '솔빛센터' '과정생' '2'), (New-GroupLeader 7291 '하늘센터' '과정생' '')) @('이름', '센터', '과정', '조')
+    $l17 = Invoke-Tool $w17 'Draft' 0 @('-Round', 'l4', '-Roster', $l4Roster, '-Leaders', $l4Leaders, '-Groups', '과정생=1,희망반=1', '-EventDate', '2027-03-06')
+    $c1 = @(Get-Rows $l17 '1')
+    Assert-True ($c1.Count -eq 1 -and $c1[0].kind -ceq 'missing_data' -and $c1[0].why -match '확인 필요' -and $c1[0].why -notmatch '찾아 확인함') ('L4-a: 조·과정 칸 모순은 확인 필요: ' + (($c1 | ForEach-Object { $_.kind + ' ' + $_.why }) -join ' / '))
+    Assert-True (@($l17.violations | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) 'L4-a: 「프로그램이 못 찾음」이 남음'
+    Assert-True (@($l17.needs_check | Where-Object { $_.what -ceq '조장 조·과정 확인 필요' }).Count -eq 1) 'L4-a: needs_check 에 조장 조·과정 확인 필요'
+    # 무작위(결정적): 조장 수 = 조 수 + 0~2, 과정 칸 없는 조장 약 60%, 조 칸 약 15%. 초안 → 무작위 조장 수정(v002) → 무작위 참가자
+    # 맞바꾸기·옮기기(v003). 수정으로 새로 생긴 줄(앞 버전에 없거나 무엇이가 달라진 줄)이 「피할 수 없음」·「프로그램이 못 찾음」이면 실패.
+    $script:erng = [long]20261212
+    function Get-ERand([int]$Max) { $script:erng = ($script:erng * 1103515245L + 12345L) % 2147483648L; return [int][Math]::Floor(($script:erng / 65536) % $Max) }
+    function Get-NewRows($Rows, $Previous) {
+        $old = @{}; foreach ($row in $Previous) { $old[[string]$row.signature] = [string]$row.what }
+        return @($Rows | Where-Object { -not $old.ContainsKey([string]$_.signature) -or $old[[string]$_.signature] -cne $_.what })
+    }
+    $editCount = 60
+    if ($env:STAFF_GROUP_ASSIGN_EDIT_CASES) { $editCount = [int]$env:STAFF_GROUP_ASSIGN_EDIT_CASES }
+    $editStats = [ordered]@{ cases = 0; leader = 0; cross = 0; participant = 0; created = 0; raw_false = 0; bad = 0 }
+    $watch17 = [Diagnostics.Stopwatch]::StartNew()
+    $courseList17 = @('과정생', '희망반', '행복반')
+    for ($case = 0; $case -lt $editCount; $case++) {
+        $courseCount = 1 + (Get-ERand 3)
+        $pool = @('가람센터', '누리센터', '별빛센터', '솔빛센터')[0..(1 + (Get-ERand 3))]
+        $people = @(); $spec = @(); $groupTotal = 0; $first = 20000 + $case * 40
+        for ($c = 0; $c -lt $courseCount; $c++) {
+            $g = 1 + (Get-ERand 3); $groupTotal += $g
+            $size = $g * 2 + (Get-ERand 4)
+            for ($i = 0; $i -lt $size; $i++) { $people += (New-LinvPerson ($first + $people.Count) @('남', '여')[(Get-ERand 2)] (1945 + (Get-ERand 50)) $courseList17[$c] $pool[(Get-ERand $pool.Count)]) }
+            $spec += ('{0}={1}' -f $courseList17[$c], $g)
+        }
+        $leaderRows = @(); $usedNo = @{}
+        $leaderTotal = $groupTotal + (Get-ERand 3)
+        for ($l = 0; $l -lt $leaderTotal; $l++) {
+            $course = ''; if ((Get-ERand 10) -ge 6) { $course = $courseList17[(Get-ERand $courseCount)] }
+            $no = ''; if ((Get-ERand 100) -lt 15) { $pick = 1 + (Get-ERand $groupTotal); if (-not $usedNo.ContainsKey($pick)) { $usedNo[$pick] = $true; $no = [string]$pick } }
+            $leaderRows += (New-GroupLeader ($first + 30 + $l) $pool[(Get-ERand $pool.Count)] $course $no)
+        }
+        $roster = Join-Path $inputs ('수정분류_' + $case + '.csv'); Write-FakeCsv $roster $people @('이름', '성별', '생년월일', '과정', '센터')
+        $leaderPath = Join-Path $inputs ('수정분류_' + $case + '_조장.csv'); Write-FakeCsv $leaderPath $leaderRows @('이름', '센터', '과정', '조')
+        $model = (Get-Inputs $w17 ('e' + $case) @{ roster = $roster; leaders = $leaderPath } '2027-03-06').model
+        Set-GroupLayout $model (Get-GroupDecision $model ($spec -join ',') 0).groups
+        Invoke-Assignment $model
+        $rows0 = Get-Items (Test-GroupCriteria $model).rows
+        $history = New-Object System.Collections.Generic.List[object]
+        # v002: 무작위 조장 하나를 지금과 다른 조로
+        $l = Get-ERand $model.Leaders.Count
+        $targets = @($model.Groups | Where-Object { $_.No -ne $model.LeaderGroup[$l] } | ForEach-Object { [int]$_.No })
+        if ($targets.Count -eq 0) { continue }
+        $to = $targets[(Get-ERand $targets.Count)]
+        $courseOf17 = Get-CourseOfNo $model
+        $fromNo = $model.LeaderGroup[$l]
+        if ($fromNo -le 0 -or $courseOf17[[int]$fromNo] -ne $courseOf17[[int]$to]) { $editStats.cross++ }
+        $history.Add((Invoke-EditChange $model @{ op = 'leader'; group = $to; name = $model.Leaders[$l].Display; row = $model.Leaders[$l].Row } 'v002 수정 1'))
+        Update-GroupCaps $model
+        $editStats.leader++
+        $previous = @{ review = @{ violations = $rows0 } }
+        $check1 = Test-GroupCriteria $model
+        $new1 = Get-NewRows $check1.rows $rows0
+        $editStats.raw_false += @($new1 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
+        Set-EditClassification $model $check1 $previous $history.ToArray() 'v002'
+        foreach ($row in $new1) {
+            $editStats.created++
+            if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 조장 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
+        }
+        # v003: 무작위 참가자 맞바꾸기 또는 옮기기(조장 수정은 앞 수정으로 남아 있음)
+        $rows1 = Get-Items $check1.rows
+        $a = Get-ERand $model.People.Count
+        $ga = $model.Assign[$a]
+        if ((Get-ERand 2) -eq 0) {
+            $others = @(); for ($p = 0; $p -lt $model.People.Count; $p++) { if ($model.Assign[$p] -ne $ga) { $others += $p } }
+            if ($others.Count -eq 0) { continue }
+            $b = $others[(Get-ERand $others.Count)]
+            $change = @{ op = 'swap'; a = @{ group = $ga; name = $model.People[$a].Display; row = $model.People[$a].Row }; b = @{ group = $model.Assign[$b]; name = $model.People[$b].Display; row = $model.People[$b].Row } }
+        }
+        else {
+            $targets = @($model.Groups | Where-Object { $_.No -ne $ga } | ForEach-Object { [int]$_.No })
+            if ($targets.Count -eq 0) { continue }
+            $change = @{ op = 'move'; person = @{ group = $ga; name = $model.People[$a].Display; row = $model.People[$a].Row }; to = $targets[(Get-ERand $targets.Count)] }
+        }
+        $history.Add((Invoke-EditChange $model $change 'v003 수정 1'))
+        Update-GroupCaps $model
+        $editStats.participant++
+        $check2 = Test-GroupCriteria $model
+        $new2 = Get-NewRows $check2.rows $rows1
+        $editStats.raw_false += @($new2 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
+        Set-EditClassification $model $check2 @{ review = @{ violations = $rows1 } } $history.ToArray() 'v003'
+        foreach ($row in $new2) {
+            $editStats.created++
+            if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 참가자 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
+        }
+        # 앞 수정(조장)으로 생긴 「직원 수정 때문」 줄이 v003 에서 같은 줄이면 그대로 이어받음
+        foreach ($row in $check2.rows) {
+            $before = @($rows1 | Where-Object { $_.signature -ceq $row.signature -and $_.what -ceq $row.what })
+            if ($before.Count -eq 1 -and $before[0].kind -ceq 'staff_edit' -and $before[0].edit -match 'v002') {
+                Assert-True ($row.kind -ceq 'staff_edit') ('H4-1 무작위 {0}: 앞 수정의 「직원 수정 때문」을 잃음: {1} {2} → {3}' -f $case, $row.group, $row.what, $row.kind_text)
+            }
+        }
+        $editStats.cases++
+    }
+    $watch17.Stop()
+    $script:timings['직원 수정 뒤 분류 무작위'] = ('{0}개, 조장 수정 {1}(다른 과정·남는 조장에서 {2})·참가자 수정 {3}, 새로 생긴 줄 {4}(분류 전 검사로는 피할 수 없음·못 찾음 {5}), 거짓 0, {6}초' -f $editStats.cases, $editStats.leader, $editStats.cross, $editStats.participant, $editStats.created, $editStats.raw_false, [Math]::Round($watch17.Elapsed.TotalSeconds, 1))
+    Pass ('17 직원 조장 수정 뒤 분류(검수 r4 재현 A·B, 검사가 옮긴 조장을 고정으로 세지 않음), 조장이 비는 조(M4-1 재현·빈 조로 옮기기), 조·과정 칸 모순(L4-a), 무작위 {0}개 조장·참가자 수정의 새 줄이 모두 직원 수정 때문' -f $editStats.cases)
 
     # ---------- 10. 개인정보: 출력과 결과 폴더 전체 ----------
     $texts = New-Object System.Collections.Generic.List[string]
