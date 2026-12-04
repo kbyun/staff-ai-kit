@@ -22,7 +22,7 @@
         if ($null -ne $pending) { throw 'send_history_invalid' }
         foreach ($row in $rows) {
             $null = ConvertTo-KakaoTime $row.time
-            if ($row.mode -cnotin @('Check', 'Send') -or $row.phase -cnotin @('start', 'end') -or
+            if ($row.mode -cnotin @('Check', 'Send', 'Cancel') -or $row.phase -cnotin @('start', 'end') -or
                 $row.list_id -cnotmatch '\A[a-f0-9]{32}\z' -or $row.list_sha256 -cnotmatch '\A[a-f0-9]{64}\z') {
                 throw 'send_history_invalid'
             }
@@ -80,7 +80,12 @@ function Read-KakaoNoticeCheck {
         if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
         throw 'check_missing'
     }
+    if (@($Log.Rows | Where-Object { $_.mode -ceq 'Cancel' -and $_.list_id -ceq $issued[0].list_id }).Count -gt 0) {
+        throw 'list_cancelled'
+    }
     if (-not [IO.File]::Exists($file)) { throw 'check_missing' }
+    $latest = $Log.Rows | Where-Object { $_.mode -ceq 'Check' -and $_.list_id -ceq $issued[0].list_id } | Select-Object -Last 1
+    if ((Get-KakaoField $latest 'check_id') -cne $Id) { throw 'check_superseded' }
     try {
         $bytes = [IO.File]::ReadAllBytes($file)
         $clockEpoch = Get-KakaoField (Get-KakaoField $Log.State 'notice_recovery') 'id'

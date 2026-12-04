@@ -419,6 +419,86 @@ try {
         Assert-Equal (Get-KakaoClock).frequency 1000 'Windows 경과 시계는 밀리초 단위'
     }
 
+    # 같은 규칙의 표시 이름은 달라도 되고, 실제 오프셋·날짜·전환·델타는 지문을 바꾼다.
+    $offset = [TimeSpan]::FromHours(2)
+    $startDay = [datetime]'2024-01-01'
+    $endDay = [datetime]'2030-12-31'
+    $transitionTime = [datetime]::MinValue.AddHours(2)
+    $start = [TimeZoneInfo+TransitionTime]::CreateFloatingDateRule($transitionTime, 3, 2, [DayOfWeek]::Sunday)
+    $end = [TimeZoneInfo+TransitionTime]::CreateFixedDateRule($transitionTime, 10, 20)
+    $rule = [TimeZoneInfo+AdjustmentRule]::CreateAdjustmentRule($startDay, $endDay, [TimeSpan]::FromHours(1), $start, $end)
+    $zone = [TimeZoneInfo]::CreateCustomTimeZone('Synthetic Zone', $offset, '시험 표시', '시험 표준', '시험 여름', @($rule))
+    $localized = [TimeZoneInfo]::CreateCustomTimeZone('Synthetic Zone', $offset, 'Display', 'Standard', 'Daylight', @($rule))
+    Assert-Equal ($zone.ToSerializedString() -ceq $localized.ToSerializedString()) $false '옛 지문은 다른 표시 이름에 영향받음'
+    $zoneHash = Get-KakaoZoneRulesHash $zone
+    Assert-Equal (Get-KakaoZoneRulesHash $localized) $zoneHash '같은 규칙의 표시 이름 차이 무시'
+
+    $otherStart = [TimeZoneInfo+TransitionTime]::CreateFixedDateRule($transitionTime, 3, 2)
+    $binding = [Reflection.BindingFlags]'Static, Public, NonPublic'
+    $baseDeltaFactory = [TimeZoneInfo+AdjustmentRule].GetMethod('CreateAdjustmentRule', $binding, $null, [type[]]@(
+        [datetime], [datetime], [TimeSpan], [TimeZoneInfo+TransitionTime], [TimeZoneInfo+TransitionTime], [TimeSpan]
+    ), $null)
+    $baseDeltaRule = $baseDeltaFactory.Invoke($null, [object[]]@($startDay, $endDay, $rule.DaylightDelta, $start, $end, [TimeSpan]::FromMinutes(30)))
+    $changedRules = @(
+        [TimeZoneInfo+AdjustmentRule]::CreateAdjustmentRule($startDay.AddYears(1), $endDay, $rule.DaylightDelta, $start, $end)
+        [TimeZoneInfo+AdjustmentRule]::CreateAdjustmentRule($startDay, $endDay, [TimeSpan]::FromMinutes(30), $start, $end)
+        [TimeZoneInfo+AdjustmentRule]::CreateAdjustmentRule($startDay, $endDay, $rule.DaylightDelta, $otherStart, $end)
+        $baseDeltaRule
+    )
+    foreach ($changedRule in $changedRules) {
+        $changedZone = [TimeZoneInfo]::CreateCustomTimeZone($zone.Id, $offset, '시험 표시', '시험 표준', '시험 여름', @($changedRule))
+        Assert-Equal ((Get-KakaoZoneRulesHash $changedZone) -ceq $zoneHash) $false '조정 기간·전환 방식·두 델타가 각각 지문을 바꿈'
+    }
+    $changedBase = [TimeZoneInfo]::CreateCustomTimeZone($zone.Id, $offset.Add([TimeSpan]::FromMinutes(30)), '시험 표시', '시험 표준', '시험 여름', @($rule))
+    Assert-Equal ((Get-KakaoZoneRulesHash $changedBase) -ceq $zoneHash) $false '기본 오프셋 변화 감지'
+
+    $parentClock = Get-KakaoClock
+    $clockJob = Start-Job -ScriptBlock {
+        param($Common)
+        [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+        [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::GetCultureInfo('fr-FR')
+        . $Common
+        Get-KakaoClock
+    } -ArgumentList (Join-Path $scriptRoot 'common.ps1')
+    try { $childClock = Receive-Job -Job $clockJob -Wait -ErrorAction Stop }
+    finally { Remove-Job -Job $clockJob }
+    Assert-Equal $childClock.time_zone_rules $parentClock.time_zone_rules '다른 로캘의 별도 프로세스 실제 시간대 지문 일치'
+    Assert-Equal (Test-KakaoClockChange $parentClock $childClock) $false '별도 프로세스의 정상 경과는 차단하지 않음'
+
+    $previousClock = $parentClock.PSObject.Copy()
+    $previousClock.time_zone_rules = $zoneHash
+    $changedClock = $previousClock.PSObject.Copy()
+    $changedClock.time_zone_rules = Get-KakaoZoneRulesHash $changedBase
+    Assert-Equal (Test-KakaoClockChange $previousClock $changedClock) $true '같은 시간대 ID 안의 규칙만 달라도 차단'
+    $changedClock.time_zone_rules = $previousClock.time_zone_rules
+    $changedClock.time_zone = 'Synthetic Different Zone'
+    Assert-Equal (Test-KakaoClockChange $previousClock $changedClock) $true '시간대 ID가 달라도 차단'
+
+    foreach ($variant in @('matches','different','clock_jump','blocked')) {
+        $legacyMarker = ConvertFrom-KakaoJson $savedMarker
+        $currentClock = Get-KakaoClock -IncludeLegacyZoneRules
+        $currentClock.time_zone_rules = $currentClock.legacy_zone_rules
+        $currentClock.PSObject.Properties.Remove('time_zone_rules_version')
+        $currentClock.PSObject.Properties.Remove('legacy_zone_rules')
+        if ($variant -ceq 'different') { $currentClock.time_zone_rules = 'a' * 64 }
+        if ($variant -ceq 'clock_jump') { $currentClock.utc = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o') }
+        $legacyMarker.clock = $currentClock
+        $legacyMarker.clock_blocked = $variant -ceq 'blocked'
+        Write-FixtureJson $markerPath $legacyMarker
+        $history = Read-KakaoSendHistory (Get-KakaoPaths $root)
+        if ($variant -ceq 'matches') {
+            Assert-Equal $history.reason 'ok' '옛 지문이 맞으면 새 형식으로 이전'
+            Assert-Equal $history.state.clock.time_zone_rules_version 'adjustments-v1' '새 지문 버전을 기록'
+            Assert-Equal ($null -eq $history.state.clock.PSObject.Properties['legacy_zone_rules']) $true '이전에만 쓰는 옛 지문은 기록하지 않음'
+        } else {
+            Assert-Equal $history.reason 'clock_changed' "옛 기록 $variant 상태에서 발신 차단"
+            Assert-Equal $history.state.clock_blocked $true '기존 또는 새 차단 표식을 보존'
+            Assert-Equal ($null -eq $history.state.clock.PSObject.Properties['time_zone_rules_version']) $true '확인 실패 시 옛 증거 보존'
+        }
+        Assert-Equal (Get-KakaoFileHash $sentPath) $legacyMarker.sha256 '기존 발신 기록 보존'
+        Restore-SendFixture
+    }
+
     # 시각 점검 뒤 해제는 이력과 설정을 보존하고 이전 수집 회차만 무효로 한다.
     $resumePath = Join-Path $scriptRoot 'resume-auto-reply.ps1'
     $blocked = ConvertFrom-KakaoJson $savedMarker

@@ -434,6 +434,244 @@ $tests = [ordered]@{
         [IO.File]::Delete((Join-Path $root '내설정/연쇄순서.md'))
         $null = Invoke-NoticeTest $arg 2 'chain_missing'
     }
+    ActiveChainTables = {
+        $path = '기관설정/연쇄순서.md'
+        $args = @{ Action = 'targets'; Work = $workName; Change = '분반 변동' }
+        $backtick = [string][char]96
+        $examples = @(
+            "<!--`n$($chainText)`n-->",
+            "<!-- 앞 설명 --><!--`n$chainText`n-->",
+            "<!--`n앞 설명`n--> <!-- 다음 주석`n$chainText`n-->",
+            "<!-- 닫힘 --> <!-- 닫힘 --> <!-- 예시`n$chainText`n-->",
+            "<pre><code>`n$chainText`n</code></pre>",
+            ("<PRE title='</pre> >'>`n$chainText`n</PRE>"),
+            "<script type='text/plain'>`n$chainText`n</SCRIPT>",
+            "<style>`n$chainText`n</style>",
+            "<textarea rows=10>`n$chainText`n</textarea>",
+            "<code>`n$chainText`n</code>",
+            "<div hidden>`n`n$chainText`n</div>",
+            "<samp>`n$chainText`n</samp>",
+            "<table>`n$chainText`n</table>",
+            "<custom-example>`n`n$chainText`n</custom-example>",
+            "<pre>첫 예시</pre><!-- 두 번째 예시`n$chainText`n-->",
+            "<![CDATA[`n$chainText`n]]>",
+            (($chainText -split '\r?\n' | ForEach-Object { "<!-- $_ -->" }) -join "`n"),
+            (($chainText -split '\r?\n' | ForEach-Object { "    $_" }) -join "`n"),
+            (($chainText -split '\r?\n' | ForEach-Object { "`t$_" }) -join "`n"),
+            (($chainText -split '\r?\n' | ForEach-Object { "> $_" }) -join "`n"),
+            (@(('   ' + ($backtick * 4) + 'markdown'), ($backtick * 3), $chainText, ($backtick * 5)) -join "`n"),
+            (@('~~~markdown', '<!--', '~~~~ 글', $chainText, '~~~~') -join "`n"),
+            ("<!--`n--> " + ($chainText -replace '\r?\n', "`n    ")),
+            $chainText.Replace('## 업무:', '#<!-- 합성 --># 업무:')
+        )
+        for ($i = 0; $i -lt $examples.Count; $i++) {
+            $script:testName = "ActiveChainTables $i"
+            $example = $examples[$i]
+            New-FixtureFile $path $example
+            $null = Invoke-NoticeTest $args 2 'work_missing'
+            New-FixtureFile $path ($example + "`n`n" + $chainText.Replace('조장방 | 바뀌면', '조장방<!-- 합성 | 보이지 않는 칸 --> | 바뀌면'))
+            Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '예시 뒤 실제 본문 표의 역할과 순서'
+        }
+        foreach ($rawBlock in @('<div>예시</div>', '<table></table>', '<hr>')) {
+            New-FixtureFile $path ($rawBlock + "`n" + $chainText)
+            $null = Invoke-NoticeTest $args 2 'work_missing'
+            New-FixtureFile $path ($rawBlock + "`n`n" + $chainText)
+            Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '빈 줄로 분리한 실제 표'
+        }
+        New-FixtureFile $path "<div hidden>`n<!-- </div> -->`n`n$chainText`n</div>"
+        $null = Invoke-NoticeTest $args 2 'work_missing'
+        foreach ($example in @('<div><p>예시</p></div>', '<samp>예시</samp>', "<div>첫 예시</div>`n<div>둘째 예시</div>", "<div>예시</div>`n<!-- 주석 -->", "<div><!-- 예시`n</div> -->`n</div>")) {
+            New-FixtureFile $path ($example + "`n`n" + $chainText)
+            Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '유효한 예시 뒤 실제 표'
+        }
+        foreach ($prefix in @(
+            '<div>첫 예시</div><div hidden>',
+            '<div hidden>\<div>예시</div>',
+            '<div>첫 예시</div>\<div hidden>',
+            '<div>첫 예시</div> `<div hidden>`',
+            '<!-- 예시 --> \<div hidden>'
+        )) {
+            New-FixtureFile $path ($prefix + "`n`n" + $chainText + "`n</div>")
+            $null = Invoke-NoticeTest $args 2 'work_missing'
+        }
+        $body = $chainText -replace '(?m)^## 업무:.*\n', ''
+        $changes = [regex]::Match($chainText, '(?s)## 변경 종류별 알릴 곳.*').Value
+        Assert-NoticeEqual ($changes.Length -gt 0) $true '시험 자료의 변경 표'
+        foreach ($hidden in @(
+            "<!-- 앞 설명 --> <!-- 예시`n$changes`n-->",
+            "<!--`n앞 설명`n--> <!-- 예시`n$changes`n-->",
+            "<pre><code>`n$changes`n</code></pre>"
+        )) {
+            New-FixtureFile $path ($chainText.Replace($changes, $hidden))
+            $null = Invoke-NoticeTest $args 2 'table_missing'
+        }
+        $real = $chainText.Replace('조장방 | 바뀌면', '조장방<!-- 첫 주석 --><!-- 둘째 주석 --> | 바뀌면')
+        $real = $real.Replace('바뀐 조', ('바뀐 조 <em><code>표기</code></em> ' + $backtick + '<pre> <!--' + $backtick))
+        New-FixtureFile $path $real
+        $parsed = Invoke-NoticeTest $args
+        Assert-NoticeEqual ($parsed.targets.name -join ',') '조장방,행정 담당' '인라인 주석과 코드 표기는 실제 표를 숨기지 않음'
+        Assert-NoticeEqual $parsed.targets[0].include ('바뀐 조 <em><code>표기</code></em> ' + $backtick + '<pre> <!--' + $backtick) '인라인에 적은 글 보존'
+
+        New-FixtureFile $path ("## 업무: $workName`n<pre>`n$body`n</pre>")
+        $null = Invoke-NoticeTest $args 2 'table_missing'
+        New-FixtureFile $path ("<textarea rows=`n'5'>`n$chainText`n</textarea>`n$chainText")
+        $null = Invoke-NoticeTest $args 2 'work_missing'
+        New-FixtureFile $path ("<pre>`n<!--`n</pre>`n$chainText`n-->`n</pre>")
+        $null = Invoke-NoticeTest $args 2 'work_missing'
+        New-FixtureFile $path ("<script>`n<!-- <script>`n</script>`n$chainText`n</script>")
+        $null = Invoke-NoticeTest $args 2 'work_missing'
+        New-FixtureFile $path ("## 업무: $workName" + "`n~~~text`n" + $body)
+        $null = Invoke-NoticeTest $args 2 'table_missing'
+        New-FixtureFile $path ($chainText.Replace('| 일정 | 방 | 강사방 | 바뀌면 | 상담 내용 |', '<!-- | 예시 | 방 | 가짜 방 | 예시 | 예시 | -->'))
+        Assert-NoticeEqual ((Invoke-NoticeTest @{ Action = 'targets'; Work = $workName } 2 'target_unknown').ok) $false '주석 속 표 행은 근거가 되지 않음'
+    }
+    RevisionBasis = {
+        $draft = Get-FixtureDraft
+        $sessionFile = Join-Path $root "지식/공지/회차/$sessionId.json"
+        $oldSessionHash = (Get-FileHash -LiteralPath $sessionFile).Hash
+        $oldManifest = Join-Path $root "$($draft.dir)/초안묶음.json"
+        $oldManifestHash = (Get-FileHash -LiteralPath $oldManifest).Hash
+        $oldBody = Join-Path $root "$($draft.dir)/$($draft.items[0].file)"
+        $oldBodyHash = (Get-FileHash -LiteralPath $oldBody).Hash
+        $newDate = $baseDate.AddDays(8)
+        $edits = '결과/공지/수정_값.json'
+        New-FixtureJson $edits @{ values = @{ 시작날짜 = $newDate.ToString('yyyy-MM-dd'); 장소 = '○○수련원 새 강당' } }
+        $revised = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; Edits = $edits }
+        Assert-NoticeEqual ($revised.dir -cne $draft.dir) $true '기준값을 고친 별도 후보'
+        $newManifest = Join-Path $root "$($revised.dir)/초안묶음.json"
+        $manifest = Read-NoticeJson $newManifest
+        Assert-NoticeEqual $manifest.session $sessionId '회차 id 유지'
+        Assert-NoticeEqual $manifest.session_overrides.장소 '○○수련원 새 강당' '새 후보의 독립 기준값'
+        $newBody = Join-Path $root "$($revised.dir)/$($draft.items[0].file)"
+        Assert-NoticeEqual ((Read-NoticeText $newBody).Contains((Format-NoticeDate $newDate 'M월 d일(요일)'))) $true '새 날짜와 요일로 다시 펼침'
+        Assert-NoticeEqual ((Read-NoticeText $newBody).Contains('○○수련원 새 강당')) $true '새 장소로 다시 펼침'
+        Assert-NoticeEqual ((Get-FileHash -LiteralPath $newBody).Hash -cne $oldBodyHash) $true '기준 변경으로 달라진 본문 지문'
+        Assert-NoticeEqual ((Get-FileHash -LiteralPath $newManifest).Hash -cne $oldManifestHash) $true '기준 변경으로 달라진 묶음 지문'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $oldBody).Hash $oldBodyHash '이전 본문 그대로'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $oldManifest).Hash $oldManifestHash '이전 후보 지문 그대로'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $sessionFile).Hash $oldSessionHash '회차 기준 파일 그대로'
+        Assert-NoticeEqual (Invoke-NoticeTest @{ Action = 'review-list'; Dir = $draft.dir } 1).list_error 'draft_superseded' '기준값을 고치면 예전 후보 검토 불가'
+        $review = Invoke-NoticeTest @{ Action = 'review-list'; Dir = $revised.dir; Items = '1' }
+        $listFile = Join-Path $root $review.list_path
+        $listData = Read-NoticeJson $listFile
+        Assert-NoticeEqual $listData.draft_manifest_sha256 (Get-FileHash -LiteralPath $newManifest).Hash.ToLowerInvariant() '새 회차 기준은 새 묶음 지문에 고정'
+        Assert-NoticeEqual ($listData.basis_files | Where-Object path -CEQ "지식/공지/회차/$sessionId.json").sha256 $oldSessionHash.ToLowerInvariant() '현재 회차 파일도 여전히 대조'
+        New-FixtureJson $edits @{ values = @{ 시작날짜 = '잘못된 날짜' } }
+        $null = Invoke-NoticeTest @{ Action = 'revise'; Dir = $revised.dir; Edits = $edits } 2 'edits_invalid'
+        $null = Invoke-NoticeTest @{ Action = 'review-list'; Dir = $revised.dir; Items = '1' }
+
+        Set-FixtureSession -Location '외부에서 바꾼 기준'
+        Assert-NoticeFinding (Invoke-NoticeTest @{ Action = 'check'; Dir = $revised.dir } 1) 'draft_basis_changed'
+        $refreshed = Invoke-NoticeTest @{ Action = 'revise'; Dir = $revised.dir; RefreshBasis = $true }
+        $refreshedBody = Join-Path $root "$($refreshed.dir)/$($draft.items[0].file)"
+        Assert-NoticeEqual ((Read-NoticeText $refreshedBody).Contains('○○수련원 새 강당')) $true '현재 기준을 읽으면서 의도한 별도 값 유지'
+        Assert-NoticeEqual ((Get-FileHash -LiteralPath $newManifest).Hash.ToLowerInvariant()) $listData.draft_manifest_sha256 '다시 생성해도 앞 후보 보존'
+    }
+    ConfirmedSessionBasis = {
+        $privacy = '기관설정/개인정보_규칙.md'
+        New-FixtureFile $privacy '합성 공지 읽기 허용'
+        $privacyHash = (Get-FileHash -LiteralPath (Join-Path $root $privacy)).Hash.ToLowerInvariant()
+        New-FixtureJson '기관설정/카톡/방목록.json' @{ notice_send_enabled = $false; rooms = $settings.rooms }
+
+        $draft = Get-FixtureDraft
+        $sessionPath = Join-Path $root "지식/공지/회차/$sessionId.json"
+        $bodyPath = Join-Path $root "$($draft.dir)/$($draft.items[0].file)"
+        $originalHash = (Get-FileHash -LiteralPath (Join-Path $root $fixture.origin)).Hash
+        $sessionHash = (Get-FileHash -LiteralPath $sessionPath).Hash
+        $bodyHash = (Get-FileHash -LiteralPath $bodyPath).Hash
+        $reviewArgs = @{ Action = 'review-content'; Dir = $draft.dir; PrivacySha256 = $privacyHash }
+        $first = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual $first.session_values.장소 '○○수련원 별관' '첫 회차 값'
+        Assert-NoticeEqual $first.items[0].target_status 'room_not_allowed' '발송 비활성'
+        Assert-NoticeEqual $first.list_path $null '내용 검토는 발송 목록 없음'
+        $approve = @{ Action = 'confirm'; Dir = $draft.dir; PrivacySha256 = $privacyHash; ReviewSha256 = $first.review_sha256 }
+        $firstConfirmed = Invoke-NoticeTest $approve
+        Assert-NoticeEqual $firstConfirmed.result 'content_confirmed' '스위치가 꺼져도 내용 확정'
+        $null = Invoke-NoticeTest $approve 2 'content_review_changed'
+
+        $date = $baseDate.AddDays(8)
+        $edits = '결과/공지/수정_확정.json'
+        New-FixtureJson $edits @{ values = @{ 시작날짜 = $date.ToString('yyyy-MM-dd'); 장소 = '새 강당'; 차수 = '4차' } }
+        $revised = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; Edits = $edits }
+        $reviewArgs.Dir = $revised.dir
+        $review = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual ($review.items[0].text.Contains('새 강당')) $true '수정한 전체 글 검토'
+        Assert-NoticeEqual $review.session_values.차수 '4차' '전문에 없는 회차 값도 확인'
+        $approve.Dir = $revised.dir
+        $approve.ReviewSha256 = $review.review_sha256
+        $confirmed = Invoke-NoticeTest $approve
+        $confirmedPath = Join-Path $root $confirmed.confirmed_path
+        $history = Read-NoticeJson $confirmedPath
+        Assert-NoticeEqual $history.revisions.Count 2 '앞 확정도 보존'
+        Assert-NoticeEqual $history.revisions[0].values.장소 '○○수련원 별관' '이전 확정 내용 보존'
+        Assert-NoticeEqual $history.revisions[1].values.시작날짜 $date.ToString('yyyy-MM-dd') '수정한 날짜 확정'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $sessionPath).Hash $sessionHash '최초 회차 JSON 불변'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $bodyPath).Hash $bodyHash '최초 초안 불변'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath (Join-Path $root $fixture.origin)).Hash $originalHash '등록한 원본 불변'
+
+        $newDraft = Get-FixtureDraft
+        $reviewArgs.Dir = $newDraft.dir
+        $newReview = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual $newReview.session_values.장소 '새 강당' '같은 회차 일반 draft는 확정 장소 사용'
+        Assert-NoticeEqual $newReview.session_values.차수 '4차' '같은 회차 일반 draft는 확정 차수 사용'
+        Assert-NoticeEqual ($newReview.items[0].text.Contains((Format-NoticeDate $date 'M월 d일(요일)'))) $true '확정 날짜 펼침'
+        New-FixtureJson $edits @{ values = @{ 장소 = '미확정 장소'; 차수 = '5차' } }
+        $pending = Invoke-NoticeTest @{ Action = 'revise'; Dir = $newDraft.dir; Edits = $edits }
+        $reviewArgs.Dir = $pending.dir
+        $replacedApproval = @{ Action = 'confirm'; Dir = $newDraft.dir; PrivacySha256 = $privacyHash; ReviewSha256 = $newReview.review_sha256 }
+        $null = Invoke-NoticeTest $replacedApproval 2 'draft_superseded'
+        $review = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual $review.session_values.장소 '미확정 장소' '후보에만 수정 반영'
+        $later = @{ Action = 'new-session'; Session = '다음_회차'; Work = $workName; BaseDate = $date.AddDays(1).ToString('yyyy-MM-dd') }
+        $next = Invoke-NoticeTest $later
+        Assert-NoticeEqual $next.previous.values.장소 '새 강당' '새 미확정 후보 제외'
+        Assert-NoticeEqual $next.previous.values.시작날짜 $date.ToString('yyyy-MM-dd') '지난 회차 확정 날짜'
+        Assert-NoticeEqual $next.previous.values.차수 '4차' '지난 회차 확정 차수'
+
+        $approve.Dir = $pending.dir
+        $approve.ReviewSha256 = $review.review_sha256
+        $cancel = $approve.Clone()
+        $cancel.Action = 'cancel-review'
+        Assert-NoticeEqual (Invoke-NoticeTest $cancel).result 'content_cancelled' '후보 검토 명시 폐기'
+        $null = Invoke-NoticeTest $approve 2 'content_review_changed'
+        $later.Session = '그다음_회차'
+        Assert-NoticeEqual (Invoke-NoticeTest $later).previous.values.장소 '새 강당' '취소 후보 제외'
+        Assert-NoticeEqual (Read-NoticeJson $confirmedPath).revisions.Count 2 '취소 뒤 이전 확정 유지'
+        Assert-NoticeEqual ([IO.File]::Exists((Join-Path $root '.상태/kakao-intake/sent.jsonl'))) $false '내용 확정과 취소는 발신 기록을 만들지 않음'
+    }
+    RevisionChangeDraft = {
+        $args = @{ Action = 'change-start'; Work = $workName; Change = '분반 변동'; Session = $sessionId }
+        $draft = Invoke-NoticeTest $args 1
+        $path = '결과/공지/수정_변동.json'
+        New-FixtureJson $path @{ texts = @{ '2' = '새 담당자에게 별도 안내합니다.' } }
+        $filled = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; Edits = $path }
+        Assert-NoticeEqual (Read-NoticeText (Join-Path $root "$($draft.dir)/$($draft.items[1].file)")).Trim() '' '변동 알림의 빈 초안 보존'
+        Assert-NoticeEqual (Read-NoticeText (Join-Path $root "$($filled.dir)/$($filled.items[1].file)")).Trim() '새 담당자에게 별도 안내합니다.' '새 변동 후보만 내용 채움'
+        New-FixtureFile '기관설정/개인정보_규칙.md' '합성 변동 알림 허용'
+        $privacyHash = (Get-FileHash -LiteralPath (Join-Path $root '기관설정/개인정보_규칙.md')).Hash.ToLowerInvariant()
+        $reviewArgs = @{ Action = 'review-content'; Dir = $filled.dir; PrivacySha256 = $privacyHash }
+        $review = Invoke-NoticeTest $reviewArgs
+        $confirmed = Invoke-NoticeTest @{ Action = 'confirm'; Dir = $filled.dir; PrivacySha256 = $privacyHash; ReviewSha256 = $review.review_sha256 }
+        Assert-NoticeEqual $confirmed.result 'content_confirmed' '변동 알림 내용 확정'
+        Assert-NoticeEqual ($confirmed.confirmed_path.StartsWith("$($filled.dir)/내용확정_")) $true '변동 후보에 확정 기록'
+        Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '지식/공지/회차확정'))) $false '변동만 확정하면 회차 기준은 생기지 않음'
+
+        New-FixtureJson $path @{ texts = @{ '1' = '[직접 입력: 이름]' } }
+        $redacted = Invoke-NoticeTest @{ Action = 'revise'; Dir = $filled.dir; Edits = $path } 1
+        Assert-NoticeFinding $redacted 'manual_left' 1
+        $reviewArgs.Dir = $redacted.dir
+        $blocked = Invoke-NoticeTest $reviewArgs 1
+        Assert-NoticeEqual $blocked.content_blocked $true '내용 자체의 막음은 확정 불가'
+        Assert-NoticeEqual $blocked.review_sha256 $null '막힌 내용에 승인 지문을 발급하지 않음'
+        Assert-NoticeEqual (Invoke-NoticeTest @{ Action = 'review-list'; Dir = $redacted.dir } 1).list_error 'item_blocked' '가린 후보의 자동 발신 차단'
+        Assert-NoticeEqual (Invoke-NoticeTest @{ Action = 'review-list'; Dir = $filled.dir } 1).list_error 'draft_superseded' '가리기 전 변동 후보의 재검토 차단'
+
+        $changeTable = [regex]::Match($chainText, '(?s)## 변경 종류별 알릴 곳.*').Value
+        New-FixtureFile '기관설정/연쇄순서.md' ($chainText.Replace($changeTable, "<!-- 앞 설명 --><!-- 예시`n$changeTable`n-->"))
+        $null = Invoke-NoticeTest $args 2 'table_missing'
+        $old = Invoke-NoticeTest @{ Action = 'check'; Dir = $filled.dir } 1
+        Assert-NoticeFinding $old 'draft_basis_changed' 1
+    }
     N16 = {
         New-FixtureJson '지식/공지/시험_변경.json' @{ values = @{ 차수 = '4차' } }
         $result = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '분반 변동'; Session = $sessionId; Values = '지식/공지/시험_변경.json' } 1

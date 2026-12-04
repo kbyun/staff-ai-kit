@@ -49,6 +49,13 @@ if (-not (Test-KakaoPermitActive $permit)) {
     [ordered]@{ success = $false; evidence = 'send_reservation_rejected' } | ConvertTo-Json -Compress
     return
 }
+if ($permit.kind -ceq 'notice') {
+    $reason = Get-KakaoNoticePreinvokeBlock $permit
+    if ($reason) {
+        [ordered]@{ success = $false; not_sent = $true; evidence = $reason } | ConvertTo-Json -Compress
+        return
+    }
+}
 $ownTexts = @($ownTexts) + @($Text.Replace("`r`n", "`n").Replace("`r", "`n"))
 $fixture | Add-Member -NotePropertyName own_texts -NotePropertyValue $ownTexts -Force
 Write-KakaoAtomic $InputPath (ConvertTo-Json -InputObject $fixture -Depth 15 -Compress)
