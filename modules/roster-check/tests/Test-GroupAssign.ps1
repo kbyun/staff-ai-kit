@@ -127,6 +127,21 @@ function Write-Request([string]$Work, [string]$Round, [string]$Id, [string]$Json
 
 function Get-Rows($Result, [string]$Criterion) { return @($Result.violations | Where-Object { $_.criterion -eq $Criterion }) }
 
+# 검사 함수와 별도로 현재 조장 자리 전체를 보고 남는 조장이 곧바로 들어갈 수 있는지 확인합니다.
+function Test-SpareUnavoidable($Model, $Rows, [string]$Label) {
+    foreach ($row in $Rows) {
+        if ($row.kind -cne 'unavoidable' -or -not ($row.signature -cmatch '^5\|spare\|(\d+)$')) { continue }
+        $sourceRow = [int]$Matches[1]
+        $leader = @($Model.Leaders | Where-Object { $_.Row -eq $sourceRow })[0]
+        foreach ($group in $Model.Groups) {
+            if ($group.No -in $Model.LeaderGroup) { continue }
+            $matchesFixed = ($leader.Fixed -le 0 -or $leader.Fixed -eq $group.No)
+            $matchesCourse = ($leader.Course -lt 0 -or $leader.Course -eq $group.Course)
+            Assert-True (-not ($matchesFixed -and $matchesCourse)) ('{0}: 남는 조장 행 {1}은 {2}조에 들어갈 수 있음' -f $Label, $sourceRow, $group.No)
+        }
+    }
+}
+
 $sourceHashes = @{}
 function Remember-Source([string]$Path) { $sourceHashes[$Path] = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 
@@ -1247,6 +1262,7 @@ try {
     }
     function Add-Vec([long[]]$A, [long[]]$B) { $r = New-Object long[] $A.Count; for ($i = 0; $i -lt $A.Count; $i++) { $r[$i] = $A[$i] + $B[$i] }; return , $r }
     function Test-LinvRows([string]$Label, $Model, $Rows, $Courses, $CurInfo, $PerConfig) {
+        Test-SpareUnavoidable $Model $Rows $Label
         $courses = $Courses; $perConfig = $PerConfig
         foreach ($row in $Rows) {
             $parts = ([string]$row.signature).Split('|')
@@ -1733,6 +1749,7 @@ try {
         Set-GroupLayout $model (Get-GroupDecision $model ($spec -join ',') 0).groups
         Invoke-Assignment $model
         $rows0 = Get-Items (Test-GroupCriteria $model).rows
+        Test-SpareUnavoidable $model $rows0 "직원 수정 무작위 ${case} 초안"
         $history = New-Object System.Collections.Generic.List[object]
         # v002: 무작위 조장 하나를 지금과 다른 조로
         $l = Get-ERand $model.Leaders.Count
@@ -1750,6 +1767,7 @@ try {
         $new1 = Get-NewRows $check1.rows $rows0
         $editStats.raw_false += @($new1 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
         Set-EditClassification $model $check1 $previous $history.ToArray() 'v002'
+        Test-SpareUnavoidable $model $check1.rows "직원 수정 무작위 ${case} 조장 수정"
         foreach ($row in $new1) {
             $editStats.created++
             if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 조장 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
@@ -1776,6 +1794,7 @@ try {
         $new2 = Get-NewRows $check2.rows $rows1
         $editStats.raw_false += @($new2 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
         Set-EditClassification $model $check2 @{ review = @{ violations = $rows1 } } $history.ToArray() 'v003'
+        Test-SpareUnavoidable $model $check2.rows "직원 수정 무작위 ${case} 참가자 수정"
         foreach ($row in $new2) {
             $editStats.created++
             if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 참가자 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
@@ -1989,7 +2008,96 @@ try {
         Assert-True ($zeroRows.Count -ge 1 -and @($zeroRows | Where-Object { $_.kind -cne 'unconfirmed' }).Count -eq 0) ('조장 돌리기 반대: 1조 줄은 모두 「추정」이어야 함: ' + (($zeroRows | ForEach-Object { $_.what + ' ' + $_.kind }) -join ' / '))
     }
     finally { $script:LeaderCycleEvalLimit = $savedLimit }
+    $savedTripleLimit = $script:LeaderCycleTripleLimit
+    try {
+        $script:LeaderCycleTripleLimit = 1
+        $bounded = New-CycleStuck 'cycle-triples'
+        Assert-True ((Get-LeaderCycleMoves $bounded).Count -ge 1 -and $bounded.LeaderCycleTriples -eq 1) '조장 돌리기: 첫 조합의 개선 후보를 보관해야 함'
+        Assert-True ((Get-LeaderCycleMoves $bounded).Count -eq 0 -and $bounded.LeaderCycleTriples -eq 1 -and $bounded.LeaderCapped) '조장 돌리기: 다음 찾기에서도 같은 조합 상한을 지켜야 함'
+    }
+    finally { $script:LeaderCycleTripleLimit = $savedTripleLimit }
     Pass ('19 조장 세 명 돌리기: 두 조장 맞바꾸기 {0}개로는 안 나아지는 배치를 열거 최적까지, 프로그램 초안도 최적, 상한 0이면 「추정」' -f $pairCount)
+
+    # ---------- 20. 빈 조와 남는 조장(독립 검수 r1 H13B-1) ----------
+    $w20 = New-Work 'spare-vacancy'
+    $fixture20 = Join-Path $w20 '기관설정/조배정_기준.json'
+    Write-FakeText $fixture20 '{"courses":[{"name":"과정생","match":["과정생"]},{"name":"희망반","match":["희망반"]}],"age_split":50}' 'utf8'
+    $roster20 = Join-Path $inputs 'r1빈조_명단.csv'
+    Write-FakeText $roster20 @'
+이름,과정,성별,생년월일,센터
+합성참가000,과정생,남,1988-03-07,가람센터
+합성참가001,과정생,여,1961-04-09,하늘센터
+합성참가002,희망반,남,1988-03-07,가람센터
+합성참가003,희망반,여,1961-04-09,하늘센터
+'@ 'utf8'
+    $leaders20 = Join-Path $inputs 'r1빈조_조장.csv'
+    Write-FakeText $leaders20 @'
+이름,과정,센터
+합성조장000,과정생,다솜센터
+합성조장001,과정생,다솜센터
+'@ 'utf8'
+    $draftOptions20 = @('-Roster', $roster20, '-Leaders', $leaders20, '-Groups', '과정생=1,희망반=1', '-EventDate', '2027-03-06')
+    function Invoke-VacancyEdit([string]$Round, $Before, [int]$Group, [string]$Name) {
+        $json = @{ changes = @(@{ op = 'leader'; group = $Group; name = $Name }) } | ConvertTo-Json -Depth 4 -Compress
+        $request = 'after-' + $Before.version
+        Write-Request $w20 $Round $request $json
+        return Invoke-Tool $w20 'Revise' 0 @('-Round', $Round, '-Version', $Before.version, '-Digest', $Before.digest, '-Request', $request)
+    }
+    function Read-VacancyReview($Result) {
+        $path = Join-Path (Get-VersionDir $w20 $Result.round $Result.version) 'review.json'
+        return (Get-Content -Raw -LiteralPath $path -Encoding UTF8 | ConvertFrom-Json)
+    }
+    function Get-VacancyRows($Result) { return @((Read-VacancyReview $Result).violations | Where-Object { $_.signature -cmatch '^5\|(none|spare)\|' }) }
+    $v1 = Invoke-Tool $w20 'Draft' 0 (@('-Round', '빈조') + $draftOptions20)
+    $draftRows20 = @(Get-VacancyRows $v1)
+    Assert-True ($v1.version -ceq 'v001' -and $draftRows20.Count -eq 2 -and @($draftRows20 | Where-Object { $_.kind -ceq 'unavoidable' }).Count -eq 2) '빈조 v001: 남는 조장의 과정이 달라 두 줄 모두 피할 수 없음'
+    $v2 = Invoke-VacancyEdit '빈조' $v1 2 '합성조장000'
+    $editedRows20 = @(Get-VacancyRows $v2)
+    Assert-True ($v2.version -ceq 'v002' -and $editedRows20.Count -eq 2 -and @($editedRows20 | Where-Object { $_.kind -ceq 'staff_edit' -and $_.edit -eq 'v002 수정 1' }).Count -eq 2) '빈조 v002: 두 줄 모두 직원 수정 때문'
+    Assert-True (@($editedRows20 | Where-Object { $_.signature -ceq '5|none|1' -and $_.why -match '예: 남는 조장 합성조장001' }).Count -eq 1) '빈조 v002: 1조에 들어갈 남는 조장 이름'
+    Assert-True (@($editedRows20 | Where-Object { $_.signature -like '5|spare|*' -and $_.what -match '합성조장001' -and $_.why -match '예: 조장이 없는 1조' }).Count -eq 1) '빈조 v002: 남는 조장이 들어갈 조 번호'
+    $stored20 = Read-VacancyReview $v2
+    $rawModel20 = (Get-Inputs $w20 '빈조' @{ roster = $roster20; leaders = $leaders20 } '2027-03-06').model
+    Restore-Layout $rawModel20 $stored20
+    Read-VersionAssignment $rawModel20 $stored20
+    $rawRows20 = @((Test-GroupCriteria $rawModel20).rows | Where-Object { $_.signature -cmatch '^5\|(none|spare)\|' })
+    Assert-True ($rawRows20.Count -eq 2 -and @($rawRows20 | Where-Object { $_.kind -ceq 'not_found' -and $_.why -match '예:' }).Count -eq 2) '빈조 v002: 직원 분류 전에는 두 줄 모두 넣을 수 있는 증거가 있어 프로그램이 못 찾음'
+    $v3 = Invoke-VacancyEdit '빈조' $v2 1 '합성조장001'
+    Assert-True ($v3.version -ceq 'v003' -and @(Get-VacancyRows $v3).Count -eq 0) '빈조 v003: 1조를 채우면 빈 조와 남는 조장 줄이 사라짐'
+
+    # 빈 조를 한 곳씩 옮겨 초안과 중간 버전의 배치를 각각 다시 만듭니다.
+    $r1 = Invoke-Tool $w20 'Draft' 0 (@('-Round', '되돌리기') + $draftOptions20)
+    $r2 = Invoke-VacancyEdit '되돌리기' $r1 2 '합성조장000'
+    $r3 = Invoke-VacancyEdit '되돌리기' $r2 1 '합성조장000'
+    $r4 = Invoke-VacancyEdit '되돌리기' $r3 2 '합성조장000'
+    $restoredDraft20 = @(Get-VacancyRows $r3)
+    $restoredMiddle20 = @(Get-VacancyRows $r4)
+    Assert-True ($restoredDraft20.Count -eq 2 -and @($restoredDraft20 | Where-Object { $_.kind -ceq 'unavoidable' }).Count -eq 2) '빈조 되돌리기: 초안의 불가 판정을 다시 확인'
+    Assert-True ($restoredMiddle20.Count -eq 2 -and @($restoredMiddle20 | Where-Object { $_.kind -ceq 'staff_edit' -and $_.why -match '예:' }).Count -eq 2) '빈조 되돌리기: 중간 배치의 두 줄에 새 검사 근거'
+
+    $fixed20 = Join-Path $inputs 'r1빈조_고정.csv'
+    Write-FakeText $fixed20 @'
+이름,과정,센터,조
+합성조장000,희망반,다솜센터,
+합성조장001,,다솜센터,2
+'@ 'utf8'
+    $m20 = (Get-Inputs $w20 '고정' @{ roster = $roster20; leaders = $fixed20 } '2027-03-06').model
+    Set-GroupLayout $m20 (Get-GroupDecision $m20 '과정생=1,희망반=1' 0).groups
+    Invoke-Assignment $m20
+    $null = Invoke-EditChange $m20 @{ op = 'leader'; group = 2; name = '합성조장000' } 'v002 수정 1'
+    $fixedRows20 = @((Test-GroupCriteria $m20).rows | Where-Object { $_.signature -cmatch '^5\|(none|spare)\|' })
+    Assert-True ($fixedRows20.Count -eq 2 -and @($fixedRows20 | Where-Object { $_.kind -ceq 'unavoidable' }).Count -eq 2) '빈조 고정: 2조로 고정된 남는 조장은 1조에 들어갈 수 없음'
+    $full20 = Join-Path $inputs 'r1빈조_만석.csv'
+    Write-FakeText $full20 @'
+이름,과정,센터
+합성조장000,과정생,다솜센터
+합성조장001,과정생,다솜센터
+합성조장002,희망반,다솜센터
+'@ 'utf8'
+    $full = Invoke-Tool $w20 'Draft' 0 @('-Round', '만석', '-Roster', $roster20, '-Leaders', $full20, '-Groups', '과정생=1,희망반=1', '-EventDate', '2027-03-06')
+    $fullRows20 = @(Get-VacancyRows $full)
+    Assert-True ($fullRows20.Count -eq 1 -and $fullRows20[0].signature -like '5|spare|*' -and $fullRows20[0].kind -ceq 'unavoidable' -and $fullRows20[0].why -match '조장이 없는 조가 없습니다') '빈조 만석: 남는 조장만 있고 피할 수 없음'
+    Pass '20 빈 조와 남는 조장: 두 줄의 배정 근거, 과정·고정 조·만석 반대 시험, 초안·중간 배치 되돌리기'
 
     # ---------- 10. 개인정보: 출력과 결과 폴더 전체 ----------
     $texts = New-Object System.Collections.Generic.List[string]

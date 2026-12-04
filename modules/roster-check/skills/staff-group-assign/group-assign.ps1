@@ -2215,9 +2215,10 @@ $script:LeaderEvalLimit = 40
 $script:LeaderLooseLimit = 8
 $script:LeaderWitnessLimit = 12
 $script:LeaderCycleBudget = 300
-# 세 조장 돌리기: 실제로 해 보는 수와 어림을 세는 (자리, 조장) 짝 수의 상한(둘 다 다듬기 한 번 전체에서)
+# 세 조장 돌리기: 실제 평가, 어림 짝, 세 자리 조합의 상한(다듬기 한 번 전체에서)
 $script:LeaderCycleEvalLimit = 12
 $script:LeaderCycleHintLimit = 1500
+$script:LeaderCycleTripleLimit = 6000
 
 function Get-CourseOfNo($Model) {
     $map = @{}
@@ -2327,39 +2328,45 @@ function Get-LeaderHintPart($S, [int]$GroupNo, [int[]]$OutKeys, [int[]]$InKeys, 
         $members = New-Object int[] $S.K
         $total = 0
         for ($h = 0; $h -lt $S.G; $h++) { $total += $S.size[$h]; for ($k = 0; $k -lt $S.K; $k++) { $members[$k] += $S.cnt[$h][$k] } }
-        $S['keyIndex'] = $index; $S['keyMembers'] = $members; $S['sizeTotal'] = $total
+        $S['keyIndex'] = $index; $S['keyMembers'] = $members; $S['sizeTotal'] = $total; $S['hintDeltas'] = @{}
     }
     $index = $S.keyIndex
-    $outLocal = New-Object System.Collections.Generic.List[int]
-    $inLocal = New-Object System.Collections.Generic.List[int]
-    $touched = New-Object System.Collections.Generic.List[int]
-    foreach ($key in $OutKeys) { if ($index.ContainsKey($key)) { $k = [int]$index[$key]; if ($S.keyMembers[$k] -gt 0) { $outLocal.Add($k); if (-not $touched.Contains($k)) { $touched.Add($k) } } } }
-    foreach ($key in $InKeys) { if ($index.ContainsKey($key)) { $k = [int]$index[$key]; if ($S.keyMembers[$k] -gt 0) { $inLocal.Add($k); if (-not $touched.Contains($k)) { $touched.Add($k) } } } }
-    # 참가자가 없는 묶음은 겹침에 들지 않습니다.
-    if ($touched.Count -eq 0) { return , $result }
-    $result[4] = 1
     foreach ($pass in @(-1, 1)) {
-        if ($pass -gt 0) {
-            foreach ($k in $outLocal) { $S.lead[$g][$k]-- }
-            foreach ($k in $inLocal) { $S.lead[$g][$k]++ }
-        }
-        foreach ($k in $touched) {
-            # 지금 자리에서의 값(이 조만)
-            $x = $S.cnt[$g][$k]; $l = $S.lead[$g][$k]
-            if ($l -gt 0) { $result[2] += $pass * $x } elseif ($x -gt 1) { $result[2] += $pass * ($x - 1) }
-            $result[3] += $pass * ([long]$x * $x + 2L * $x * $l)
-            # 조는 정원 말고는 서로 같으므로 묶음 최소는 조장 수의 모음(정렬한 것)에만 달려 있습니다.
-            $sorted = New-Object int[] $S.G
-            for ($h = 0; $h -lt $S.G; $h++) { $sorted[$h] = $S.lead[$h][$k] }
-            [Array]::Sort($sorted)
-            $cacheKey = '{0}|{1}|{2}' -f $S.keyMembers[$k], $S.sizeTotal, ([string]::Join(',', $sorted))
-            if (-not $Cache.ContainsKey($cacheKey)) { $Cache[$cacheKey] = Get-OverlapMinimum $S.keyMembers[$k] $sorted $S.sizeTotal }
-            $min = $Cache[$cacheKey]
-            $result[0] += $pass * $min[0]; $result[1] += $pass * $min[1]
+        $keys = $OutKeys; $other = $InKeys
+        if ($pass -gt 0) { $keys = $InKeys; $other = $OutKeys }
+        foreach ($key in $keys) {
+            if (-not $index.ContainsKey($key)) { continue }
+            $k = [int]$index[$key]
+            $members = $S.keyMembers[$k]
+            if ($members -eq 0) { continue }
+            $result[4] = 1
+            # 들어오는 조장과 나가는 조장에 공통인 묶음은 값이 그대로입니다.
+            if ($other -contains $key) { continue }
+            $l = $S.lead[$g][$k]
+            $x = $S.cnt[$g][$k]
+            if ($x -gt 0 -and ($l -gt 0) -ne ($l + $pass -gt 0)) { $result[2] += $pass }
+            $result[3] += 2L * $x * $pass
+            # 정렬한 조장 수의 모음에만 하한이 달려 있으므로 같은 묶음에서 조장 수가 같은 조끼리는 변화량을 공유합니다.
+            $deltaKey = '{0}|{1}|{2}' -f $k, $l, $pass
+            if (-not $S.hintDeltas.ContainsKey($deltaKey)) {
+                $delta = [long[]]@(0, 0)
+                foreach ($change in @(0, $pass)) {
+                    $sorted = New-Object int[] $S.G
+                    for ($h = 0; $h -lt $S.G; $h++) { $sorted[$h] = $S.lead[$h][$k] }
+                    $sorted[$g] += $change
+                    [Array]::Sort($sorted)
+                    $cacheKey = '{0}|{1}|{2}' -f $members, $S.sizeTotal, ([string]::Join(',', $sorted))
+                    if (-not $Cache.ContainsKey($cacheKey)) { $Cache[$cacheKey] = Get-OverlapMinimum $members $sorted $S.sizeTotal }
+                    $min = $Cache[$cacheKey]
+                    if ($change -eq 0) { $delta[0] -= $min[0]; $delta[1] -= $min[1] }
+                    else { $delta[0] += $min[0]; $delta[1] += $min[1] }
+                }
+                $S.hintDeltas[$deltaKey] = $delta
+            }
+            $delta = $S.hintDeltas[$deltaKey]
+            $result[0] += $delta[0]; $result[1] += $delta[1]
         }
     }
-    foreach ($k in $inLocal) { $S.lead[$g][$k]-- }
-    foreach ($k in $outLocal) { $S.lead[$g][$k]++ }
     return , $result
 }
 
@@ -2379,20 +2386,29 @@ function Get-ScreenedLeaderMoves($Model, [int]$Course = -1) {
     $unbalanced = @{}
     $leaderKeys = New-Object 'object[]' $Model.Leaders.Count
     for ($l = 0; $l -lt $Model.Leaders.Count; $l++) { $leaderKeys[$l] = [int[]](Get-PersonKeys $Model.Leaders[$l]) }
+    $partsByGroup = @{}
+    $none = New-Object int[] 0
     foreach ($move in $moves) {
-        $hint = New-Object long[] 5
-        $none = New-Object int[] 0
-        if ($move.kind -eq 'shift') {
-            $legs = @(@{ no = $move.groupA; leaving = $leaderKeys[$move.a]; coming = $none }, @{ no = $move.groupB; leaving = $none; coming = $leaderKeys[$move.a] })
-        }
-        else {
-            $legs = @(@{ no = $move.groupA; leaving = $leaderKeys[$move.a]; coming = $leaderKeys[$move.b] })
-            if ($move.kind -eq 'swap') { $legs += @{ no = $move.groupB; leaving = $leaderKeys[$move.b]; coming = $leaderKeys[$move.a] } }
-        }
+        $hint = [long[]]@(0, 0, 0, 0, 0)
+        # 한 조에 들어갈 조장이 같으면 나가는 조장도 같아 어림을 다시 셀 필요가 없습니다.
+        $incoming = $move.b
+        if ($move.kind -eq 'shift') { $incoming = -1 }
+        $fromKeys = $leaderKeys[$move.a]
+        $toKeys = $none
+        if ($incoming -ge 0) { $toKeys = $leaderKeys[$incoming] }
+        $legs = @(, @($move.groupA, $incoming, $fromKeys, $toKeys))
+        if ($move.kind -ne 'spare') { $legs += , @($move.groupB, $move.a, $toKeys, $fromKeys) }
         foreach ($leg in $legs) {
-            $c = $courseOf[[int]$leg.no]
-            if (-not $states.ContainsKey($c)) { $states[$c] = Get-ModelCourseState $Model $c }
-            $part = Get-LeaderHintPart $states[$c] $leg.no $leg.leaving $leg.coming $minCache
+            $no = [int]$leg[0]
+            $who = [int]$leg[1]
+            if (-not $partsByGroup.ContainsKey($no)) { $partsByGroup[$no] = @{} }
+            $parts = $partsByGroup[$no]
+            if (-not $parts.ContainsKey($who)) {
+                $c = $courseOf[$no]
+                if (-not $states.ContainsKey($c)) { $states[$c] = Get-ModelCourseState $Model $c }
+                $parts[$who] = Get-LeaderHintPart $states[$c] $no $leg[2] $leg[3] $minCache
+            }
+            $part = $parts[$who]
             for ($i = 0; $i -lt 5; $i++) { $hint[$i] += $part[$i] }
         }
         $boundBetter = ($hint[0] -lt 0 -or ($hint[0] -eq 0 -and $hint[1] -lt 0))
@@ -2478,6 +2494,7 @@ function Invoke-LeaderRefinement($Model) {
     $Model.LeaderEvals = 0
     $Model.LeaderCycleEvals = 0
     $Model.LeaderCycleHints = 0
+    $Model.LeaderCycleTriples = 0
     $Model.LeaderCapped = $false
     if ($Model.Leaders.Count -lt 1) { return }
     $loose = 0
@@ -2516,8 +2533,8 @@ function Invoke-LeaderRefinement($Model) {
 #     바로 맞바꿀 수 없는 두 조장을 그 조장을 거쳐 바꾸는 효과가 있으므로 따집니다.
 #   - 어림(바뀐 조장 묶음의 겹침 하한 변화와 지금 자리에서의 변화, 자리마다 Get-LeaderHintPart 를 더함)이 줄어드는 것만,
 #     어림이 좋은 차례로 돌려줍니다. 세 자리가 서로 다른 과정이라 자리마다의 어림을 더하면 됩니다.
-#   - 어림 계산((자리, 조장) 짝마다 한 번)은 다듬기 한 번 전체에서 LeaderCycleHintLimit 까지, 실제로 해 보는 것(Invoke-LeaderRefinement)은
-#     LeaderCycleEvalLimit 까지입니다. 어림 상한에 걸리면 그때까지 찾은 후보만 쓰고 상한 표시(LeaderCapped)를 켭니다.
+#   - 같은 과정의 자리를 건너뛰고 다른 과정의 세 자리 조합을 최대 LeaderCycleTripleLimit 개 봅니다. 어림은 (자리, 들어올 묶음)마다
+#     재사용합니다. 조합·어림 상한에 걸리면 그때까지 찾은 후보만 씁니다. 실제 평가는 Invoke-LeaderRefinement 에서 제한합니다.
 #     시간이 아닌 횟수 상한이라 PC 속도와 관계없이 결과가 같습니다.
 function Get-LeaderCycleMoves($Model) {
     $list = New-Object System.Collections.Generic.List[object]
@@ -2548,95 +2565,93 @@ function Get-LeaderCycleMoves($Model) {
         if ($Model.LeaderGroup[$l] -le 0 -and $Model.Leaders[$l].Fixed -le 0) { $slotCourse.Add(-1); $slotNo.Add(0); $slotWho.Add($l) }
     }
     $n = $slotNo.Count
-    $containers = @{}
-    foreach ($c in $slotCourse) { $containers[$c] = $true }
-    if ($n -lt 3 -or $containers.Count -lt 3) { return , $list }
-    # 자리 a 의 조장이 자리 b 로 갈 수 있는지(빈 조 자리는 「아무도 안 감」이라 늘 됨)
-    $can = New-Object 'bool[,]' $n, $n
-    for ($a = 0; $a -lt $n; $a++) {
-        for ($b = 0; $b -lt $n; $b++) {
-            if ($a -eq $b -or $slotCourse[$a] -eq $slotCourse[$b]) { continue }
-            $who = $slotWho[$a]
-            $can[$a, $b] = ($who -lt 0 -or $slotCourse[$b] -lt 0 -or $Model.Leaders[$who].Course -lt 0 -or $Model.Leaders[$who].Course -eq $slotCourse[$b])
+    if ($n -lt 3) { return , $list }
+    # 조는 과정별로 이어지고 남는 조장들이 맨 뒤에 있습니다. 다음 그릇의 시작을 기억해 같은 과정의 자리를 한꺼번에 건너뜁니다.
+    $nextBucket = New-Object int[] $n
+    $buckets = 1
+    $end = $n
+    $slotKeys = New-Object string[] $n
+    $required = New-Object int[] $n
+    $hintBySlot = New-Object 'object[]' $n
+    $zero = [long[]]@(0, 0, 0, 0)
+    for ($s = $n - 1; $s -ge 0; $s--) {
+        if ($s + 1 -lt $n -and $slotCourse[$s] -ne $slotCourse[$s + 1]) { $end = $s + 1; $buckets++ }
+        $nextBucket[$s] = $end
+        $who = $slotWho[$s]
+        $slotKeys[$s] = ''; $required[$s] = -1
+        if ($who -ge 0) { $slotKeys[$s] = $keyTexts[$who]; $required[$s] = $Model.Leaders[$who].Course }
+        if ($slotCourse[$s] -ge 0) {
+            $hintBySlot[$s] = @{}
+            $hintBySlot[$s][$slotKeys[$s]] = $zero
         }
     }
+    if ($buckets -lt 3) { return , $list }
     $states = @{}
-    $legCache = @{}
     $minCache = @{}
     $none = New-Object int[] 0
-    $hints = 0
-    if ($Model.ContainsKey('LeaderCycleHints')) { $hints = [int]$Model.LeaderCycleHints }
+    $hints = [int]$Model.LeaderCycleHints
+    $triples = [int]$Model.LeaderCycleTriples
     $capped = $false
     $keys = New-Object System.Collections.Generic.List[string]
     $items = New-Object System.Collections.Generic.List[object]
-    $order = 0
-    $cycles = @(@(0, 1, 2), @(0, 2, 1))
-    for ($i = 0; $i -lt $n -and -not $capped; $i++) {
-        for ($j = $i + 1; $j -lt $n -and -not $capped; $j++) {
-            if ($slotCourse[$j] -eq $slotCourse[$i]) { continue }
-            for ($k = $j + 1; $k -lt $n -and -not $capped; $k++) {
-                if ($slotCourse[$k] -eq $slotCourse[$i] -or $slotCourse[$k] -eq $slotCourse[$j]) { continue }
-                $three = [int[]]@($i, $j, $k)
-                $empty = 0
-                foreach ($s in $three) { if ($slotWho[$s] -lt 0) { $empty++ } }
+    for ($i = 0; $i -lt $n -and -not $capped -and $nextBucket[$i] -lt $n; $i++) {
+        for ($j = $nextBucket[$i]; $j -lt $n -and -not $capped -and $nextBucket[$j] -lt $n; $j++) {
+            for ($k = $nextBucket[$j]; $k -lt $n -and -not $capped; $k++) {
+                if ($triples -ge $script:LeaderCycleTripleLimit) { $capped = $true; break }
+                $triples++
+                $empty = [int]($slotWho[$i] -lt 0) + [int]($slotWho[$j] -lt 0) + [int]($slotWho[$k] -lt 0)
                 if ($empty -gt 1) { continue }
-                foreach ($cycle in $cycles) {
-                    $ok = $true; $placedBefore = 0; $placedAfter = 0; $changed = $false
-                    for ($s = 0; $s -lt 3; $s++) {
-                        $from = $three[$cycle[$s]]; $to = $three[$cycle[($s + 1) % 3]]
-                        if (-not $can[$from, $to]) { $ok = $false; break }
-                        if ($slotWho[$from] -ge 0) {
-                            if ($slotCourse[$from] -ge 0) { $placedBefore++ }
-                            if ($slotCourse[$to] -ge 0) { $placedAfter++ }
-                        }
-                        # 과정마다 조장 묶음이 실제로 바뀌는지(묶음이 같은 조장끼리 돌리기만 하면 그대로)
-                        if ($slotCourse[$to] -ge 0) {
-                            $was = ''; $now = ''
-                            if ($slotWho[$to] -ge 0) { $was = $keyTexts[$slotWho[$to]] }
-                            if ($slotWho[$from] -ge 0) { $now = $keyTexts[$slotWho[$from]] }
-                            if ($was -cne $now -or ($slotWho[$to] -lt 0) -ne ($slotWho[$from] -lt 0)) { $changed = $true }
-                        }
-                    }
-                    if (-not $ok -or -not $changed -or $placedBefore -ne $placedAfter) { $order++; continue }
-                    $hint = New-Object long[] 5
-                    for ($s = 0; $s -lt 3; $s++) {
-                        $from = $three[$cycle[$s]]; $to = $three[$cycle[($s + 1) % 3]]
-                        $c = $slotCourse[$to]
-                        if ($c -lt 0) { continue }
-                        $legKey = '{0}|{1}' -f $slotNo[$to], $slotWho[$from]
-                        if (-not $legCache.ContainsKey($legKey)) {
+                for ($direction = 0; $direction -lt 2; $direction++) {
+                    $next = $j; $last = $k
+                    if ($direction -eq 1) { $next = $k; $last = $j }
+                    $nextCourse = $slotCourse[$next]; $lastCourse = $slotCourse[$last]
+                    if (($nextCourse -ge 0 -and $required[$i] -ge 0 -and $required[$i] -ne $nextCourse) -or
+                        ($lastCourse -ge 0 -and $required[$next] -ge 0 -and $required[$next] -ne $lastCourse) -or
+                        ($required[$last] -ge 0 -and $required[$last] -ne $slotCourse[$i])) { continue }
+                    # 빈 자리에서 남는 조장 자리로 가면 배정된 조장 수가 늘어납니다. 이 탐색은 그 수를 유지합니다.
+                    if (($nextCourse -lt 0 -and $slotWho[$i] -lt 0) -or ($lastCourse -lt 0 -and $slotWho[$next] -lt 0)) { continue }
+                    $partA = $hintBySlot[$i][$slotKeys[$last]]
+                    $partB = $zero; if ($nextCourse -ge 0) { $partB = $hintBySlot[$next][$slotKeys[$i]] }
+                    $partC = $zero; if ($lastCourse -ge 0) { $partC = $hintBySlot[$last][$slotKeys[$next]] }
+                    if ($null -eq $partA -or $null -eq $partB -or $null -eq $partC) {
+                        foreach ($leg in @(@($last, $i), @($i, $next), @($next, $last))) {
+                            $from = $leg[0]; $to = $leg[1]
+                            $c = $slotCourse[$to]
+                            if ($c -lt 0 -or $hintBySlot[$to].ContainsKey($slotKeys[$from])) { continue }
                             if ($hints -ge $script:LeaderCycleHintLimit) { $capped = $true; break }
                             $hints++
                             if (-not $states.ContainsKey($c)) { $states[$c] = Get-ModelCourseState $Model $c }
                             $out = $none; $in = $none
                             if ($slotWho[$to] -ge 0) { $out = $leaderKeys[$slotWho[$to]] }
                             if ($slotWho[$from] -ge 0) { $in = $leaderKeys[$slotWho[$from]] }
-                            $legCache[$legKey] = Get-LeaderHintPart $states[$c] $slotNo[$to] $out $in $minCache
+                            $hintBySlot[$to][$slotKeys[$from]] = Get-LeaderHintPart $states[$c] $slotNo[$to] $out $in $minCache
                         }
-                        $part = $legCache[$legKey]
-                        for ($h = 0; $h -lt 5; $h++) { $hint[$h] += $part[$h] }
+                        if ($capped) { break }
+                        $partA = $hintBySlot[$i][$slotKeys[$last]]
+                        if ($nextCourse -ge 0) { $partB = $hintBySlot[$next][$slotKeys[$i]] }
+                        if ($lastCourse -ge 0) { $partC = $hintBySlot[$last][$slotKeys[$next]] }
                     }
-                    if ($capped) { break }
-                    $boundBetter = ($hint[0] -lt 0 -or ($hint[0] -eq 0 -and $hint[1] -lt 0))
-                    $directBetter = ($hint[2] -lt 0 -or ($hint[2] -eq 0 -and $hint[3] -lt 0))
-                    if (-not ($boundBetter -or $directBetter)) { $order++; continue }
+                    $overlap = $partA[0] + $partB[0] + $partC[0]
+                    $crowding = $partA[1] + $partB[1] + $partC[1]
+                    $hereOverlap = $partA[2] + $partB[2] + $partC[2]
+                    $hereCrowding = $partA[3] + $partB[3] + $partC[3]
+                    $boundBetter = ($overlap -lt 0 -or ($overlap -eq 0 -and $crowding -lt 0))
+                    $directBetter = ($hereOverlap -lt 0 -or ($hereOverlap -eq 0 -and $hereCrowding -lt 0))
+                    if (-not ($boundBetter -or $directBetter)) { continue }
                     $legs = New-Object System.Collections.Generic.List[object]
-                    $courses = New-Object System.Collections.Generic.List[int]
-                    for ($s = 0; $s -lt 3; $s++) {
-                        $from = $three[$cycle[$s]]; $to = $three[$cycle[($s + 1) % 3]]
-                        if ($slotWho[$from] -ge 0) { $legs.Add([int[]]@($slotWho[$from], $slotNo[$to])) }
-                        if ($slotCourse[$to] -ge 0 -and -not $courses.Contains($slotCourse[$to])) { $courses.Add($slotCourse[$to]) }
+                    foreach ($leg in @(@($i, $next), @($next, $last), @($last, $i))) {
+                        if ($slotWho[$leg[0]] -ge 0) { $legs.Add([int[]]@($slotWho[$leg[0]], $slotNo[$leg[1]])) }
                     }
-                    $courseArray = $courses.ToArray()
-                    [Array]::Sort($courseArray)
-                    $keys.Add(('{0:D9}|{1:D12}|{2:D9}|{3:D12}|{4:D9}' -f (500000000 + $hint[0]), (500000000000 + $hint[1]), (500000000 + $hint[2]), (500000000000 + $hint[3]), $order))
-                    $items.Add(@{ kind = 'cycle'; a = -1; b = -1; legs = $legs.ToArray(); courses = [int[]]$courseArray; tier = 0 })
-                    $order++
+                    $courses = [int[]]@($slotCourse[$i], $slotCourse[$j])
+                    if ($slotCourse[$k] -ge 0) { $courses += $slotCourse[$k] }
+                    $keys.Add(('{0:D9}|{1:D12}|{2:D9}|{3:D12}|{4:D9}' -f (500000000 + $overlap), (500000000000 + $crowding), (500000000 + $hereOverlap), (500000000000 + $hereCrowding), (2 * $triples + $direction)))
+                    $items.Add(@{ kind = 'cycle'; a = -1; b = -1; legs = $legs.ToArray(); courses = $courses; tier = 0 })
                 }
             }
         }
     }
     $Model.LeaderCycleHints = $hints
+    $Model.LeaderCycleTriples = $triples
     if ($capped) { $Model.LeaderCapped = $true }
     $keyArray = $keys.ToArray()
     $itemArray = $items.ToArray()
@@ -2919,6 +2934,20 @@ function Test-GroupCriteria($Model) {
         $no = $Model.LeaderGroup[$l]
         if ($no -gt 0 -and $groupsByNo.ContainsKey($no)) { $groupsByNo[$no].Leaders.Add($Model.Leaders[$l]) }
         else { $spare.Add($Model.Leaders[$l]) }
+    }
+    # 한 짝을 양쪽 줄의 증거로 씁니다. 조 번호와 조장 목록의 정렬 순서에서 처음 맞는 것을 보관합니다.
+    $emptyCount = 0
+    $leaderForGroup = @{}
+    $groupForLeader = @{}
+    foreach ($group in $Model.Groups) {
+        if ($groupsByNo[$group.No].Leaders.Count -gt 0) { continue }
+        $emptyCount++
+        foreach ($leader in $spare) {
+            if ($leader.Fixed -gt 0 -and $leader.Fixed -ne $group.No) { continue }
+            if ($leader.Course -ge 0 -and $leader.Course -ne $group.Course) { continue }
+            if (-not $leaderForGroup.ContainsKey($group.No)) { $leaderForGroup[$group.No] = $leader }
+            if (-not $groupForLeader.ContainsKey($leader.Row)) { $groupForLeader[$leader.Row] = $group.No }
+        }
     }
     $stats = [ordered]@{ center_excess_total = 0; center_excess_minimum = 0 }
     $measures = New-Object System.Collections.Generic.List[object]
@@ -3211,11 +3240,13 @@ function Test-GroupCriteria($Model) {
         foreach ($group in $groups) {
             if ($group.Leaders.Count -eq 0) {
                 if (-not $Model.HasLeaderList) { continue }
-                # 증거: 이 과정(또는 과정 칸 없는) 남는 조장이 있으면 그 조장을 이 조에 넣는 배정이 있습니다.
-                $fit = @($spare | Where-Object { $_.Course -eq $c -or $_.Course -lt 0 })
                 $kind = 'unavoidable'
-                $why = '이 조에 넣을 수 있는 남는 조장이 없습니다(이 과정의 조장 수가 조 수보다 적음).'
-                if ($fit.Count -gt 0) { $kind = 'avoidable'; $why = '남는 조장 {0}{1} 이 조에 넣을 수 있습니다.' -f $fit[0].Display, (Get-Josa $fit[0].Display '을' '를') }
+                $why = '조장 목록의 조·과정 조건에 맞는 남는 조장이 없습니다.'
+                if ($leaderForGroup.ContainsKey($group.No)) {
+                    $fit = $leaderForGroup[$group.No]
+                    $kind = 'not_found'
+                    $why = '예: 남는 조장 {0}{1} 이 조에 넣을 수 있습니다.' -f $fit.Display, (Get-Josa $fit.Display '을' '를')
+                }
                 $rows.Add((New-Violation $Model $group.No $c '5' '조장 없음' $why $kind ('5|none|{0}' -f $group.No)))
                 continue
             }
@@ -3227,7 +3258,14 @@ function Test-GroupCriteria($Model) {
         }
     }
     foreach ($leader in $spare) {
-        $rows.Add((New-Violation $Model 0 $leader.Course '5' ('남는 조장 {0}' -f $leader.Display) '조장이 조 수보다 많습니다.' 'unavoidable' ('5|spare|{0}' -f $leader.Row)))
+        $kind = 'unavoidable'
+        $why = '조장이 없는 조 중 조장 목록의 조·과정 조건에 맞는 곳이 없습니다.'
+        if ($emptyCount -eq 0) { $why = '조장이 없는 조가 없습니다.' }
+        if ($groupForLeader.ContainsKey($leader.Row)) {
+            $kind = 'not_found'
+            $why = '예: 조장이 없는 {0}조에 넣을 수 있습니다.' -f $groupForLeader[$leader.Row]
+        }
+        $rows.Add((New-Violation $Model 0 $leader.Course '5' ('남는 조장 {0}' -f $leader.Display) $why $kind ('5|spare|{0}' -f $leader.Row)))
     }
     return @{ rows = (Get-SortedViolations $Model $rows); stats = $stats; measures = $measures }
 }
@@ -3762,6 +3800,12 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
         }
         if ($null -eq $before) {
             if ($labels) { Set-ViolationKind $row 'staff_edit' $labels }
+            continue
+        }
+        # 다른 과정의 조도 비울 수 있으므로 남는 조장의 과정 칸만으로는 수정의 영향을 가릴 수 없습니다.
+        if ($row.kind -ceq 'not_found' -and $before.kind -ceq 'unavoidable' -and $labels -and
+            $row.signature.StartsWith('5|spare|', [StringComparison]::Ordinal)) {
+            Set-ViolationKind $row 'staff_edit' $labels
             continue
         }
         $keep = @('not_found', 'unconfirmed', 'staff_edit') -ccontains [string]$before.kind
