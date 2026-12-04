@@ -25,6 +25,20 @@ function Invoke-Flow {
     return $body
 }
 
+function Invoke-IsolatedFlow {
+    param([string]$Script, [hashtable]$Parameters, [int]$ExpectedCode)
+    $job = Start-Job -ScriptBlock {
+        param($Path, $WorkDir, $Arguments)
+        $json = @(& $Path -WorkDir $WorkDir @Arguments)
+        @{ json = $json; code = $LASTEXITCODE }
+    } -ArgumentList $Script, $root, $Parameters
+    try { $execution = Receive-Job -Job $job -Wait -ErrorAction Stop }
+    finally { Remove-Job -Job $job }
+    Assert-Flow $execution.json.Count 1 '별도 프로세스의 JSON 한 개'
+    Assert-Flow $execution.code $ExpectedCode '별도 프로세스 종료 코드'
+    ConvertFrom-Json -InputObject $execution.json[0]
+}
+
 function Write-FlowFile {
     param([string]$Relative, [string]$Text)
     $path = Join-Path $root $Relative
@@ -39,7 +53,9 @@ function Write-FlowJson {
 
 function Get-FlowCommand {
     param($Review, [string]$Mode, [string]$CheckId)
-    return @{ ListPath = $Review.list_path; ListSha256 = $Review.list_sha256; Mode = $Mode; CheckId = $CheckId }
+    $command = @{ ListPath = $Review.list_path; ListSha256 = $Review.list_sha256; Mode = $Mode; CheckId = $CheckId }
+    if ($Mode -ceq 'Check') { $command.PrivacySha256 = $script:privacyHash }
+    return $command
 }
 
 function Assert-FlowNoSend {
@@ -79,6 +95,9 @@ try {
     $roomSettingsPath = '기관설정/카톡/방목록.json'
     $settings = @{ rooms = $rooms; notice_send_enabled = $true; notice_hours = '00:00-23:59' }
     Write-FlowJson $roomSettingsPath $settings
+    $privacyPath = '기관설정/개인정보_규칙.md'
+    Write-FlowFile $privacyPath '합성 일정 공지 허용'
+    $script:privacyHash = (Get-FileHash -LiteralPath (Join-Path $root $privacyPath)).Hash.ToLowerInvariant()
     $chainPath = '내설정/연쇄순서.md'
     $chain = @'
 ## 업무: ○○캠프
@@ -147,6 +166,8 @@ try {
         Assert-Flow $ready.items[1].room $rooms[0].name '정확한 방 이름'
         Assert-Flow $ready.items[1].members_seen 5 '화면의 합성 인원'
         Assert-Flow $ready.items[1].members_used 5 '확인할 인원'
+        Assert-Flow $ready.items[1].adapter 'fake' '모의 방 표기'
+        Assert-Flow $ready.items[1].room_evidence 'fake_room_check' '모의 인원 확인 출처'
         Assert-Flow $ready.items[1].text $body '직원이 확인할 여러 줄 본문 전체'
         Assert-Flow $ready.items[1].text_chars $body.Length '확인할 글자 수'
         Assert-Flow $ready.items[1].display.first_line $list.items[1].first_line '요약 첫 줄'
@@ -202,22 +223,26 @@ try {
         $path = Join-Path $root $basis.path
         $original = [IO.File]::ReadAllBytes($path)
         foreach ($variant in @('changed','missing')) {
+            $ready = Invoke-Flow $sendScript $send
             try {
                 if ($variant -ceq 'changed') { [IO.File]::AppendAllText($path, "`n", $utf8) }
                 else { [IO.File]::Delete($path) }
-                $rejected = Invoke-Flow $sendScript $send 2
-                Assert-Flow $rejected.result 'rejected' "기준 $variant 점검 거부"
-                Assert-Flow $rejected.reason 'draft_basis_changed' "기준 $variant 점검 이유"
-                Assert-Flow ([string]$rejected.check_id) '' '새 점검 영수증 없음'
                 $approvedSend = $send.Clone()
                 $approvedSend.Mode = 'Send'
                 $approvedSend.CheckId = $ready.check_id
                 $rejected = Invoke-Flow $sendScript $approvedSend 2
                 Assert-Flow $rejected.reason 'draft_basis_changed' "기준 $variant 발신 거부"
+                $rejected = Invoke-Flow $sendScript $send 2
+                Assert-Flow $rejected.result 'rejected' "기준 $variant 점검 거부"
+                Assert-Flow $rejected.reason 'draft_basis_changed' "기준 $variant 점검 이유"
+                Assert-Flow ([string]$rejected.check_id) '' '새 점검 영수증 없음'
             } finally { [IO.File]::WriteAllBytes($path, $original) }
         }
     }
-    $send.Mode = 'Send'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'check_superseded' '기준을 되돌려도 실패한 재점검 이전의 영수증은 무효'
+    $ready = Invoke-Flow $sendScript $send
+    $receiptPath = Join-Path $root ".상태/kakao-intake/notice-checks/$($ready.check_id).json"
+    $send = Get-FlowCommand $list Send
     Assert-Flow (Invoke-Flow $sendScript $send 2).reason 'check_missing' '확인 없이 보내기 거부'
     $send.CheckId = $ready.check_id
     Assert-FlowNoSend '최종 승인 직전까지 발신 예약 없음'
@@ -244,6 +269,86 @@ try {
     $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
     Assert-Flow ($history.rows.status -join ',') 'send_unconfirmed,send_unconfirmed' '결과 파일 유실 두 방을 확인 안 됨으로 표시'
     Assert-Flow (($history.rows.no | Sort-Object) -join ',') '2,4' '남은 목록에서 초안 번호 찾기'
+        $listData.format = 'staff-notice-list/1'
+    Write-FlowJson $list.list_path $listData
+    $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
+    Assert-Flow (($legacyHistory.rows.no | Sort-Object) -join ',') '2,4' '옛 목록도 보낸 기록 조회에서 초안 번호를 찾음'
+    $legacyList = Get-FlowCommand $list Check
+    $legacyList.ListSha256 = (Get-FileHash -LiteralPath (Join-Path $root $list.list_path)).Hash.ToLowerInvariant()
+    Assert-Flow (Invoke-Flow $sendScript $legacyList 2).reason 'list_review_required' '옛 목록은 새 검토가 필요함'
+
+    # 같은 작업의 새 범위와 재생성한 초안은 대화가 달라도 이전 검토를 대체한다.
+    Write-FlowFile $draftPath '합성 새 검토 범위의 안내'
+    $previous = Invoke-Flow $draftScript ($inputs + @{ Items = '4' })
+    $lastReady = Invoke-Flow $sendScript (Get-FlowCommand $previous Check)
+    $lockPath = Join-Path $root '.상태/kakao-intake/lock'
+    $lock = [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        Assert-Flow (Invoke-IsolatedFlow $draftScript ($inputs + @{ Items = '2' }) 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 새 목록을 공개하지 못함'
+        Assert-Flow (Invoke-IsolatedFlow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '4' } 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 직접 보냄 기록을 확정하지 못함'
+        Assert-Flow (Invoke-IsolatedFlow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason 'lock_busy' '발신 프로세스의 경합 차단'
+    } finally { $lock.Dispose() }
+    $narrow = Invoke-IsolatedFlow $draftScript ($inputs + @{ Items = '2' }) 0
+    Assert-Flow (Invoke-IsolatedFlow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason 'list_superseded' '새 목록은 방 점검 전부터 이전 영수증을 끊음'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Check) 2).reason 'list_superseded' '이전 목록은 다시 점검해도 살아나지 않음'
+
+    $draftAgain = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차'; Only = '4' }
+    $newDraftFile = "$($draftAgain.dir)/$($draftAgain.items[0].file)"
+    Write-FlowFile $newDraftFile '합성 새 검토 범위의 안내'
+    $updated = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $draftAgain.dir }
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $narrow Check) 2).reason 'list_superseded' '같은 회차와 공지 묶음을 다시 만들어도 최신 목록은 하나'
+    foreach ($kind in @('원본', '템플릿')) {
+        $orgDir = Join-Path $root "기관설정/공지/$kind"
+        $null = [IO.Directory]::CreateDirectory($orgDir)
+        Copy-Item -LiteralPath (Join-Path $root "지식/공지/$kind/연결_시험") -Destination $orgDir -Recurse
+    }
+    $orgDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차'; Only = '4'; Org = $true }
+    Write-FlowFile "$($orgDraft.dir)/$($orgDraft.items[0].file)" '합성 새 검토 범위의 안내'
+    $orgList = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $orgDraft.dir }
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $updated Check) 2).reason 'list_superseded' '기관과 내 지식의 같은 이름 묶음도 한 발송 작업'
+    $updated = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $draftAgain.dir }
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $orgList Check) 2).reason 'list_superseded' '다시 내 지식의 묶음으로 검토해도 같은 발송 작업'
+    $null = Invoke-Flow $draftScript @{ Action = 'new-session'; Session = '다른_회차'; Work = '○○캠프' }
+    $otherDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '다른_회차'; Only = '4' }
+    $null = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $otherDraft.dir }
+    $current = Invoke-Flow $sendScript (Get-FlowCommand $updated Check)
+    Assert-Flow $current.result 'ready' '다른 회차의 검토는 현재 회차 승인에 영향 없음'
+
+    $checkedPrivacy = Get-FlowCommand $updated Check
+    $withoutPrivacy = $checkedPrivacy.Clone()
+    $withoutPrivacy.Remove('PrivacySha256')
+    Assert-Flow (Invoke-Flow $sendScript $withoutPrivacy 2).reason 'privacy_review_required' '검토 정책의 증명 없이는 점검 불가'
+    $current = Invoke-Flow $sendScript $checkedPrivacy
+    Write-FlowFile $privacyPath '합성 일정 공지 금지'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $updated Send $current.check_id) 2).reason 'privacy_changed' '직원 승인 전에 읽은 규칙이 바뀌면 발신 거부'
+    Assert-Flow (Invoke-Flow $sendScript $checkedPrivacy 2).reason 'privacy_changed' '옛 정책으로 방 재점검 거부'
+    [IO.File]::Delete((Join-Path $root $privacyPath))
+    Assert-Flow (Invoke-Flow $sendScript $checkedPrivacy 2).reason 'privacy_unavailable' '정책 삭제 시 차단'
+    Write-FlowFile $privacyPath ' '
+    Assert-Flow (Invoke-Flow $sendScript $checkedPrivacy 2).reason 'privacy_unavailable' '빈 정책 차단'
+    Write-FlowFile $privacyPath '합성 일정 공지 허용'
+    $current = Invoke-Flow $sendScript $checkedPrivacy
+
+    # 직접 보낸 곳은 예전 형식과 다른 초안 묶음에서도 대조한다.
+    $null = Invoke-Flow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '4' }
+    $manualPath = "$($draft.dir)/직접보냄.json"
+    $legacyManual = Get-Content -LiteralPath (Join-Path $root $manualPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+    $legacyManual.items[0].PSObject.Properties.Remove('room')
+    Write-FlowJson $manualPath $legacyManual
+    $manualCheck = Invoke-Flow $sendScript $checkedPrivacy 1
+    Assert-Flow $manualCheck.items[0].reason 'manual_resend_required' '기존 목록의 재점검에서도 방 필드 없는 직접 보냄을 차단'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $updated Send $current.check_id) 2).reason 'check_superseded' '직접 보냄으로 실패한 재점검도 옛 영수증을 끊음'
+    $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
+    Assert-Flow @($legacyHistory.rows | Where-Object status -CEQ 'manual').Count 1 '방 필드 없는 직접 보냄 조회'
+    $resend = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $draftAgain.dir; Items = '4'; Resend = '4' }
+    $resendCheck = Invoke-Flow $sendScript (Get-FlowCommand $resend Check)
+    Assert-Flow $resendCheck.result 'ready' '이미 알려진 직접 보냄만 명시적인 재발송 검토로 넘김'
+    $null = Invoke-Flow $draftScript @{ Action = 'mark-sent'; Dir = $draftAgain.dir; Items = '4' }
+    $noSend = Invoke-Flow $sendScript (Get-FlowCommand $resend Send $resendCheck.check_id) 1
+    Assert-Flow $noSend.result 'not_started' '직접 보냄 기록이 새로 생기면 재발송 승인도 멈춤'
+    Assert-Flow $noSend.items[0].reason 'manual_resend_required' '새로 기록된 직접 보냄이 정확한 사유'
+    $rows = Get-Content -LiteralPath (Join-Path $root '.상태/kakao-intake/sent.jsonl') -Encoding UTF8
+    Assert-Flow @($rows).Count 4 '후속 검토와 차단 중 새 발신 예약이나 결과 행 없음'
     Write-Output "공지 두 모듈 연결 시험 ${checks}개 확인 통과"
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }

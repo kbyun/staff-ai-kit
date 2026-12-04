@@ -29,7 +29,8 @@ function Get-KakaoUiaRoom {
     [pscustomobject]@{ room = $Room; members = 2; handle = 1 }
 }
 function Test-KakaoPermitActive { param($Permit) $true }
-function Test-KakaoNoticeBasis { param($Root, $Basis) $true }
+# 기관 규칙과 검토 근거의 검사는 Test-KakaoNotice의 관문 연결 시험에서 실행한다.
+function Get-KakaoNoticePreinvokeBlock { param($Permit) }
 function Get-KakaoUiaInput { param($Target) $script:fixture.Edit }
 function Get-KakaoUiaRows {
     param($Target, [switch]$IncludeFoldedSelf)
@@ -60,7 +61,7 @@ function Invoke-SyntheticSend {
     $script:fixture.Edit | Add-Member ScriptMethod SetValue { param($Value) $this.Current.Value = $Value }
     $Room = '○○ 합성 시험방'
     $ExpectMembers = 2
-    $permit = @{ kind = $Kind; work_dir = '합성'; basis_files = @() }
+    $permit = @{ kind = $Kind }
     return Send-KakaoUiaMessage
 }
 

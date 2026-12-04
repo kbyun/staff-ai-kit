@@ -48,6 +48,10 @@ function Send-KakaoUiaMessage {
         $button = Get-KakaoUiaSendButton $target
         if ($null -eq $button) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
         if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
+        if ($isNotice) {
+            $reason = Get-KakaoNoticePreinvokeBlock $permit
+            if ($reason) { $receipt.evidence = $reason; return $receipt }
+        }
         if (-not [StringComparer]::Ordinal.Equals($edit[0].Current.Value, '')) {
             $receipt.evidence = 'input_not_empty'; return $receipt
         }
@@ -59,6 +63,16 @@ function Send-KakaoUiaMessage {
         $same = Get-KakaoUiaRoom $Room
         if ($same.handle -ne $target.handle) { return $receipt }
         if ($same.members -ne $ExpectMembers) { $receipt.evidence = 'members_changed'; return $receipt }
+        $beforeOwn = @()
+        if ($isNotice) {
+            $beforeOwn = @(Get-KakaoUiaRows $same -IncludeFoldedSelf | Where-Object message_type -CEQ 'self')
+            if (@($beforeOwn | Where-Object { Test-KakaoUiaOwnText $_ $expected -AllowPrefix }).Count) {
+                $receipt.evidence = 'same_text_visible'; return $receipt
+            }
+            $same = Get-KakaoUiaRoom $Room
+            if ($same.handle -ne $target.handle) { return $receipt }
+            if ($same.members -ne $ExpectMembers) { $receipt.evidence = 'members_changed'; return $receipt }
+        }
         $currentEdit = @(Get-KakaoUiaInput $same)
         if ($currentEdit.Count -ne 1) { return $receipt }
         $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")
@@ -71,16 +85,9 @@ function Send-KakaoUiaMessage {
         $invoke = Get-KakaoUiaSendPattern $button
         if ($null -eq $invoke) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
         if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
-        $beforeOwn = @()
         if ($isNotice) {
-            $beforeOwn = @(Get-KakaoUiaRows $same -IncludeFoldedSelf | Where-Object message_type -CEQ 'self')
-            if (@($beforeOwn | Where-Object { Test-KakaoUiaOwnText $_ $expected -AllowPrefix }).Count) {
-                $receipt.evidence = 'same_text_visible'; return $receipt
-            }
-            if (-not (Test-KakaoNoticeBasis $permit.work_dir (Get-KakaoField $permit 'basis_files'))) {
-                $receipt.evidence = 'draft_basis_changed'; return $receipt
-            }
-            if (-not (Test-KakaoPermitActive $permit)) { return $receipt }
+            $reason = Get-KakaoNoticePreinvokeBlock $permit
+            if ($reason) { $receipt.evidence = $reason; return $receipt }
         }
         # 바로 앞에서 입력과 활성을 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
         $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")
@@ -88,6 +95,7 @@ function Send-KakaoUiaMessage {
             $receipt.evidence = 'input_value_mismatch'; return $receipt
         }
         if (-not $button.Current.IsEnabled) { $receipt.evidence = 'send_button_disabled'; return $receipt }
+        if ($isNotice -and -not (Test-KakaoPermitActive $permit)) { return $receipt }
         $invoked = $true
         $receipt.not_sent = $false
         $receipt.evidence = 'send_unconfirmed'

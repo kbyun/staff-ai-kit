@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$ListPath,
     [Parameter(Mandatory)][string]$ListSha256,
     [Parameter(Mandatory)][ValidateSet('Check', 'Send', 'Cancel')][string]$Mode,
-    [string]$CheckId
+    [string]$CheckId,
+    [string]$PrivacySha256
 )
 
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -12,7 +13,7 @@ param(
 . (Join-Path $PSScriptRoot 'notice-journal.ps1')
 
 function Read-KakaoNoticeList {
-    param($Paths)
+    param($Paths, $Output)
     $relative = $ListPath.Replace('\', '/')
     $parts = $relative.Split('/')
     if ($parts.Count -lt 3 -or -not [string]::Equals($parts[0], '결과', [StringComparison]::Ordinal) -or
@@ -34,7 +35,8 @@ function Read-KakaoNoticeList {
     $draftsId = Get-KakaoField $list 'drafts_id'
     $dirRelative = $relative.Substring(0, $relative.LastIndexOf([char]'/'))
     $items = Get-KakaoField $list 'items'
-    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/1' -or
+    if ((Get-KakaoField $list 'format') -ceq 'staff-notice-list/1') { throw 'list_review_required' }
+    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/2' -or
         $id -isnot [string] -or $id -cnotmatch '\A[a-f0-9]{32}\z' -or
         -not [string]::Equals($parts[-1], "보내기목록_${id}.json", [StringComparison]::Ordinal) -or $dir -isnot [string] -or
         -not [string]::Equals($dir.Replace('\', '/'), $dirRelative, [StringComparison]::Ordinal) -or
@@ -42,9 +44,24 @@ function Read-KakaoNoticeList {
         $items -isnot [array] -or $items.Count -lt 1) { throw 'list_format_invalid' }
     $basis = Get-KakaoField $list 'basis_files'
     if (-not (Test-KakaoNoticeBasisFormat $basis)) { throw 'list_format_invalid' }
+    $reviewKey = Get-KakaoField $list 'review_key'
+    $manifestHash = Get-KakaoField $list 'draft_manifest_sha256'
+    $orgChain = @($basis | Where-Object path -CEQ '기관설정/연쇄순서.md')
+    $localChain = @($basis | Where-Object path -CEQ '내설정/연쇄순서.md')
+    if ($reviewKey -isnot [string] -or $reviewKey -cnotmatch '\A[a-f0-9]{64}\z' -or
+        $manifestHash -isnot [string] -or $manifestHash -cnotmatch '\A[a-f0-9]{64}\z' -or
+        $orgChain.Count -ne 1 -or (($orgChain[0].sha256 -ceq 'missing') -ne ($localChain.Count -eq 1))) { throw 'list_review_required' }
     $root = Get-KakaoField $list 'work_dir'
     if ($root -isnot [string]) { throw 'list_format_invalid' }
     if (-not [string]::Equals($root, $Paths.Root, [StringComparison]::Ordinal)) { throw 'list_work_dir_mismatch' }
+    $snapshot = [ordered]@{
+        review_key = $reviewKey; list_id = $id; list_sha256 = $ListSha256; basis_files = $basis
+    }
+    if ($Mode -ceq 'Check' -and (Test-KakaoNoticeLatest $Paths $snapshot)) {
+        # 이 목록의 재점검이 시작됐으므로, 뒤 검사에서 막혀도 이전 점검은 쓸 수 없다.
+        $Output.list_id = $id
+        Write-KakaoNoticeLog $Paths 'start' $Output
+    }
     if (-not (Test-KakaoNoticeBasis $Paths.Root $basis)) { throw 'draft_basis_changed' }
     try {
         $created = ConvertTo-KakaoTime (Get-KakaoField $list 'created_at')
@@ -55,18 +72,14 @@ function Read-KakaoNoticeList {
     if ($created -gt $now) { throw 'list_not_yet_valid' }
     if ($expires -le $now) { throw 'list_expired' }
     $rooms = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-    $draftPaths = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
-    $draftPaths[$relative] = $ListSha256
-    $manifest = $list.PSObject.Properties['draft_manifest_sha256']
-    if ($null -ne $manifest) {
-        if ($manifest.Value -isnot [string] -or $manifest.Value -cnotmatch '\A[a-f0-9]{64}\z') { throw 'list_format_invalid' }
-        $manifestPath = "$dirRelative/초안묶음.json"
-        try {
-            $actual = Get-KakaoFileHash (Resolve-KakaoFile $Paths.Root $manifestPath @('결과'))
-        } catch { throw 'draft_changed' }
-        if ($actual -cne $manifest.Value) { throw 'draft_changed' }
-        $draftPaths[$manifestPath] = $manifest.Value
-    }
+    $draftPaths = [Collections.Generic.List[object]]::new()
+    $draftPaths.Add([ordered]@{ path = $relative; sha256 = $ListSha256 })
+    $manifestPath = "$dirRelative/초안묶음.json"
+    try {
+        $actual = Get-KakaoFileHash (Resolve-KakaoFile $Paths.Root $manifestPath @('결과'))
+    } catch { throw 'draft_changed' }
+    if ($actual -cne $manifestHash) { throw 'draft_changed' }
+    $draftPaths.Add([ordered]@{ path = $manifestPath; sha256 = $manifestHash })
     for ($i = 0; $i -lt $items.Count; $i++) {
         $item = $items[$i]
         $name = Get-KakaoField $item 'room'
@@ -84,6 +97,9 @@ function Read-KakaoNoticeList {
             $text -isnot [string] -or $textHash -isnot [string] -or $textHash -cnotmatch '\A[a-f0-9]{64}\z' -or
             (Get-KakaoField $item 'resend') -isnot [bool] -or
             $null -eq $item.PSObject.Properties['display']) { throw 'list_format_invalid' }
+        $manual = Get-KakaoField $item 'manual_matches'
+        if ($manual -isnot [array] -or (-not $item.resend -and $manual.Count -gt 0) -or
+            @($manual | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '\A결과/공지/[^/]+/[^/]+/[0-9]{1,2}\z' }).Count -gt 0) { throw 'list_review_required' }
         if (-not $rooms.Add($name)) { throw 'list_duplicate_room' }
         if (-not (Test-KakaoNoticeText $text)) { throw 'text_invalid' }
 
@@ -105,37 +121,10 @@ function Read-KakaoNoticeList {
         if (-not (Test-KakaoNoticeText $draftText)) { throw 'text_invalid' }
         if (-not [string]::Equals($draftText, $text, [StringComparison]::Ordinal) -or
             -not [string]::Equals((Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($text))), $textHash, [StringComparison]::Ordinal)) { throw 'list_format_invalid' }
-        $draftPaths[$draftRelative] = $draftHash
+        $draftPaths.Add([ordered]@{ path = $draftRelative; sha256 = $draftHash })
     }
-    [pscustomobject]@{ Data = $list; Created = $created; Expires = $expires; File = $file; Hashes = $draftPaths }
-}
-
-function Get-KakaoNoticeConfigHash {
-    param($Paths)
-    $hashes = @(
-        Get-KakaoOptionalHash (Resolve-KakaoFile $Paths.Root '기관설정/카톡/방목록.json' @('기관설정') -AllowMissing)
-        Get-KakaoOptionalHash (Resolve-KakaoFile $Paths.Root '내설정/카톡/인원확인.json' @('내설정') -AllowMissing)
-        Get-KakaoOptionalHash (Resolve-KakaoFile $Paths.Root '내설정/카톡/실행설정.json' @('내설정') -AllowMissing)
-    )
-    Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes(($hashes -join ':')))
-}
-
-function Test-KakaoNoticeSnapshot {
-    param($Paths, $List, [string]$ConfigHash)
-    try {
-        if (-not [string]::Equals((Get-KakaoNoticeConfigHash $Paths), $ConfigHash, [StringComparison]::Ordinal)) { return $false }
-        foreach ($relative in $List.Hashes.Keys) {
-            $path = Resolve-KakaoFile $Paths.Root $relative @('결과')
-            if (-not [string]::Equals((Get-KakaoFileHash $path), $List.Hashes[$relative], [StringComparison]::Ordinal)) { return $false }
-        }
-        return $true
-    } catch { return $false }
-}
-
-function Get-KakaoNoticeGlobalBlock {
-    param($Policy, [DateTimeOffset]$Now)
-    if (-not $Policy.Enabled) { return 'org_notice_off' }
-    if ($Now.TimeOfDay -lt $Policy.Start -or $Now.TimeOfDay -ge $Policy.End) { return 'outside_hours' }
+    $snapshot.files = $draftPaths.ToArray()
+    [pscustomobject]@{ Data = $list; Created = $created; Expires = $expires; File = $file; Snapshot = $snapshot }
 }
 
 function Get-KakaoNoticeHistoryBlock {
@@ -163,8 +152,9 @@ function Get-KakaoNoticePrecheckBlock {
             'uia_window_duplicate' { return 'room_window_duplicate' }
         }
         $proof = Get-KakaoField $seen 'evidence'
-        if ($null -eq $report.members_seen -or $proof -isnot [string] -or $proof -cnotmatch '\A[a-z0-9_]{1,100}\z') { return 'room_unverified' }
-        $Entry.Evidence = $proof
+        $expectedProof = if ($Entry.AdapterId -ceq 'fake') { 'fake_room_check' } else { 'uia_exact_title_and_members' }
+        if ($null -eq $report.members_seen -or $proof -cne $expectedProof) { return 'room_unverified' }
+        $report.room_evidence = $proof
         if ($report.members_seen -ne $report.members_expected) { return 'members_changed' }
         if ((Get-KakaoField $seen 'input_empty') -isnot [bool] -or (Get-KakaoField $seen 'same_text_visible') -isnot [bool]) {
             return 'room_unverified'
@@ -193,6 +183,8 @@ function Get-KakaoNoticeRoomBlock {
         if (-not $adapter.Measured -or -not $adapter.CanSend -or -not $adapter.CanPrecheck) { return 'adapter_cannot_send' }
     } catch { return 'adapter_cannot_send' }
     if ($item.text.Length -gt $Policy.MaxChars) { return 'text_too_long' }
+    $reason = Get-KakaoNoticeManualBlock $Paths $item
+    if ($reason) { return $reason }
     $reason = Get-KakaoNoticeHistoryBlock $item $room $Policy $Rows $Now ($item.order - 1)
     if ($reason) { return $reason }
     if ($null -ne $confirmation -and $confirmation.registered -eq $room.members -and
@@ -201,6 +193,7 @@ function Get-KakaoNoticeRoomBlock {
     }
     $Entry.Adapter = $adapter
     $Entry.AdapterId = $id
+    $Entry.Report.adapter = $id
     $Entry.Args = @{ Room = $item.room }
     if ($id -ceq 'fake') {
         try { $Entry.Args.InputPath = Get-KakaoInput $Paths $room $id } catch { return 'room_unverified' }
@@ -209,13 +202,12 @@ function Get-KakaoNoticeRoomBlock {
 }
 
 function Send-KakaoNoticeItem {
-    param($Paths, $List, [string]$ConfigHash, $Policy, $Entry, $Approved, [DateTimeOffset]$CheckExpires)
+    param($Paths, $List, [string]$ConfigHash, [string]$PrivacyHash, $Policy, $Entry, $Approved, [DateTimeOffset]$CheckExpires)
     $item = $Entry.Item
     $report = $Entry.Report
     $now = [DateTimeOffset]::Now
-    $reason = $null
-    if (-not (Test-KakaoNoticeBasis $Paths.Root $List.Data.basis_files)) { return 'draft_basis_changed' }
-    if (-not (Test-KakaoNoticeSnapshot $Paths $List $ConfigHash)) { return 'configuration_changed' }
+    $reason = Get-KakaoNoticeSnapshotBlock $Paths $List.Snapshot $ConfigHash $PrivacyHash
+    if ($reason) { return $reason }
     if ($now -ge $List.Expires -or $now -lt $List.Created) { return 'list_expired' }
     if ($now -ge $CheckExpires) { return 'check_expired' }
     $history = Read-KakaoSendHistory $Paths
@@ -223,6 +215,8 @@ function Send-KakaoNoticeItem {
     $reason = Get-KakaoNoticeGlobalBlock $Policy $now
     if ($reason) { return $reason }
     $notices = @($history.rows | Where-Object { (Get-KakaoField $_ 'kind') -ceq 'notice' })
+    $reason = Get-KakaoNoticeManualBlock $Paths $item
+    if ($reason) { return $reason }
     $reason = Get-KakaoNoticeHistoryBlock $item $Entry.RoomConfig $Policy $notices $now 0
     if ($reason) { return $reason }
     $reason = Get-KakaoNoticePrecheckBlock $Entry
@@ -239,18 +233,18 @@ function Send-KakaoNoticeItem {
         time = [DateTimeOffset]::Now.ToString('o'); kind = 'notice'; list_id = $List.Data.list_id
         item = $item.order; room = $item.room; members = $report.members_expected; adapter = $Entry.AdapterId
         message_hash = Get-KakaoHash $item.room '' '' $item.text ('notice:' + $List.Data.list_id + ':' + $item.order)
-        text_sha256 = $item.text_sha256; text = $item.text; room_evidence = $Entry.Evidence
+        text_sha256 = $item.text_sha256; text = $item.text; room_evidence = $report.room_evidence
         reservation_id = $id; result = 'reserved'
     }
     Add-KakaoSendRecord $Paths $attempt
-    if (-not (Test-KakaoNoticeBasis $Paths.Root $List.Data.basis_files)) {
+    $reason = Get-KakaoNoticeSnapshotBlock $Paths $List.Snapshot $ConfigHash $PrivacyHash
+    if ($reason) {
         $attempt.result = 'not_sent'
         $attempt.time = [DateTimeOffset]::Now.ToString('o')
-        $attempt.adapter_evidence = 'draft_basis_changed'
+        $attempt.adapter_evidence = $reason
         Add-KakaoSendRecord $Paths $attempt
-        return 'draft_basis_changed'
+        return $reason
     }
-    if (-not (Test-KakaoNoticeSnapshot $Paths $List $ConfigHash)) { return 'configuration_changed' }
     $history = Read-KakaoSendHistory $Paths
     if ($history.reason -cne 'ok') { return $history.reason }
     $issued = [DateTimeOffset]::Now
@@ -267,7 +261,11 @@ function Send-KakaoNoticeItem {
         id = $id; kind = 'notice'; work_dir = $Paths.Root; adapter = $Entry.AdapterId
         room = $item.room; members = $report.members_expected
         text_sha256 = Get-KakaoHash $item.room '' '' $item.text 'send-reservation'
-        list_id = $List.Data.list_id; item = $item.order; basis_files = $List.Data.basis_files
+        list_id = $List.Data.list_id; item = $item.order
+        snapshot = $List.Snapshot; config_sha256 = $ConfigHash; privacy_sha256 = $PrivacyHash
+        review_item = [ordered]@{
+            room = $item.room; target = $item.target; text_sha256 = $item.text_sha256; manual_matches = $item.manual_matches
+        }
         created_at = $issued.ToString('o'); expires_at = $expires.ToString('o')
     }
     $permitDir = Join-Path $Paths.State 'send-reservations'
@@ -285,11 +283,12 @@ function Send-KakaoNoticeItem {
         $receivedProof = Get-KakaoField $receipt 'evidence'
         if ($receivedProof -is [string] -and $receivedProof -cmatch '\A[a-z0-9_]{1,100}\z') {
             $proof = $receivedProof
-            if ($Entry.AdapterId -ceq 'uia' -and
-                (Get-KakaoField $receipt 'success') -is [bool] -and -not $receipt.success -and
+            if ((Get-KakaoField $receipt 'success') -is [bool] -and -not $receipt.success -and
                 (Get-KakaoField $receipt 'not_sent') -is [bool] -and $receipt.not_sent -and
                 $proof -cin @('send_button_disabled', 'send_button_not_ready', 'input_value_mismatch',
-                    'input_not_empty', 'same_text_visible', 'members_changed', 'send_preinvoke_failed', 'draft_basis_changed')) {
+                    'input_not_empty', 'same_text_visible', 'members_changed', 'send_preinvoke_failed', 'draft_basis_changed',
+                    'configuration_changed', 'list_superseded', 'privacy_unavailable', 'privacy_changed', 'privacy_review_required',
+                    'org_notice_off', 'outside_hours', 'room_notice_off', 'room_unregistered', 'manual_resend_required', 'manual_invalid')) {
                 $attempt.result = 'not_sent'
             } elseif ((Get-KakaoExactRoomMembers $receipt $item.room) -eq $report.members_expected) {
                 if ($Entry.AdapterId -ceq 'fake') { $attempt.result = 'simulated' }
@@ -340,17 +339,19 @@ function Write-KakaoNoticeLog {
 }
 
 function New-KakaoNoticeCheck {
-    param($Paths, $List, [string]$ConfigHash, $Entries)
+    param($Paths, $List, [string]$ConfigHash, [string]$PrivacyHash, $Entries)
     $id = [Guid]::NewGuid().ToString('N')
     $now = [DateTimeOffset]::UtcNow
     $expires = $now.AddMinutes(10)
     $data = [ordered]@{
         check_id = $id; list_id = $List.Data.list_id; list_sha256 = $ListSha256; config_sha256 = $ConfigHash
+        privacy_sha256 = $PrivacyHash
         created_at = $now.ToString('o'); expires_at = $expires.ToString('o')
         items = @(foreach ($entry in $Entries) {
             [ordered]@{
                 order = $entry.Item.order; room = $entry.Item.room
                 members_used = $entry.Report.members_seen; text_sha256 = $entry.Item.text_sha256
+                adapter = $entry.AdapterId; room_evidence = $entry.Report.room_evidence
             }
         })
     }
@@ -371,6 +372,7 @@ function Write-KakaoNoticeResult {
         $savedItem = [ordered]@{
             order = $report.order; no = $report.no; target = $report.target; room = $report.room
             status = $report.status; reason = $report.reason; time = $entry.Time
+            adapter = $report.adapter; room_evidence = $report.room_evidence
         }
         if ($report.Contains('confirm') -and $report.confirm -ceq 'prefix') {
             $savedItem.confirm = $report.confirm
@@ -417,10 +419,11 @@ function Invoke-KakaoNotice {
         }
     }
 
-    try { $list = Read-KakaoNoticeList $Paths } catch {
+    try { $list = Read-KakaoNoticeList $Paths $Output } catch {
         $code = $_.Exception.Message
         if ($code -cin @('list_path_invalid', 'list_hash_mismatch', 'list_format_invalid', 'list_work_dir_mismatch',
-            'list_not_yet_valid', 'list_expired', 'list_duplicate_room', 'draft_changed', 'draft_basis_changed', 'text_invalid')) {
+            'list_not_yet_valid', 'list_expired', 'list_duplicate_room', 'draft_changed', 'draft_basis_changed', 'text_invalid',
+            'list_review_required')) {
             if ($Mode -ceq 'Send' -and $code -cin @('list_path_invalid', 'list_hash_mismatch', 'draft_changed')) {
                 $code = 'check_mismatch'
             }
@@ -445,6 +448,11 @@ function Invoke-KakaoNotice {
     if ($used.Count -gt 0 -or @($rows | Where-Object { [string]::Equals($_.list_id, $Output.list_id, [StringComparison]::Ordinal) }).Count -gt 0 -or
         [IO.File]::Exists((Join-Path (Split-Path -Parent $list.File) $resultName))) { $Output.reason = 'list_already_used'; return 2 }
 
+    if (-not (Test-KakaoNoticeLatest $Paths $list.Snapshot)) { $Output.reason = 'list_superseded'; return 2 }
+    $privacyHash = $PrivacySha256
+    if ($Mode -ceq 'Send') { $privacyHash = Get-KakaoField $check.Data 'privacy_sha256' }
+    $reason = Get-KakaoNoticePrivacyBlock $Paths $privacyHash
+    if ($reason) { $Output.reason = $reason; return 2 }
     $configHash = Get-KakaoNoticeConfigHash $Paths
     if ($Mode -ceq 'Send' -and (-not [string]::Equals($check.Data.list_id, $list.Data.list_id, [StringComparison]::Ordinal) -or
         -not [string]::Equals($check.Data.config_sha256, $configHash, [StringComparison]::Ordinal) -or $check.Data.items.Count -ne $list.Data.items.Count)) {
@@ -459,11 +467,12 @@ function Invoke-KakaoNotice {
     $entries = @(foreach ($item in $list.Data.items) {
         [pscustomobject]@{
             Item = $item; Adapter = $null; AdapterId = $null; Args = $null
-            Evidence = $null; RoomConfig = $null; Time = $null
+            RoomConfig = $null; Time = $null
             Report = [ordered]@{
                 order = $item.order; no = $item.no; target = $item.target; room = $item.room
                 members_expected = $null; members_seen = $null; members_used = $null; text_chars = $item.text.Length
                 status = 'not_attempted'; reason = 'stopped_before'; display = $item.display
+                adapter = $null; room_evidence = $null
             }
         }
     })
@@ -485,6 +494,8 @@ function Invoke-KakaoNotice {
                 $approved = $check.Data.items[$entry.Item.order - 1]
                 if ($approved.order -ne $entry.Item.order -or -not [string]::Equals($approved.room, $entry.Item.room, [StringComparison]::Ordinal) -or
                     -not [string]::Equals($approved.text_sha256, $entry.Item.text_sha256, [StringComparison]::Ordinal) -or
+                    ($null -ne $entry.AdapterId -and (Get-KakaoField $approved 'adapter') -cne $entry.AdapterId) -or
+                    ($null -ne $entry.Report.room_evidence -and (Get-KakaoField $approved 'room_evidence') -cne $entry.Report.room_evidence) -or
                     ($null -ne $entry.Report.members_expected -and $approved.members_used -ne $entry.Report.members_expected) -or
                     ($null -ne $entry.Report.members_seen -and $approved.members_used -ne $entry.Report.members_seen)) {
                     $Output.reason = 'check_mismatch'
@@ -492,16 +503,11 @@ function Invoke-KakaoNotice {
                 }
             }
         }
-        if (-not (Test-KakaoNoticeBasis $Paths.Root $list.Data.basis_files)) {
-            $Output.reason = 'draft_basis_changed'
+        $reason = Get-KakaoNoticeSnapshotBlock $Paths $list.Snapshot $configHash $privacyHash
+        if ($reason) {
+            if ($reason -ceq 'configuration_changed' -and $Mode -ceq 'Send') { $reason = 'check_mismatch' }
+            $Output.reason = $reason
             return 2
-        }
-        if (-not (Test-KakaoNoticeSnapshot $Paths $list $configHash)) {
-            if ($Mode -ceq 'Send') { $Output.reason = 'check_mismatch'; return 2 }
-            $notReady = $true
-            foreach ($entry in $entries) {
-                if (-not $entry.Report.reason) { $entry.Report.reason = 'configuration_changed'; $entry.Report.status = 'not_ready' }
-            }
         }
 
         $verifiedClock = Read-KakaoSendHistory $Paths
@@ -510,7 +516,7 @@ function Invoke-KakaoNotice {
             $Output.result = 'not_ready'
             if (-not $notReady) {
                 if ([DateTimeOffset]::UtcNow -ge $list.Expires) { $Output.result = 'rejected'; $Output.reason = 'list_expired'; return 2 }
-                $check = New-KakaoNoticeCheck $Paths $list $configHash $entries
+                $check = New-KakaoNoticeCheck $Paths $list $configHash $privacyHash $entries
                 $Output.result = 'ready'
                 foreach ($entry in $entries) { $entry.Report.text = $entry.Item.text }
             }
@@ -543,7 +549,7 @@ function Invoke-KakaoNotice {
         foreach ($entry in $entries) {
             if ($entry.Item.order -gt 1) { Start-Sleep -Seconds 3 }
             $approved = $check.Data.items[$entry.Item.order - 1]
-            $reason = Send-KakaoNoticeItem $Paths $list $configHash $policy $entry $approved $check.Expires
+            $reason = Send-KakaoNoticeItem $Paths $list $configHash $privacyHash $policy $entry $approved $check.Expires
             $entry.Report.reason = $reason
             if ($reason) {
                 if ($reason -cne 'send_unconfirmed') { $entry.Report.status = 'not_sent'; $entry.Time = [DateTimeOffset]::Now.ToString('o') }

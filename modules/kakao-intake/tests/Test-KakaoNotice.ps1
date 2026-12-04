@@ -39,6 +39,8 @@ function New-TestCase {
         Settings = [ordered]@{ notice_send_enabled = $true; notice_hours = '00:00-23:59'; rooms = $rooms }
     }
     Write-TestJson $paths.Settings $case.Settings
+    Write-KakaoAtomic (Join-Path $work '기관설정/연쇄순서.md') '합성 알릴 곳 설정'
+    Write-KakaoAtomic (Join-Path $work '기관설정/개인정보_규칙.md') '합성 일정 공지 허용'
     for ($n = 1; $n -le $Count; $n++) { Set-TestScreen $case $n }
     return $case
 }
@@ -70,30 +72,50 @@ function New-TestList {
         Write-KakaoAtomic $draftFile $fileText
         [ordered]@{
             order = $order; no = $order; target = $room.notice_name; room = $room.name
-            file = $draft; file_sha256 = Get-KakaoFileHash $draftFile; text = $Text
+            file = $draft; file_sha256 = Get-KakaoFileHash $draftFile; text = $Text; manual_matches = @()
             text_sha256 = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($Text)); resend = $false
             display = @{ first_line = ($Text -split "`n")[0]; chars = $Text.Length; kept = @(); alerts = @() }
         }
     })
+    $manifest = Join-Path $folder '초안묶음.json'
+    Write-TestJson $manifest @{ id = $stamp; items = $items }
+    $chain = '기관설정/연쇄순서.md'
     $data = [ordered]@{
-        format = 'staff-notice-list/1'; list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
-        created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o'); basis_files = @(); items = $items
+        format = 'staff-notice-list/2'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
+        draft_manifest_sha256 = Get-KakaoFileHash $manifest
+        created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o')
+        basis_files = @(@{ path = $chain; sha256 = Get-KakaoFileHash (Join-Path $Case.Work $chain) }); items = $items
     }
     $relative = "$dir/보내기목록_$id.json"
     $path = Join-Path $Case.Work $relative
-    Write-TestJson $path $data
-    return [pscustomobject]@{ Data = $data; Path = $path; Relative = $relative; Folder = $folder }
+    $latestDir = Join-Path $Case.Work '.상태/notice/latest'
+    $null = [IO.Directory]::CreateDirectory($latestDir)
+    $list = [pscustomobject]@{
+        Data = $data; Path = $path; Relative = $relative; Folder = $folder
+        Latest = Join-Path $latestDir "$($data.review_key).json"
+    }
+    Publish-TestList $list
+    return $list
+}
+
+function Publish-TestList {
+    param($List)
+    Write-TestJson $List.Path $List.Data
+    Write-TestJson $List.Latest @{ list_id = $List.Data.list_id; list_sha256 = Get-KakaoFileHash $List.Path }
 }
 
 function Invoke-TestNotice {
     param($Case, $List, [string]$Mode = 'Check', [string]$Reason = '', [string]$Result = 'ready',
-        [int]$Code = 0, [string]$Hash, [string]$Relative, [string]$CheckId)
+        [int]$Code = 0, [string]$Hash, [string]$Relative, [string]$CheckId, [string]$PrivacyHash)
     if (-not $Hash) { $Hash = Get-KakaoFileHash $List.Path }
     if (-not $Relative) { $Relative = $List.Relative }
     if ($Mode -ceq 'Send' -and -not $PSBoundParameters.ContainsKey('CheckId') -and $Result -cne 'rejected') {
         $CheckId = (Invoke-TestNotice $Case $List).check_id
     }
-    $json = @(& (Join-Path $scripts 'notice-send.ps1') -WorkDir $Case.Work -ListPath $Relative -ListSha256 $Hash -Mode $Mode -CheckId $CheckId)
+    if ($Mode -ceq 'Check' -and -not $PSBoundParameters.ContainsKey('PrivacyHash')) {
+        $PrivacyHash = Get-KakaoNoticePrivacyHash $Case.Paths
+    }
+    $json = @(& (Join-Path $scripts 'notice-send.ps1') -WorkDir $Case.Work -ListPath $Relative -ListSha256 $Hash -Mode $Mode -CheckId $CheckId -PrivacySha256 $PrivacyHash)
     $exitCode = $LASTEXITCODE
     Assert-Notice $json.Count 1 '표준 출력 JSON 하나'
     $out = ConvertFrom-KakaoJson $json[0]
@@ -150,7 +172,7 @@ try {
     Assert-Notice $record.format 'staff-notice-result/1' '보낸 결과 형식'
     Assert-Notice (($record.items.status) -join ',') 'simulated,simulated,simulated' '보낸 결과 상태'
     $logs = @(Read-KakaoJsonLines (Join-Path $case.Paths.State 'notice-send-log.jsonl'))
-    Assert-Notice (($logs.phase) -join ',') 'end,end,start,end' '점검과 발신 로그'
+    Assert-Notice (($logs.phase) -join ',') 'start,end,start,end,start,end' '점검과 발신 로그'
     $withBody = @($logs | Where-Object {
         $null -ne $_.PSObject.Properties['text'] -or @($_.items | Where-Object { $null -ne $_.PSObject.Properties['text'] }).Count -gt 0
     })
@@ -202,7 +224,20 @@ try {
                 $list.Data.basis_files = @(@{ path = '지식/공지/회차/시험.json'; sha256 = 'a' * 64 }, @{ path = '지식/공지/회차/시험.json'; sha256 = 'b' * 64 })
             }
         }
-        Write-TestJson $list.Path $list.Data
+        Publish-TestList $list
+        $null = Invoke-TestNotice $case $list -Result rejected -Reason $reason -Code 2
+    }
+    foreach ($missingProof in @('review_key', 'draft_manifest_sha256', 'manual_matches', 'chain', 'latest')) {
+        $list = New-TestList $case
+        switch ($missingProof) {
+            'manual_matches' { $list.Data.items[0].Remove($missingProof) }
+            'chain' { $list.Data.basis_files = @() }
+            'latest' { }
+            default { $list.Data.Remove($missingProof) }
+        }
+        Publish-TestList $list
+        $reason = 'list_review_required'
+        if ($missingProof -ceq 'latest') { [IO.File]::Delete($list.Latest); $reason = 'list_superseded' }
         $null = Invoke-TestNotice $case $list -Result rejected -Reason $reason -Code 2
     }
     $null = Invoke-TestNotice $case (New-TestList $case @(1, 1)) -Result rejected -Reason list_duplicate_room -Code 2
@@ -291,11 +326,11 @@ try {
     Assert-Notice $check.items[0].reason 'duplicate_text' '같은 글 발신 기록'
     $list = New-TestList $case
     $list.Data.items[0].resend = $true
-    Write-TestJson $list.Path $list.Data
+    Publish-TestList $list
     $null = Invoke-TestNotice $case $list -Mode Send -Result all_sent
     $list = New-TestList $case
     $list.Data.items[0].resend = $true
-    Write-TestJson $list.Path $list.Data
+    Publish-TestList $list
     $check = Invoke-TestNotice $case $list -Result not_ready -Code 1
     Assert-Notice $check.items[0].reason 'same_text_visible' '재발신이어도 화면에 같은 글이 있으면 정지'
 
@@ -417,6 +452,10 @@ try {
         )) {
             $record = New-TestRecord $case 1 $scenario.Text $scenario.Kind
             if ($scenario.Name -ceq 'changed_text') { $record.text = '기록에 있는 글' }
+            if ($scenario.Name -ceq 'valid') {
+                $proofList = New-TestList $case -Text $scenario.Text
+                $record.list_id = $proofList.Data.list_id
+            }
             $batchId = [Guid]::NewGuid().ToString('N')
             $day = [DateTime]::Now.ToString('yyyy-MM-dd')
             $record.batch_id = $batchId
@@ -438,6 +477,20 @@ try {
                 batch_id = $batchId; day = $day; message_hash = $record.message_hash
                 text_sha256 = Get-KakaoHash $record.room '' '' $scenario.Text 'send-reservation'
                 created_at = $issuer.ToString('o'); expires_at = $issuer.AddMinutes(2).ToString('o')
+            }
+            if ($scenario.Name -ceq 'valid') {
+                $permit.snapshot = @{
+                    review_key = $proofList.Data.review_key; list_id = $proofList.Data.list_id
+                    list_sha256 = Get-KakaoFileHash $proofList.Path; basis_files = $proofList.Data.basis_files
+                    files = @(
+                        @{ path = $proofList.Relative; sha256 = Get-KakaoFileHash $proofList.Path }
+                        @{ path = "$($proofList.Data.dir)/초안묶음.json"; sha256 = $proofList.Data.draft_manifest_sha256 }
+                        @{ path = "$($proofList.Data.dir)/$($proofList.Data.items[0].file)"; sha256 = $proofList.Data.items[0].file_sha256 }
+                    )
+                }
+                $permit.review_item = $proofList.Data.items[0]
+                $permit.config_sha256 = Get-KakaoNoticeConfigHash $case.Paths
+                $permit.privacy_sha256 = Get-KakaoNoticePrivacyHash $case.Paths
             }
             if ($scenario.Name -ceq 'changed_kind') {
                 if ($scenario.Kind -ceq 'notice') { $permit.kind = 'auto_reply' }
@@ -633,15 +686,18 @@ function Get-KakaoUiaRows {
 function Start-Sleep { param($Milliseconds, $Seconds) }
 function Get-KakaoUiaRoom {
     param($Room)
+    $state = $global:NoticeComposeState
     $handle = 1
-    if ($global:NoticeComposeState.invoke_calls -gt 0 -and $global:NoticeComposeState.variant -ceq 'wrong_window') { $handle = 2 }
-    [pscustomobject]@{ room = $Room; members = 24; handle = $handle }
+    $members = 24
+    if ($state.invoke_calls -gt 0 -and $state.variant -ceq 'wrong_window') { $handle = 2 }
+    if ($state.set_calls -eq 1 -and $state.variant -ceq 'members_during_input') { $members++ }
+    [pscustomobject]@{ room = $Room; members = $members; handle = $handle }
 }
 function Get-KakaoUiaRows {
     param($Target)
     $state = $global:NoticeComposeState
-    if ($state.variant -ceq 'basis_during_input' -and $state.set_calls -eq 1) {
-        [IO.File]::AppendAllText($state.basis, '바뀜')
+    if ($state.set_calls -eq 1 -and $state.mutations.ContainsKey($state.variant)) {
+        & $state.mutations[$state.variant] $state
     }
     if ($state.variant -cin @('existing_prefix','prefix','prefix_lost_anchor','prefix_unrelated','prefix_twice','prefix_short','prefix_mismatch','prefix_no_marker','prefix_nonempty','wrong_window','prefix_other')) {
         if ($state.invoke_calls -eq 0 -or $state.variant -cne 'prefix_lost_anchor') {
@@ -691,8 +747,28 @@ function Get-KakaoUiaSendPattern {
     $invoke
 }
 '@, $bomUtf8)
-    foreach ($variant in @('disabled', 'changed', 'staff_edit', 'invoke_exception','basis_during_input',
-        'existing_prefix','prefix','prefix_lost_anchor','prefix_unrelated','prefix_twice','prefix_short','prefix_mismatch','prefix_no_marker','prefix_nonempty','wrong_window','prefix_other')) {
+    $preinvokeCases = @{
+        basis_during_input = 'draft_basis_changed'; manifest_during_input = 'configuration_changed'
+        list_during_input = 'configuration_changed'; draft_during_input = 'configuration_changed'
+        switch_during_input = 'org_notice_off'; room_off_during_input = 'room_notice_off'
+        privacy_during_input = 'privacy_changed'; privacy_missing_during_input = 'privacy_unavailable'
+        latest_during_input = 'list_superseded'; manual_during_input = 'manual_resend_required'
+        members_during_input = 'members_changed'
+    }
+    $mutations = @{
+        basis_during_input = { param($State) [IO.File]::AppendAllText($State.basis, '바뀜') }
+        manifest_during_input = { param($State) [IO.File]::AppendAllText($State.manifest, ' ') }
+        list_during_input = { param($State) [IO.File]::AppendAllText($State.list, ' ') }
+        draft_during_input = { param($State) [IO.File]::AppendAllText($State.draft, '바뀜') }
+        switch_during_input = { param($State) $State.settings.notice_send_enabled = $false; Write-TestJson $State.settingsPath $State.settings }
+        room_off_during_input = { param($State) $State.settings.rooms[0].notice = $false; Write-TestJson $State.settingsPath $State.settings }
+        privacy_during_input = { param($State) Write-KakaoAtomic $State.privacy '합성 발송 금지' }
+        privacy_missing_during_input = { param($State) [IO.File]::Delete($State.privacy) }
+        latest_during_input = { param($State) [IO.File]::Delete($State.latest) }
+        manual_during_input = { param($State) Write-TestJson $State.manualPath $State.manual }
+    }
+    foreach ($variant in @('disabled', 'changed', 'staff_edit', 'invoke_exception',
+        'existing_prefix','prefix','prefix_lost_anchor','prefix_unrelated','prefix_twice','prefix_short','prefix_mismatch','prefix_no_marker','prefix_nonempty','wrong_window','prefix_other') + @($preinvokeCases.Keys)) {
         $case = New-TestCase 1
         $case.Rooms[0].adapter = 'uia'
         $case.Rooms[0].Remove('input_file')
@@ -703,8 +779,8 @@ function Get-KakaoUiaSendPattern {
         $basisFile = Join-Path $case.Work $basisPath
         $null = [IO.Directory]::CreateDirectory((Split-Path $basisFile))
         Write-TestJson $basisFile @{ sample = '기준' }
-        $list.Data.basis_files = @(@{ path = $basisPath; sha256 = Get-KakaoFileHash $basisFile })
-        Write-TestJson $list.Path $list.Data
+        $list.Data.basis_files += @(@{ path = $basisPath; sha256 = Get-KakaoFileHash $basisFile })
+        Publish-TestList $list
         $edit = [pscustomobject]@{ Current = [pscustomobject]@{ Value = '' } }
         $edit | Add-Member ScriptMethod SetValue {
             param($Value)
@@ -713,11 +789,22 @@ function Get-KakaoUiaSendPattern {
             if ($Value -cne '' -and $state.variant -ceq 'changed') { $Value = '화면에서 바뀐 글' }
             $this.Current.Value = $Value
         }
-        $global:NoticeComposeState = @{ variant = $variant; edit = $edit; set_calls = 0; invoke_calls = 0; text = $text; basis = $basisFile }
+        $global:NoticeComposeState = @{
+            variant = $variant; edit = $edit; set_calls = 0; invoke_calls = 0; text = $text; mutations = $mutations
+            basis = $basisFile; manifest = Join-Path $list.Folder '초안묶음.json'; list = $list.Path
+            draft = Join-Path $list.Folder $list.Data.items[0].file; latest = $list.Latest
+            settings = $case.Settings; settingsPath = $case.Paths.Settings
+            privacy = Join-Path $case.Work '기관설정/개인정보_규칙.md'
+            manualPath = Join-Path $list.Folder '직접보냄.json'
+            manual = @{ format = 'staff-notice-manual/1'; items = @(@{
+                no = 1; target = $list.Data.items[0].target; room = $list.Data.items[0].room
+                sha256 = $list.Data.items[0].text_sha256; marked_at = [DateTimeOffset]::Now.ToString('o')
+            }) }
+        }
         try {
             $splat = @{ WorkDir = $case.Work; ListPath = $list.Relative; ListSha256 = Get-KakaoFileHash $list.Path }
             $gate = Join-Path $clone 'notice-send.ps1'
-            $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check)
+            $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check -PrivacySha256 (Get-KakaoNoticePrivacyHash $case.Paths))
             if ($variant -ceq 'existing_prefix') {
                 Assert-Notice $check.result 'not_ready' '보이는 접힌 글은 점검 단계에서 막음'
                 Assert-Notice $check.items[0].reason 'same_text_visible' '접힌 글의 중복'
@@ -725,6 +812,8 @@ function Get-KakaoUiaSendPattern {
                 continue
             }
             Assert-Notice $check.result 'ready' "$variant 빈 입력칸 점검"
+            Assert-Notice $check.items[0].adapter 'uia' "$variant 화면 어댑터 표기"
+            Assert-Notice $check.items[0].room_evidence 'uia_exact_title_and_members' "$variant 창 제목과 인원 출처"
             Assert-Notice $global:NoticeComposeState.set_calls 0 "$variant 점검은 읽기 전용"
             $sent = ConvertFrom-KakaoJson (& $gate @splat -Mode Send -CheckId $check.check_id)
             $exitCode = $LASTEXITCODE
@@ -755,7 +844,7 @@ function Get-KakaoUiaSendPattern {
                 Assert-Notice $sent.items[0].status 'send_unconfirmed' "$variant 확인 불가"
             } else {
                 $expectedReason = 'input_value_mismatch'
-                if ($variant -ceq 'basis_during_input') { $expectedReason = 'draft_basis_changed' }
+                if ($preinvokeCases.ContainsKey($variant)) { $expectedReason = $preinvokeCases[$variant] }
                 if ($variant -ceq 'disabled') { $expectedReason = 'send_button_disabled' }
                 Assert-Notice $sent.items[0].status 'not_sent' "$variant 보내지 않음"
                 Assert-Notice $sent.items[0].reason $expectedReason "$variant 정확한 중단 이유"
@@ -763,6 +852,9 @@ function Get-KakaoUiaSendPattern {
                 if ($variant -ceq 'staff_edit') {
                     Assert-Notice $edit.Current.Value '직원이 새로 쓰는 글' '바뀐 입력칸을 보존'
                     Assert-Notice $global:NoticeComposeState.set_calls 1 '직원 글을 지우지 않음'
+                } elseif ($variant -ceq 'members_during_input') {
+                    Assert-Notice $edit.Current.Value $text '인원이 달라진 창의 입력은 보존'
+                    Assert-Notice $global:NoticeComposeState.set_calls 1 '인원이 달라진 창을 고치지 않음'
                 } else {
                     Assert-Notice $edit.Current.Value '' "$variant 우리가 넣은 입력을 지움"
                     Assert-Notice $global:NoticeComposeState.set_calls 2 "$variant 쓰기와 지우기 각 한 번"
@@ -783,8 +875,8 @@ function Get-KakaoUiaSendPattern {
     $basisFile = Join-Path $case.Work $basisPath
     $null = [IO.Directory]::CreateDirectory((Split-Path $basisFile))
     Write-TestJson $basisFile @{ value = '기준' }
-    $list.Data.basis_files = @(@{ path = $basisPath; sha256 = Get-KakaoFileHash $basisFile })
-    Write-TestJson $list.Path $list.Data
+    $list.Data.basis_files += @(@{ path = $basisPath; sha256 = Get-KakaoFileHash $basisFile })
+    Publish-TestList $list
     $clone = Join-Path $root 'basis-change-scripts'
     Copy-Item -LiteralPath $scripts -Destination $clone -Recurse
     $fakeSend = Join-Path $clone 'adapters/fake/send.ps1'
@@ -795,7 +887,7 @@ function Get-KakaoUiaSendPattern {
 '@, $bomUtf8)
     $gate = Join-Path $clone 'notice-send.ps1'
     $splat = @{ WorkDir = $case.Work; ListPath = $list.Relative; ListSha256 = Get-KakaoFileHash $list.Path }
-    $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check)
+    $check = ConvertFrom-KakaoJson (& $gate @splat -Mode Check -PrivacySha256 (Get-KakaoNoticePrivacyHash $case.Paths))
     Assert-Notice $check.result 'ready' '두 방 승인'
     $sent = ConvertFrom-KakaoJson (& $gate @splat -Mode Send -CheckId $check.check_id)
     Assert-Notice $sent.result 'stopped' '기준 변경으로 멈춤'
@@ -886,15 +978,15 @@ function Get-KakaoUiaSendPattern {
     $futureAt = [DateTimeOffset]::UtcNow.AddSeconds(1)
     $futureList.Data.created_at = $futureAt.ToString('o')
     $futureList.Data.expires_at = $futureAt.AddMinutes(30).ToString('o')
-    Write-TestJson $futureList.Path $futureList.Data
+    Publish-TestList $futureList
     $null = & (Join-Path $scripts 'resume-auto-reply.ps1') -WorkDir $case.Work -ClockConfirmed -HistoryReviewed -ReviewNote '합성 시각과 기록 확인'
-    $null = Invoke-TestNotice $case $list -Result rejected -Reason list_expired -Code 2
     $null = Invoke-TestNotice $case $list -Mode Send -CheckId $check.check_id -Result rejected -Reason check_mismatch -Code 2
+    $null = Invoke-TestNotice $case $list -Result rejected -Reason list_expired -Code 2
     Start-Sleep -Seconds 1
     $null = Invoke-TestNotice $case $futureList -Result rejected -Reason list_expired -Code 2
     $newList = New-TestList $case
     $newList.Data.created_at = [DateTimeOffset]::UtcNow.ToString('o')
-    Write-TestJson $newList.Path $newList.Data
+    Publish-TestList $newList
     $null = Invoke-TestNotice $case $newList
 
     $script:group = 'C13 영수증과 로그 무결성'
@@ -923,7 +1015,7 @@ function Get-KakaoUiaSendPattern {
                 $check.check_id = $receipt.check_id
                 $receiptPath = Get-KakaoNoticeCheckPath $case.Paths $check.check_id
                 Write-TestJson $receiptPath $receipt
-                $event = $journal.Rows[0]
+                $event = $journal.Rows[-1]
                 $event.check_id = $receipt.check_id
                 $event.check_sha256 = Get-KakaoFileHash $receiptPath
                 Add-KakaoNoticeJournal $case.Paths $event
@@ -940,7 +1032,7 @@ function Get-KakaoUiaSendPattern {
         $list = New-TestList $case
         $check = Invoke-TestNotice $case $list
         $journal = Read-KakaoNoticeJournal $case.Paths
-        $start = $journal.Rows[0]
+        $start = $journal.Rows[-1]
         $start.mode = 'Send'
         $start.phase = 'start'
         $text = $journal.Text + (ConvertTo-Json -InputObject $start -Depth 10 -Compress) + "`n"
@@ -1011,15 +1103,15 @@ function Get-KakaoUiaSendPattern {
     $runner = Join-Path $root 'run-check.ps1'
     $ps1 = New-Object System.Text.UTF8Encoding($true)
     [IO.File]::WriteAllText($runner, @'
-param($ScriptPath, $Work, $List, $Sha)
-& $ScriptPath -WorkDir $Work -ListPath $List -ListSha256 $Sha -Mode Check
+param($ScriptPath, $Work, $List, $Sha, $Privacy)
+& $ScriptPath -WorkDir $Work -ListPath $List -ListSha256 $Sha -Mode Check -PrivacySha256 $Privacy
 exit $LASTEXITCODE
 '@, $ps1)
     $process = New-Object Diagnostics.Process
     try {
         $process.StartInfo.FileName = (Get-Process -Id $PID).Path
-        $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}" "{4}"' -f
-            $runner, (Join-Path $scripts 'notice-send.ps1'), $case.Work, $list.Relative, (Get-KakaoFileHash $list.Path)
+        $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" "{1}" "{2}" "{3}" "{4}" "{5}"' -f
+            $runner, (Join-Path $scripts 'notice-send.ps1'), $case.Work, $list.Relative, (Get-KakaoFileHash $list.Path), (Get-KakaoNoticePrivacyHash $case.Paths)
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.RedirectStandardOutput = $true
         $null = $process.Start()

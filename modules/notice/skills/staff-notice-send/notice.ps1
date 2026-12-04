@@ -53,6 +53,31 @@ function Invoke-NoticeLocked {
     }
 }
 
+# 목록 공개와 직접 보냄 기록은 카톡 관문의 점검·발신과 같은 잠금에서 확정한다.
+function Invoke-NoticeSendLocked {
+    param([scriptblock]$Run)
+    $path = Resolve-NoticePath '.상태/kakao-intake/lock' @('.상태')
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    try {
+        $lock = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+        Stop-Notice 'notice_busy' '다른 카톡 작업이 끝난 뒤 다시 실행해 주세요.'
+    }
+    try { & $Run } finally { $lock.Dispose() }
+}
+
+function Get-NoticeReviewKey {
+    param($Data)
+    $parts = @($Data.kind, $Data.work, $Data.session)
+    if ($Data.kind -ceq 'session') { $parts += @($Data.bundle.id) }
+    else { $parts += @($Data.change) }
+    $framed = foreach ($part in $parts) {
+        $text = [string]$part
+        "$($text.Length):$text"
+    }
+    Get-NoticeTextHash ($framed -join '')
+}
+
 function Read-NoticeDelimited {
     param([string]$Text, [char]$Delimiter, [string]$Heading)
     $separator = [regex]::Escape($Delimiter)
@@ -1003,13 +1028,14 @@ function New-NoticeList {
     $resends = @(Get-NoticeNumberList $Resend $numbers)
     $byNumber = @{}
     foreach ($entry in $report.items) { $byNumber[[int]$entry.no] = $entry }
-    $manualTexts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    if ($numbers.Count -gt $resends.Count) {
-        foreach ($directory in (Get-NoticeDraftDirectories)) {
-            foreach ($entry in (Read-NoticeManual $directory)) {
-                $room = Get-NoticeManualRoom $entry $result.settings
-                if ($room) { $null = $manualTexts.Add("$($entry.sha256):$room") }
-            }
+    $manualTexts = New-NoticeMap
+    foreach ($directory in (Get-NoticeDraftDirectories)) {
+        foreach ($entry in (Read-NoticeManual $directory)) {
+            $room = Get-NoticeManualRoom $entry $result.settings
+            if (-not $room) { continue }
+            $key = "$($entry.sha256):$room"
+            if (-not $manualTexts.ContainsKey($key)) { $manualTexts[$key] = [Collections.Generic.List[string]]::new() }
+            $manualTexts[$key].Add("$directory/$($entry.no)")
         }
     }
     $rooms = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -1018,7 +1044,9 @@ function New-NoticeList {
         $item = $byNumber[$number]
         if ($item.blocked) { Stop-Notice 'item_blocked' "$number 번 글에 고칠 곳이 있습니다. 다시 점검해 주세요." }
         if ($item.target_status -cne 'room_ready') { Stop-Notice 'item_not_sendable' "$number 번 글은 복사해 직접 전달해 주세요." }
-        if ($number -notin $resends -and $manualTexts.Contains("$($item.sha256):$($item.room)")) {
+        $manualKey = "$($item.sha256):$($item.room)"
+        $manualMatches = @(if ($manualTexts.ContainsKey($manualKey)) { $manualTexts[$manualKey].ToArray() })
+        if ($number -notin $resends -and $manualMatches.Count -gt 0) {
             Stop-Notice 'manual_resend_required' "$number 번 글과 같은 내용이 이 방에 직접 보낸 기록에 있습니다. 다시 보낼지 확인해 주세요."
         }
         if (-not $rooms.Add($item.room)) { Stop-Notice 'list_duplicate_room' '같은 카톡 방에 보내는 글은 한 목록에 하나만 골라 주세요.' }
@@ -1031,7 +1059,7 @@ function New-NoticeList {
         [ordered]@{
             order = $order; no = $number; target = $item.target; room = $item.room; file = $item.file
             file_sha256 = $snapshot.file_sha256; text = $snapshot.text; text_sha256 = $item.sha256
-            resend = ($number -in $resends); display = $display
+            resend = ($number -in $resends); manual_matches = $manualMatches; display = $display
         }
     })
     if ($rooms.Count -gt $result.settings.max_rooms) { Stop-Notice 'list_too_many_rooms' "한 번에 $($result.settings.max_rooms)개 방까지 골라 주세요." }
@@ -1064,15 +1092,21 @@ function New-NoticeList {
         } catch { Stop-Notice 'draft_basis_changed' '기준 자료가 달라졌습니다. 초안을 다시 만들어 주세요.' }
         [ordered]@{ path = $key; sha256 = $basis[$key] }
     })
+    $reviewKey = Get-NoticeReviewKey $Result.data
     $list = [ordered]@{
-        format = 'staff-notice-list/1'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
+        format = 'staff-notice-list/2'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
+        review_key = $reviewKey
         drafts_id = $report.drafts_id; draft_manifest_sha256 = $Result.manifest_sha256
         created_at = $now.ToString('o'); expires_at = $expires; basis_files = $basisFiles; items = $listItems
     }
     $listText = (ConvertTo-Json -InputObject $list -Depth 24) + "`n"
+    $listHash = Get-NoticeTextHash $listText
+    $latest = Resolve-NoticePath ".상태/notice/latest/$reviewKey.json" @('.상태')
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $latest))
     Write-NoticeCheck $result -ListPath $path -ListText $listText
+    Write-NoticeJson $latest ([ordered]@{ list_id = $id; list_sha256 = $listHash })
     return [ordered]@{
-        list_path = $relative; list_id = $id; list_sha256 = Get-NoticeTextHash $listText; expires_at = $expires
+        list_path = $relative; list_id = $id; list_sha256 = $listHash; expires_at = $expires
         items = @($listItems | ForEach-Object { [ordered]@{ order = $_.order; no = $_.no; target = $_.target; room = $_.room; display = $_.display } })
     }
 }
@@ -1185,7 +1219,7 @@ function Get-NoticeHistory {
                 try { $record = Read-NoticeJson $recordPath } catch { continue }
                 if (-not [string]::Equals($record.dir, $draftDir, [StringComparison]::Ordinal) -or -not [string]::Equals($record.list_id, $id, [StringComparison]::Ordinal) -or $record.items -isnot [array]) { continue }
                 if ([string]::Equals($kind, '보내기목록', [StringComparison]::Ordinal)) {
-                    if ($record.format -ceq 'staff-notice-list/1') { $lists[$id] = $record }
+                    if ($record.format -cin @('staff-notice-list/1', 'staff-notice-list/2')) { $lists[$id] = $record }
                     continue
                 }
                 if ($record.format -cne 'staff-notice-result/1') { continue }
@@ -1291,15 +1325,17 @@ try {
         }
         { $_ -cin @('make-list','review-list') } {
             $draft = Read-NoticeDrafts $Dir
-            $listOutput = Invoke-NoticeLocked (Resolve-NoticePath $draft.relative @('결과')) {
-                $result = Get-NoticeCheck $draft.relative
-                if ($Action -ceq 'review-list') { New-NoticeReview $result }
-                else { New-NoticeList $result @(Get-NoticeNumberList $Items @($result.check.items.no) -Required) }
+            $listOutput = Invoke-NoticeSendLocked {
+                Invoke-NoticeLocked (Resolve-NoticePath $draft.relative @('결과')) {
+                    $result = Get-NoticeCheck $draft.relative
+                    if ($Action -ceq 'review-list') { New-NoticeReview $result }
+                    else { New-NoticeList $result @(Get-NoticeNumberList $Items @($result.check.items.no) -Required) }
+                }
             }
             if ($listOutput.list_error) { $exitCode = 1 }
             $listOutput
         }
-        'mark-sent' { Add-NoticeManualMark }
+        'mark-sent' { Invoke-NoticeSendLocked { Add-NoticeManualMark } }
         'history' { Get-NoticeHistory }
         default { Stop-Notice 'action_invalid' '하려는 공지 작업 이름을 확인해 주세요.' }
     }
