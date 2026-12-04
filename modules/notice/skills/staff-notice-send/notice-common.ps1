@@ -880,7 +880,7 @@ function Get-NoticeMarkdownBody {
     $htmlEnd = $null
     $rawGuard = $null
     $ambiguous = [regex]'(?!)'
-    $rawTag = '(?i:pre|script|style|textarea|code|xmp|listing|iframe|template|noscript|plaintext)'
+    $rawTag = '(?i:[a-z][a-z0-9-]*)'
     $htmlStart = '<(?<tag>' + $rawTag + ')(?=[\s/>]|\z)'
     $tokens = [regex]('(?<![\\`])(?<ticks>`+)(?!`)|<!--|<!\[CDATA\[|<\?|<![A-Z]|' + $htmlStart)
     $structure = '^(?:#{2,3} | {0,3}\|)'
@@ -955,8 +955,12 @@ function Get-NoticeMarkdownBody {
                     break
                 }
                 $index = $end.Index + $end.Length
+                if ($tag -in @('area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr')) {
+                    $null = $body.Append($line, $tagOffset, $index - $tagOffset)
+                    continue
+                }
                 $htmlEnd = [regex]('(?i:</' + $tag + '\s*>)')
-                if ($tag -ieq 'code' -and $line.Substring(0, $tagOffset) -cmatch '\S') {
+                if ($tag -in @('code','em','strong','span','samp') -and $line.Substring(0, $tagOffset) -cmatch '\S') {
                     $inlineEnd = $htmlEnd.Match($line, $index)
                     if ($inlineEnd.Success -and -not $line.Substring($index, $inlineEnd.Index - $index).Contains('<')) {
                         $index = $inlineEnd.Index + $inlineEnd.Length
@@ -970,6 +974,8 @@ function Get-NoticeMarkdownBody {
                     'pre' { [regex]'(?i:<(?!code(?:[ \t]+class=(?:"[a-z0-9_ -]+"|''[a-z0-9_ -]+''))?[ \t]*>)[a-z!?])' }
                     { $_ -in @('code','listing','template','noscript') } { [regex]'(?i:<[a-z!?])' }
                     'script' { [regex]'(?i:<!--|<script(?=[\s/>]|\z))' }
+                    { $_ -in @('style','textarea','xmp','iframe') } { }
+                    default { [regex]'(?i:<[a-z!?])' }
                 }
             } else {
                 if ($line.Substring(0, $token.Index) -cmatch '^ {0,3}\z') { $hidden = $true }

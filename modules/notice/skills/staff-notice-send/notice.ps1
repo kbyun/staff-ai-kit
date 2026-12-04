@@ -1284,7 +1284,7 @@ function New-NoticeList {
     })
     $reviewKey = Get-NoticeReviewKey $Result.data
     $list = [ordered]@{
-        format = 'staff-notice-list/3'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
+        format = 'staff-notice-list/4'; list_id = $id; work_dir = $script:NoticeRoot; dir = $result.dir
         review_key = $reviewKey
         drafts_id = $report.drafts_id; draft_manifest_sha256 = $Result.manifest_sha256
         created_at = $now.ToString('o'); expires_at = $expires; basis_files = $basisFiles; items = $listItems
@@ -1412,7 +1412,7 @@ function Get-NoticeHistory {
                 try { $record = Read-NoticeJson $recordPath } catch { continue }
                 if (-not [string]::Equals($record.dir, $draftDir, [StringComparison]::Ordinal) -or -not [string]::Equals($record.list_id, $id, [StringComparison]::Ordinal) -or $record.items -isnot [array]) { continue }
                 if ([string]::Equals($kind, '보내기목록', [StringComparison]::Ordinal)) {
-                    if ($record.format -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3')) { $lists[$id] = $record }
+                    if ($record.format -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3', 'staff-notice-list/4')) { $lists[$id] = $record }
                     continue
                 }
                 if ($record.format -cne 'staff-notice-result/1') { continue }

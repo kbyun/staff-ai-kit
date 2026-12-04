@@ -35,8 +35,8 @@ function Read-KakaoNoticeList {
     $draftsId = Get-KakaoField $list 'drafts_id'
     $dirRelative = $relative.Substring(0, $relative.LastIndexOf([char]'/'))
     $items = Get-KakaoField $list 'items'
-    if ((Get-KakaoField $list 'format') -cin @('staff-notice-list/1', 'staff-notice-list/2')) { throw 'list_review_required' }
-    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/3' -or
+    if ((Get-KakaoField $list 'format') -cin @('staff-notice-list/1', 'staff-notice-list/2', 'staff-notice-list/3')) { throw 'list_review_required' }
+    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/4' -or
         $id -isnot [string] -or $id -cnotmatch '\A[a-f0-9]{32}\z' -or
         -not [string]::Equals($parts[-1], "보내기목록_${id}.json", [StringComparison]::Ordinal) -or $dir -isnot [string] -or
         -not [string]::Equals($dir.Replace('\', '/'), $dirRelative, [StringComparison]::Ordinal) -or

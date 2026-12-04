@@ -449,6 +449,10 @@ $tests = [ordered]@{
             "<style>`n$chainText`n</style>",
             "<textarea rows=10>`n$chainText`n</textarea>",
             "<code>`n$chainText`n</code>",
+            "<div hidden>`n`n$chainText`n</div>",
+            "<samp>`n$chainText`n</samp>",
+            "<table>`n$chainText`n</table>",
+            "<custom-example>`n`n$chainText`n</custom-example>",
             "<pre>첫 예시</pre><!-- 두 번째 예시`n$chainText`n-->",
             "<![CDATA[`n$chainText`n]]>",
             (($chainText -split '\r?\n' | ForEach-Object { "<!-- $_ -->" }) -join "`n"),
@@ -468,6 +472,8 @@ $tests = [ordered]@{
             New-FixtureFile $path ($example + "`n`n" + $chainText.Replace('조장방 | 바뀌면', '조장방<!-- 합성 | 보이지 않는 칸 --> | 바뀌면'))
             Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '예시 뒤 실제 본문 표의 역할과 순서'
         }
+        New-FixtureFile $path "<div hidden>`n<!-- </div> -->`n`n$chainText`n</div>"
+        $null = Invoke-NoticeTest $args 2 'work_missing'
         $body = $chainText -replace '(?m)^## 업무:.*\n', ''
         $changes = [regex]::Match($chainText, '(?s)## 변경 종류별 알릴 곳.*').Value
         Assert-NoticeEqual ($changes.Length -gt 0) $true '시험 자료의 변경 표'
