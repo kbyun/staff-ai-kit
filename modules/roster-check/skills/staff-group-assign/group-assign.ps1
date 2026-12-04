@@ -3679,7 +3679,8 @@ function Restore-Layout($Model, $Review) {
 #   - 새 줄(앞 버전에 없던 줄): 「직원 수정 때문」(그 과정에 닿은 수정 번호 모두, 과정이 없는 줄은 이번 요청의 수정 번호).
 #   - 같은 확인 이름인데 무엇이가 달라진 줄: 이번 요청이 닿은 과정이면 「직원 수정 때문」, 아니면 앞 분류를 이어받음.
 #   - 같은 줄: 앞 분류가 「못 찾음」·「추정」·「직원 수정 때문」이면 이어받고(「못 찾음」은 이 버전에서 증거를 다시 찾았을 때만),
-#     앞이 「피할 수 없음」인데 지금 분류가 달라졌으면 이번 요청이 닿은 과정에서만 「직원 수정 때문」.
+#     앞이 「피할 수 없음」인데 새 배정 근거가 생겼으면 수정한 과정과 관계없이 이번 수정 때문(초안에서 이미 가능했으면 초안 분류).
+#     증거 없이 「추정」으로 바뀌면 이번 요청이 닿은 과정에서만 「직원 수정 때문」.
 # 직원 수정 뒤 버전에서 「초안과 같은 배치」로 돌아온 과정들. 그 과정의 조에 있는 참가자(명단 행)와 조장(조장 목록 행)이
 # 조마다 초안과 모두 같을 때만입니다(조 번호와 과정의 짝도 같아야 함). 다른 과정의 사람·조장이 이 과정 조에 들어왔거나,
 # 이 과정 사람·조장이 다른 조로 갔으면 같지 않습니다. 초안이 없거나 읽은 초안에 직원 수정 기록이 있으면 빈 표를 돌려줍니다.
@@ -3774,6 +3775,9 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
         $before = $null
         if ($old.ContainsKey([string]$row.signature)) { $before = $old[[string]$row.signature] }
         $sameLine = ($null -ne $before -and [string]$before.what -ceq $row.what)
+        # 다른 과정이 바뀌어도 빈 조와 남는 조장 사이에 새 짝이 생기거나, 전체 배정을 더 고르게 할 길이 생길 수 있습니다.
+        $newlyPossible = ($sameLine -and $before.kind -ceq 'unavoidable' -and $row.kind -ceq 'not_found' -and $nowLabels.Count -gt 0)
+        if ($newlyPossible) { $labels = ($nowLabels -join ', ') }
         if ($movedLines.ContainsKey([string]$row.signature)) {
             if ($sameLine -and [string]$before.kind -ceq 'staff_edit') { Set-ViolationKind $row 'staff_edit' ([string]$before.edit) }
             else { Set-ViolationKind $row 'staff_edit' $labels }
@@ -3781,14 +3785,14 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
         }
         # 직원이 고쳤다가 초안 배치로 되돌린 과정: 초안에 같은 줄(확인 이름과 무엇이)이 있으면 초안의 분류를 잇습니다.
         # 「피할 수 없음」은 이 버전 검사도 「피할 수 없음」일 때만(다시 증명될 때만), 「못 찾음」은 이 버전에서 증거를 다시 찾을 때만
-        # 잇습니다(L3-b). 이을 수 없으면 아래 원칙(수정 전에는 없던 줄은 직원 수정 때문)대로입니다.
+        # 잇습니다(L3-b). 초안의 「추정」도 앞에서 불가였다가 이번 수정으로 가능해진 증거까지 덮지는 않습니다.
         if ($draftSame.ContainsKey($course) -and $draftRows.ContainsKey([string]$row.signature)) {
             $draftRow = $draftRows[[string]$row.signature]
             if ([string]$draftRow.what -ceq $row.what) {
                 $draftKind = [string]$draftRow.kind
                 $inherit = ''
                 if ($draftKind -ceq 'unavoidable') { if ($row.kind -ceq 'unavoidable') { $inherit = 'unavoidable' } }
-                elseif ($draftKind -ceq 'not_found' -or $draftKind -ceq 'unconfirmed') {
+                elseif ($draftKind -ceq 'not_found' -or ($draftKind -ceq 'unconfirmed' -and -not $newlyPossible)) {
                     $inherit = 'unconfirmed'
                     if ($row.kind -ceq 'not_found') { $inherit = 'not_found' }
                 }
@@ -3802,9 +3806,7 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
             if ($labels) { Set-ViolationKind $row 'staff_edit' $labels }
             continue
         }
-        # 다른 과정의 조도 비울 수 있으므로 남는 조장의 과정 칸만으로는 수정의 영향을 가릴 수 없습니다.
-        if ($row.kind -ceq 'not_found' -and $before.kind -ceq 'unavoidable' -and $labels -and
-            $row.signature.StartsWith('5|spare|', [StringComparison]::Ordinal)) {
+        if ($newlyPossible) {
             Set-ViolationKind $row 'staff_edit' $labels
             continue
         }

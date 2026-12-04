@@ -127,17 +127,29 @@ function Write-Request([string]$Work, [string]$Round, [string]$Id, [string]$Json
 
 function Get-Rows($Result, [string]$Criterion) { return @($Result.violations | Where-Object { $_.criterion -eq $Criterion }) }
 
-# 검사 함수와 별도로 현재 조장 자리 전체를 보고 남는 조장이 곧바로 들어갈 수 있는지 확인합니다.
-function Test-SpareUnavoidable($Model, $Rows, [string]$Label) {
-    foreach ($row in $Rows) {
-        if ($row.kind -cne 'unavoidable' -or -not ($row.signature -cmatch '^5\|spare\|(\d+)$')) { continue }
-        $sourceRow = [int]$Matches[1]
-        $leader = @($Model.Leaders | Where-Object { $_.Row -eq $sourceRow })[0]
+# 제품 검사와 별도로 현재 자리와 조장 목록으로 직접 채울 수 있는 두 줄을 찾습니다.
+function Get-DirectLeaderFits($Model) {
+    $fits = @{}
+    for ($i = 0; $i -lt $Model.Leaders.Count; $i++) {
+        if ($Model.LeaderGroup[$i] -gt 0) { continue }
+        $leader = $Model.Leaders[$i]
         foreach ($group in $Model.Groups) {
             if ($group.No -in $Model.LeaderGroup) { continue }
             $matchesFixed = ($leader.Fixed -le 0 -or $leader.Fixed -eq $group.No)
             $matchesCourse = ($leader.Course -lt 0 -or $leader.Course -eq $group.Course)
-            Assert-True (-not ($matchesFixed -and $matchesCourse)) ('{0}: 남는 조장 행 {1}은 {2}조에 들어갈 수 있음' -f $Label, $sourceRow, $group.No)
+            if ($matchesFixed -and $matchesCourse) {
+                $fits[('5|none|{0}' -f $group.No)] = $true
+                $fits[('5|spare|{0}' -f $leader.Row)] = $true
+            }
+        }
+    }
+    return $fits
+}
+
+function Test-VacancyUnavoidable($Fits, $Rows, [string]$Label) {
+    foreach ($row in $Rows) {
+        if ($row.kind -ceq 'unavoidable') {
+            Assert-True (-not $Fits.ContainsKey([string]$row.signature)) ('{0}: 직접 채울 수 있는 줄 {1}은 피할 수 없음이 아님' -f $Label, $row.signature)
         }
     }
 }
@@ -1262,7 +1274,7 @@ try {
     }
     function Add-Vec([long[]]$A, [long[]]$B) { $r = New-Object long[] $A.Count; for ($i = 0; $i -lt $A.Count; $i++) { $r[$i] = $A[$i] + $B[$i] }; return , $r }
     function Test-LinvRows([string]$Label, $Model, $Rows, $Courses, $CurInfo, $PerConfig) {
-        Test-SpareUnavoidable $Model $Rows $Label
+        Test-VacancyUnavoidable (Get-DirectLeaderFits $Model) $Rows $Label
         $courses = $Courses; $perConfig = $PerConfig
         foreach ($row in $Rows) {
             $parts = ([string]$row.signature).Split('|')
@@ -1721,9 +1733,31 @@ try {
         $old = @{}; foreach ($row in $Previous) { $old[[string]$row.signature] = [string]$row.what }
         return @($Rows | Where-Object { -not $old.ContainsKey([string]$_.signature) -or $old[[string]$_.signature] -cne $_.what })
     }
+    function Get-NewlyPossibleRows($Rows, $Previous, $PreviousFits, $Fits) {
+        $proven = @{}
+        foreach ($row in $Previous) {
+            if ($row.kind -ceq 'unavoidable') { $proven[[string]$row.signature] = [string]$row.what }
+        }
+        foreach ($row in $Rows) {
+            $sig = [string]$row.signature
+            if (-not $proven.ContainsKey($sig) -or $proven[$sig] -cne $row.what) { continue }
+            if ($sig -cmatch '^5\|(none|spare)\|') {
+                if (-not $PreviousFits.ContainsKey($sig) -and $Fits.ContainsKey($sig)) { $row }
+            }
+            elseif ($row.kind -ceq 'not_found') { $row }
+        }
+    }
+    function Test-NewlyPossibleRows($Rows, [string]$Label, [int]$Case, $Stats) {
+        foreach ($row in $Rows) {
+            $Stats.opened++
+            if ($row.signature -cmatch '^5\|(none|spare)\|') { $Stats.opened_vacancy++ }
+            Assert-True ($row.kind -ceq 'staff_edit' -and $row.edit -ceq $Label -and $row.why.Contains('예:')) (
+                '무작위 {0} {1}: 피할 수 없던 줄 {2}에 새 배정 예와 이번 수정 번호가 필요함' -f $Case, $Label, $row.signature)
+        }
+    }
     $editCount = 60
     if ($env:STAFF_GROUP_ASSIGN_EDIT_CASES) { $editCount = [int]$env:STAFF_GROUP_ASSIGN_EDIT_CASES }
-    $editStats = [ordered]@{ cases = 0; leader = 0; cross = 0; participant = 0; created = 0; raw_false = 0; bad = 0 }
+    $editStats = [ordered]@{ cases = 0; leader = 0; cross = 0; participant = 0; created = 0; raw_false = 0; opened = 0; opened_vacancy = 0; bad = 0 }
     $watch17 = [Diagnostics.Stopwatch]::StartNew()
     $courseList17 = @('과정생', '희망반', '행복반')
     for ($case = 0; $case -lt $editCount; $case++) {
@@ -1749,7 +1783,8 @@ try {
         Set-GroupLayout $model (Get-GroupDecision $model ($spec -join ',') 0).groups
         Invoke-Assignment $model
         $rows0 = Get-Items (Test-GroupCriteria $model).rows
-        Test-SpareUnavoidable $model $rows0 "직원 수정 무작위 ${case} 초안"
+        $fits0 = Get-DirectLeaderFits $model
+        Test-VacancyUnavoidable $fits0 $rows0 "직원 수정 무작위 ${case} 초안"
         $history = New-Object System.Collections.Generic.List[object]
         # v002: 무작위 조장 하나를 지금과 다른 조로
         $l = Get-ERand $model.Leaders.Count
@@ -1764,10 +1799,13 @@ try {
         $editStats.leader++
         $previous = @{ review = @{ violations = $rows0 } }
         $check1 = Test-GroupCriteria $model
+        $fits1 = Get-DirectLeaderFits $model
+        $opened1 = @(Get-NewlyPossibleRows $check1.rows $rows0 $fits0 $fits1)
         $new1 = Get-NewRows $check1.rows $rows0
         $editStats.raw_false += @($new1 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
         Set-EditClassification $model $check1 $previous $history.ToArray() 'v002'
-        Test-SpareUnavoidable $model $check1.rows "직원 수정 무작위 ${case} 조장 수정"
+        Test-VacancyUnavoidable $fits1 $check1.rows "직원 수정 무작위 ${case} 조장 수정"
+        Test-NewlyPossibleRows $opened1 'v002 수정 1' $case $editStats
         foreach ($row in $new1) {
             $editStats.created++
             if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 조장 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
@@ -1791,10 +1829,13 @@ try {
         Update-GroupCaps $model
         $editStats.participant++
         $check2 = Test-GroupCriteria $model
+        $fits2 = Get-DirectLeaderFits $model
+        $opened2 = @(Get-NewlyPossibleRows $check2.rows $rows1 $fits1 $fits2)
         $new2 = Get-NewRows $check2.rows $rows1
         $editStats.raw_false += @($new2 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
         Set-EditClassification $model $check2 @{ review = @{ violations = $rows1 } } $history.ToArray() 'v003'
-        Test-SpareUnavoidable $model $check2.rows "직원 수정 무작위 ${case} 참가자 수정"
+        Test-VacancyUnavoidable $fits2 $check2.rows "직원 수정 무작위 ${case} 참가자 수정"
+        Test-NewlyPossibleRows $opened2 'v003 수정 1' $case $editStats
         foreach ($row in $new2) {
             $editStats.created++
             if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 참가자 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
@@ -1810,6 +1851,7 @@ try {
     }
     $watch17.Stop()
     $script:timings['직원 수정 뒤 분류 무작위'] = ('{0}개, 조장 수정 {1}(다른 과정·남는 조장에서 {2})·참가자 수정 {3}, 새로 생긴 줄 {4}(분류 전 검사로는 피할 수 없음·못 찾음 {5}), 거짓 0, {6}초' -f $editStats.cases, $editStats.leader, $editStats.cross, $editStats.participant, $editStats.created, $editStats.raw_false, [Math]::Round($watch17.Elapsed.TotalSeconds, 1))
+    $script:timings['수정으로 새 배정 근거가 생긴 줄'] = ('{0}줄(빈 조·남는 조장 {1}줄), 모두 이번 수정 번호와 예 확인' -f $editStats.opened, $editStats.opened_vacancy)
     Pass ('17 직원 조장 수정 뒤 분류(검수 r4 재현 A·B, 검사가 옮긴 조장을 고정으로 세지 않음), 조장이 비는 조(M4-1 재현·빈 조로 옮기기), 조·과정 칸 모순(L4-a), 무작위 {0}개 조장·참가자 수정의 새 줄이 모두 직원 수정 때문' -f $editStats.cases)
 
     # ---------- 18. 직원이 고쳤다가 초안 배치로 되돌린 과정의 분류(검수 r5 권장 1) ----------
@@ -2098,6 +2140,61 @@ try {
     $fullRows20 = @(Get-VacancyRows $full)
     Assert-True ($fullRows20.Count -eq 1 -and $fullRows20[0].signature -like '5|spare|*' -and $fullRows20[0].kind -ceq 'unavoidable' -and $fullRows20[0].why -match '조장이 없는 조가 없습니다') '빈조 만석: 남는 조장만 있고 피할 수 없음'
     Pass '20 빈 조와 남는 조장: 두 줄의 배정 근거, 과정·고정 조·만석 반대 시험, 초안·중간 배치 되돌리기'
+
+    # ---------- 21. 다른 과정의 수정으로 채울 수 있게 된 빈 조(독립 재검수 r2 H13B-R2-1) ----------
+    $w21 = New-Work 'vacancy-other-course'
+    Write-FakeText (Join-Path $w21 '기관설정/조배정_기준.json') '{"courses":[{"name":"과정생","match":["과정생"]},{"name":"희망반","match":["희망반"]},{"name":"행복반","match":["행복반"]}],"age_split":50}' 'utf8'
+    $roster21 = Join-Path $inputs 'r2빈조_명단.csv'
+    Write-FakeText $roster21 @'
+이름,과정,성별,생년월일,센터
+합성참가000,과정생,남,1988-03-07,가람센터
+합성참가001,과정생,여,1961-04-09,하늘센터
+합성참가002,희망반,남,1988-03-07,가람센터
+합성참가003,희망반,여,1961-04-09,하늘센터
+합성참가004,행복반,남,1988-03-07,가람센터
+합성참가005,행복반,여,1961-04-09,하늘센터
+'@ 'utf8'
+    $leaders21 = Join-Path $inputs 'r2빈조_조장.csv'
+    Write-FakeText $leaders21 @'
+이름,과정,센터
+합성조장000,,다솜센터
+합성조장001,희망반,다솜센터
+합성조장002,희망반,다솜센터
+'@ 'utf8'
+    $groups21 = '과정생=1,희망반=1,행복반=1'
+    $d21 = Invoke-Tool $w21 'Draft' 0 @('-Round', 'test', '-Roster', $roster21, '-Leaders', $leaders21, '-Groups', $groups21, '-EventDate', '2027-03-06')
+    $draft21 = Read-Version $w21 'test' 'v001' $d21.digest
+    $pair21 = @('5|none|3', '5|spare|2')
+    $rows21 = @($draft21.review.violations | Where-Object { $_.signature -cmatch '^5\|(none|spare)\|' })
+    Assert-True ($rows21.Count -eq 2 -and @($rows21 | Where-Object { $_.kind -ceq 'unavoidable' -and $_.signature -cin @('5|none|3', '5|spare|4') }).Count -eq 2) '다른 과정 빈 조 v001: 3조와 남는 조장002는 서로 맞지 않음'
+    Write-Request $w21 'test' 'edit1' '{"changes":[{"op":"leader","group":1,"name":"합성조장002"}]}'
+    $v21 = Invoke-Tool $w21 'Revise' 0 @('-Round', 'test', '-Version', $d21.version, '-Digest', $d21.digest, '-Request', 'edit1')
+    $review21 = (Read-Version $w21 'test' 'v002' $v21.digest).review
+    $rows21 = @($review21.violations | Where-Object { $_.signature -cin $pair21 })
+    Assert-True ($rows21.Count -eq 2 -and @($rows21 | Where-Object { $_.kind -ceq 'staff_edit' -and $_.edit -ceq 'v002 수정 1' }).Count -eq 2) '다른 과정 빈 조 v002: 3조와 남는 조장000 모두 직원 수정 때문(v002 수정 1)'
+    Assert-True (@($rows21 | Where-Object { $_.signature -ceq '5|none|3' -and $_.why.Contains('예: 남는 조장 합성조장000') }).Count -eq 1) '다른 과정 빈 조 v002: 3조에 들어갈 조장 이름'
+    Assert-True (@($rows21 | Where-Object { $_.signature -ceq '5|spare|2' -and $_.why.Contains('예: 조장이 없는 3조') }).Count -eq 1) '다른 과정 빈 조 v002: 남는 조장000이 들어갈 조 번호'
+    Write-Request $w21 'test' 'edit2' '{"changes":[{"op":"leader","group":3,"name":"합성조장000"}]}'
+    $filled21 = Invoke-Tool $w21 'Revise' 0 @('-Round', 'test', '-Version', $v21.version, '-Digest', $v21.digest, '-Request', 'edit2')
+    $review21 = (Read-Version $w21 'test' 'v003' $filled21.digest).review
+    Assert-True (@($review21.violations | Where-Object { $_.signature -cmatch '^5\|(none|spare)\|' }).Count -eq 0) '다른 과정 빈 조 v003: 3조를 채우면 두 줄이 사라짐'
+
+    # 반대: 과정 칸 없는 조장000을 초안 배치에서 일부러 빼서 실제로 놓친 짝을 만듭니다.
+    $m21 = (Get-Inputs $w21 'test' @{ roster = $roster21; leaders = $leaders21 } '2027-03-06').model
+    Restore-Layout $m21 $draft21.review
+    Read-VersionAssignment $m21 $draft21.review
+    for ($l = 0; $l -lt $m21.Leaders.Count; $l++) {
+        if ($m21.Leaders[$l].Display -ceq '합성조장000') { $m21.LeaderGroup[$l] = 0 }
+    }
+    $missed21 = @{ review = @{ assignment = (Get-AssignmentRecord $m21); edit_history = @(); violations = (Test-GroupCriteria $m21).rows } }
+    $original21 = @($missed21.review.violations | Where-Object { $_.signature -cin $pair21 })
+    Assert-True ($original21.Count -eq 2 -and @($original21 | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 2) '반대: 초안에서 3조와 남는 조장000은 이미 짝을 이룰 수 있음'
+    $edit21 = Invoke-EditChange $m21 @{ op = 'leader'; group = 2; name = '합성조장002' } 'v002 수정 1'
+    $check21 = Test-GroupCriteria $m21
+    Set-EditClassification $m21 $check21 $missed21 @($edit21) 'v002' $missed21
+    $stillMissed21 = @($check21.rows | Where-Object { $_.signature -cin $pair21 })
+    Assert-True ($stillMissed21.Count -eq 2 -and @($stillMissed21 | Where-Object { $_.kind -ceq 'not_found' -and -not $_.edit -and $_.why.Contains('예:') }).Count -eq 2) '반대: 다른 과정의 조장을 바꿔도 기존 두 줄은 프로그램이 못 찾음'
+    Pass '21 다른 과정 빈 조: 두 줄 모두 같은 수정 번호와 배정 예, 3조 충원으로 해소, 초안부터 가능했던 짝은 못 찾음 유지'
 
     # ---------- 10. 개인정보: 출력과 결과 폴더 전체 ----------
     $texts = New-Object System.Collections.Generic.List[string]
