@@ -188,8 +188,10 @@ try {
     }
     Assert-True (@($draft2.groups | Where-Object { $_.course -ceq '행복반' }).Count -eq 1) '행복반 3명은 한 조'
     Assert-True (@(Get-Rows $draft2 '1').Count -eq 0) '과정 섞임 어긋남'
-    Assert-True (@($draft2.violations | Where-Object { $_.criterion -eq '5' -and $_.what -ceq '조장 없음' -and $_.kind -ceq 'unavoidable' }).Count -eq $draft2.groups.Count) '조장 목록 없음 표시'
-    Pass '2 과정 인원 안 맞음: 과정 안 섞임, 조 인원 차 1 이하'
+    Assert-True (@($draft2.violations | Where-Object { $_.criterion -eq '5' }).Count -eq 0 -and $draft2.leader_list -eq $false) '조장 목록이 없으면 조마다 「조장 없음」 줄을 만들지 않음'
+    $md2 = [IO.File]::ReadAllText((Join-Path (Get-VersionDir $w2 '3차' 'v001') '초안.md'), [Text.Encoding]::UTF8)
+    Assert-True ($md2.Contains('조장 목록 없음 — 기준 5는 검사하지 않음')) '조장 목록 없음 한 줄'
+    Pass '2 과정 인원 안 맞음: 과정 안 섞임, 조 인원 차 1 이하, 조장 목록 없음 한 줄(L3)'
 
     # ---------- 3·4·5. 남녀 쏠림, 같은 센터 다수, 조장과 같은 센터 ----------
     $w3 = New-Work 'hard'
@@ -217,21 +219,22 @@ try {
         Assert-True (@($genderRows | Where-Object { $_.group -ceq ('{0}조' -f $group.group) -and $_.kind -ceq 'unavoidable' }).Count -eq 1) "희망반 $($group.group)조 남녀 쏠림이 보고되지 않았습니다."
     }
     $review3 = (Get-Content -LiteralPath (Join-Path (Get-VersionDir $w3 '3차' 'v001') 'review.json') -Raw -Encoding UTF8) | ConvertFrom-Json
-    Assert-True ($review3.center_excess.center_excess_minimum -eq 6) "비둘기집 최소 위반 수(가람 7명→3조: 4, 나래 4명→2조: 2) 최소 위반 수: $($review3.center_excess.center_excess_minimum)"
+    # 가람 7명→3개 조(조장 없음): 7-3=4. 행복반 나래 4명→2개 조, 나래 조장이 한 조: 조장을 첫 사람으로 세면 4-(2-1)=3.
+    Assert-True ($review3.center_excess.center_excess_minimum -eq 7) "비둘기집 최소 위반 수: $($review3.center_excess.center_excess_minimum)"
     Assert-True ($review3.center_excess.center_excess_total -eq $review3.center_excess.center_excess_minimum) '보고한 센터 겹침 수가 최소와 다릅니다.'
     $centerRows = @(Get-Rows $draft3 '4' | Where-Object { $_.what -notmatch '센터 모름' })
     Assert-True (@($centerRows | Where-Object { $_.kind -cne 'unavoidable' }).Count -eq 0) '피할 수 있는 센터 겹침이 남았습니다.'
     Assert-True (@($centerRows | Where-Object { $_.what -match '가람' }).Count -eq 3) '가람 센터 겹침 조 수'
     $leaderRows = @(Get-Rows $draft3 '5' | Where-Object { $_.what -match '같은 센터' })
     $happyGroups = @($draft3.groups | Where-Object { $_.course -ceq '행복반' })
-    $naraeLeaderGroup = @($happyGroups | Where-Object { $_.leader -eq ($hardPeople.Count -ge 0 -and (Get-FakeName 605)) })
-    Assert-True ($leaderRows.Count -eq 1 -and $leaderRows[0].kind -ceq 'unavoidable') ('조장과 같은 센터(피할 수 없음) 줄: ' + ($leaderRows | ForEach-Object { $_.group + ' ' + $_.what }) -join ' / ')
-    Assert-True ($leaderRows[0].what -match (Get-FakeName 605) -and $leaderRows[0].what -match '참가자 2명') '조장과 같은 센터 줄의 조장·인원'
+    Assert-True ($leaderRows.Count -eq 1 -and $leaderRows[0].kind -ceq 'unavoidable' -and $leaderRows[0].why -match '기준 4와 5가 맞섬') ('조장과 같은 센터(피할 수 없음, 4와 5가 맞섬) 줄: ' + ($leaderRows | ForEach-Object { $_.group + ' ' + $_.what + ' ' + $_.kind }) -join ' / ')
+    Assert-True ($leaderRows[0].what -match (Get-FakeName 605) -and $leaderRows[0].what -match '참가자 [12]명') '조장과 같은 센터 줄의 조장·인원(조장을 첫 사람으로 세면 1명이나 2명이 가장 고름)'
+    Assert-True (@($draft3.violations | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) '어려운 자료에서 「프로그램이 못 찾음」이 나왔습니다.'
     $leaderGroupOf = @($happyGroups | Where-Object { $_.leader -ceq (Get-FakeName 605) })
     Assert-True ($leaderGroupOf.Count -eq 1 -and $leaderRows[0].group -ceq ('{0}조' -f $leaderGroupOf[0].group)) '조장과 같은 센터 줄의 조 번호'
     Assert-True (@($draft1.violations | Where-Object { $_.criterion -eq '5' }).Count -eq 0) '정상 자료에서 피할 수 있는 조장 센터 겹침이 남았습니다.'
     Pass '3 남녀 쏠림: 피할 수 없음으로 조마다 보고, 최소보다 나쁜 조 없음'
-    Pass '4 같은 센터 다수: 비둘기집 최소 6(4+2) = 보고 6, 피할 수 있는 겹침 0'
+    Pass '4 같은 센터 다수: 비둘기집 최소 7(4+3) = 보고 7, 피할 수 있는 겹침 0'
     Pass '5 조장과 같은 센터: 피할 수 있으면 0, 못 피하면 그 조·사유'
 
     # ---------- 6. 빈칸·이상값·형식 ----------
@@ -313,18 +316,109 @@ try {
     foreach ($person in $normalPeople) { $oddRows.Add([ordered]@{ '참석자 성함 입력' = $person['이름']; '남/녀' = $person['성별']; '과정' = $person['과정'] }) }
     Write-FakeCsv $oddCsv $oddRows @('참석자 성함 입력', '남/녀', '과정')
     $blocked = Invoke-Tool $w6 'Plan' 2 @('-Round', '연습', '-Roster', $oddCsv)
-    Assert-True ($blocked.code -ceq 'needs_column' -and @($blocked.detail.first_row).Count -eq 3) 'needs_column 과 머리글 목록'
+    Assert-True ($blocked.code -ceq 'needs_column' -and $blocked.detail.header_found -eq $false -and $blocked.detail.column_count -eq 3 -and @($blocked.detail.columns).Count -eq 3) 'needs_column 과 열 문자·칸 수'
     Assert-True (-not ($blocked | ConvertTo-Json -Depth 6).Contains((Get-FakeName 0))) 'needs_column 에 셀 값이 나왔습니다.'
     $plan6e = Invoke-Tool $w6 'Plan' 0 @('-Round', '연습', '-Roster', $oddCsv, '-Columns', '이름=A;성별=B')
     Assert-True ($plan6e.roster.participants -eq 80 -and $plan6e.roster.columns.'성별'.column -ceq 'B') '열 위치로 지정'
     Pass '6 빈칸·이상값·3행 머리글·엑셀 일련번호·CP949·XLSX·나이 칸·칸 지정'
+
+    # ---------- 6b. 칸 지정(C1)·머리글 없는 파일(C1-b)·출생연도 칸(M2)·경로(M3) ----------
+    # C1 한글 머리글: 「참석자」는 이름 후보에 없음. 이름=A 는 A열(참석자)이어야 하고, 메일 칸을 이름으로 지정하면 멈춤.
+    $c1Rows = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt 12; $i++) {
+        $c1Rows.Add([ordered]@{ '참석자' = (Get-FakeName (300 + $i)); '성별' = @('남', '여')[$i % 2]; '생년월일' = ('{0}-03-0{1}' -f (1950 + $i * 3), (1 + $i % 9))
+            '연락처' = ('010-5555-PHN{0:D2}' -f $i); 'E-mail' = ('p{0}.MAILMARK@example.com' -f $i); '소속' = @('가람센터', '나래센터', '다온센터')[$i % 3]; '과정' = '과정생' })
+    }
+    $c1Csv = Join-Path $inputs 'C1_한글머리글.csv'
+    Write-FakeCsv $c1Csv $c1Rows @('참석자', '성별', '생년월일', '연락처', 'E-mail', '소속', '과정')
+    $wC1 = New-Work 'c1'
+    $c1 = Invoke-Tool $wC1 'Draft' 0 @('-Round', 't2', '-Roster', $c1Csv, '-Columns', '이름=A', '-GroupSize', '6', '-EventDate', '2027-01-01')
+    Assert-True ($c1.groups[0].members[0] -notmatch 'MAILMARK|PHN' -and @($c1.groups | ForEach-Object { $_.members } | Where-Object { $_ -match (Get-FakeName 300) }).Count -eq 1) 'C1: 이름=A 가 A열(참석자)을 읽음'
+    $c1mail = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't3', '-Roster', $c1Csv, '-Columns', '이름=E')
+    Assert-True ($c1mail.code -ceq 'sensitive_column') 'C1: 메일 칸을 이름으로 지정하면 멈춤'
+    $c1birth = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't3', '-Roster', $c1Csv, '-Columns', '이름=생년월일')
+    Assert-True ($c1birth.code -ceq 'sensitive_column') 'C1: 생년월일 칸을 이름으로 지정하면 멈춤'
+    $c1title = Invoke-Tool $wC1 'Plan' 0 @('-Round', 't3', '-Roster', $c1Csv, '-Columns', '이름=참석자')
+    Assert-True ($c1title.roster.columns.'이름'.column -ceq 'A') 'C1: 머리글 이름을 똑같이 지정'
+    $c1part = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't3', '-Roster', $c1Csv, '-Columns', '이름=참석')
+    Assert-True ($c1part.code -ceq 'needs_column' -and $c1part.detail.header_found -eq $true) 'C1: 머리글 이름 일부만 맞으면 고르지 않음'
+    # C1 영어 머리글: 열 문자 넷
+    $enRows = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt 12; $i++) {
+        $enRows.Add([ordered]@{ 'Name' = (Get-FakeName (330 + $i)); 'Sex' = @('M', 'F')[$i % 2]; 'Birthday' = ('19{0}{1:D2}0{2}' -f (50 + $i * 3), (1 + $i % 12), (1 + $i % 9))
+            'Phone' = ('010-5555-PHN{0:D2}' -f (40 + $i)); 'Address' = ('ADDRMARK {0} 행복로 {0}' -f $i); 'Branch' = @('가람센터', '나래센터', '다온센터')[$i % 3]; 'Track' = '과정생' })
+    }
+    $enCsv = Join-Path $inputs 'C1_영어머리글.csv'
+    Write-FakeCsv $enCsv $enRows @('Name', 'Sex', 'Birthday', 'Phone', 'Address', 'Branch', 'Track')
+    $en = Invoke-Tool $wC1 'Plan' 0 @('-Round', 't4', '-Roster', $enCsv, '-Columns', '이름=A;성별=B;생년월일=C;센터=F;과정=G', '-EventDate', '2027-01-01')
+    Assert-True ($en.roster.columns.'성별'.column -ceq 'B' -and $en.roster.columns.'생년월일'.column -ceq 'C' -and $en.roster.columns.'센터'.column -ceq 'F') 'C1: 영어 머리글 열 문자'
+    Assert-True ($en.courses[0].gender_unknown -eq 0 -and $en.courses[0].age_unknown -eq 0 -and $en.courses[0].centers -eq 3) 'C1: 영어 머리글 값 읽기'
+    $enPhone = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't4', '-Roster', $enCsv, '-Columns', '이름=A;센터=D')
+    Assert-True ($enPhone.code -ceq 'sensitive_column') 'C1: Phone 칸을 센터로 지정하면 멈춤'
+    # C1-b 머리글 없는 CSV: 셀 값이 하나도 나가지 않음
+    $rawLines = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt 10; $i++) {
+        $rawLines.Add(('{0},{1},196{2}-02-0{3},010-5555-PHN9{2},ADDRMARK9{2},COUNSELMARK9{2},{4},과정생' -f (Get-FakeName (360 + $i)), @('남', '여')[$i % 2], $i, (1 + $i % 9), @('가람센터', '나래센터')[$i % 2]))
+    }
+    $rawCsv = Join-Path $inputs 'C1b_머리글없음.csv'
+    Write-FakeText $rawCsv (($rawLines.ToArray() -join "`r`n") + "`r`n") 'utf8bom'
+    $raw = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't5', '-Roster', $rawCsv)
+    $rawText = $script:allOutput[$script:allOutput.Count - 1]
+    Assert-True ($raw.code -ceq 'needs_column' -and $raw.detail.header_found -eq $false -and $raw.detail.column_count -eq 8) 'C1-b: 머리글 없음 → 열 문자와 칸 수만'
+    foreach ($marker in @('PHN', 'ADDRMARK', 'COUNSELMARK', '1960-02', (Get-FakeName 360))) { Assert-True (-not $rawText.Contains($marker)) "C1-b: needs_column 에 셀 값($marker)이 나옴" }
+    # 열 문자로 지정하면 머리글 없는 파일도 읽음(첫 줄부터 사람)
+    $rawPlan = Invoke-Tool $wC1 'Plan' 0 @('-Round', 't5', '-Roster', $rawCsv, '-Columns', '이름=A;성별=B;생년월일=C;센터=G;과정=H', '-EventDate', '2027-01-01')
+    Assert-True ($rawPlan.roster.participants -eq 10 -and $rawPlan.roster.header_row -eq 0 -and $rawPlan.courses[0].age_unknown -eq 0) 'C1-b: 머리글 없는 파일을 열 문자로 읽음'
+    $rawPhone = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't5', '-Roster', $rawCsv, '-Columns', '이름=D')
+    Assert-True ($rawPhone.code -ceq 'sensitive_column') 'C1-b: 전화번호 모양 값의 칸을 이름으로 지정하면 멈춤'
+    # 머리글 줄은 찾았는데 이름 칸이 없고 머리글 칸 글자가 값처럼 보이면 가림
+    $oddHeader = Join-Path $inputs 'C1b_값같은머리글.csv'
+    Write-FakeText $oddHeader ("과정,센터,010-7777-PHN88,1961-02-03,ADDRMARK 행복로 12`r`n과정생,가람센터,x,x,x`r`n") 'utf8bom'
+    $odd = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't6', '-Roster', $oddHeader)
+    $oddText = $script:allOutput[$script:allOutput.Count - 1]
+    Assert-True ($odd.code -ceq 'needs_column' -and $odd.detail.header_found -eq $true) 'C1-b: 이름 칸만 없음'
+    foreach ($marker in @('PHN88', '1961-02-03', 'ADDRMARK')) { Assert-True (-not $oddText.Contains($marker)) "C1-b: 값처럼 보이는 머리글($marker)을 가리지 않음" }
+    # M2: 출생연도 칸에 날짜 전체
+    $byRows = New-Object System.Collections.Generic.List[object]
+    $byValues = @('1968.4.5', '680405', '1970', '1971-02-03', '19720304', '68')
+    for ($i = 0; $i -lt $byValues.Count; $i++) { $byRows.Add([ordered]@{ '이름' = (Get-FakeName (380 + $i)); '성별' = @('남', '여')[$i % 2]; '출생연도' = $byValues[$i]; '과정' = '과정생'; '센터' = ('{0}센터' -f $script:FakeCenters[$i]) }) }
+    $byCsv = Join-Path $inputs 'M2_출생연도.csv'
+    Write-FakeCsv $byCsv $byRows @('이름', '성별', '출생연도', '과정', '센터')
+    $by = Invoke-Tool $wC1 'Plan' 0 @('-Round', 't7', '-Roster', $byCsv, '-EventDate', '2027-01-01')
+    $byNeeds = @($by.needs_check | Where-Object { $_.what -ceq '연령 확인 필요' })
+    Assert-True ($byNeeds.Count -eq 1 -and $byNeeds[0].name -ceq (Get-FakeName 385)) ('M2: 출생연도 칸의 날짜는 읽고 두 자리 숫자만 확인 필요: ' + (($byNeeds | ForEach-Object { $_.name }) -join ','))
+    # M3: 상대 경로·네트워크 경로·링크는 막음
+    $relative = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't8', '-Roster', 'C1_한글머리글.csv')
+    Assert-True ($relative.code -ceq 'unsafe_path') 'M3: 상대 경로'
+    $unc = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't8', '-Roster', ('//' + 'server' + '/share/명단.csv'))
+    Assert-True ($unc.code -ceq 'unsafe_path') 'M3: 네트워크 경로(//)'
+    $dots = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't8', '-Roster', (Join-Path (Join-Path $inputs '..') (Join-Path '받은자료' 'C1_한글머리글.csv')))
+    Assert-True ($dots.code -ceq 'unsafe_path') 'M3: .. 이 든 경로'
+    $linkMade = $false
+    try {
+        $linkFile = Join-Path $inputs 'C1_링크.csv'
+        $null = New-Item -ItemType SymbolicLink -Path $linkFile -Target $c1Csv -ErrorAction Stop
+        $linkDir = Join-Path $base '링크폴더'
+        $null = New-Item -ItemType SymbolicLink -Path $linkDir -Target $inputs -ErrorAction Stop
+        $linkMade = $true
+    }
+    catch { $linkMade = $false }
+    if ($linkMade) {
+        $viaLink = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't8', '-Roster', $linkFile, '-Columns', '이름=A')
+        Assert-True ($viaLink.code -ceq 'unsafe_path') 'M3: 심볼릭 링크 파일'
+        $viaDir = Invoke-Tool $wC1 'Plan' 2 @('-Round', 't8', '-Roster', (Join-Path $linkDir 'C1_한글머리글.csv'), '-Columns', '이름=A')
+        Assert-True ($viaDir.code -ceq 'unsafe_path') 'M3: 링크 폴더 안의 파일'
+        $script:timings['링크 막힘 시험'] = '실행함'
+    }
+    else { $script:timings['링크 막힘 시험'] = '이 PC 에서 링크를 만들 권한이 없어 건너뜀' }
+    Pass '6b 칸 지정(열 문자 먼저·같은 이름만·민감 칸 멈춤)·머리글 없는 파일·값처럼 보이는 머리글 가림·출생연도 날짜·경로 막힘'
 
     # ---------- 7. 산하단체 묶음, 따로 둘 묶음 칸, 따로둘사람.csv ----------
     $w7 = New-Work 'apart'
     $apartRows = New-Object System.Collections.Generic.List[object]
     $apartData = @(
         @('가람지부', ''), @('가람모임', ''), @('나래센터', '가족1'), @('다온센터', '가족1'), @('라온센터', ''), @('마루센터', ''),
-        @('바른센터', ''), @('사랑센터', ''))
+        @('바른센터', ''), @('사랑센터', '가족2'))
     $n = 0
     foreach ($item in $apartData) {
         $n++
@@ -333,15 +427,24 @@ try {
     $apartCsv = Join-Path $inputs '묶음_최종명단.csv'
     Write-FakeCsv $apartCsv $apartRows @('이름', '성별', '생년월일', '과정', '센터', '따로둘묶음')
     $apartFile = Join-Path (Join-Path (Join-Path (Join-Path $w7 '지식') '조배정') '3차') '따로둘사람.csv'
-    Write-FakeText $apartFile ("# 함께 두지 않을 사람`r`n{0},{1}`r`n" -f (Get-FakeName 705), (Get-FakeName 706)) 'utf8bom'
-    $draft7 = Invoke-Tool $w7 'Draft' 0 @('-Round', '3차', '-Roster', $apartCsv, '-EventDate', '2027-03-06', '-Groups', '2')
+    # M1: 조장도 따로 둘 묶음에 넣을 수 있습니다(조장 목록의 「따로둘묶음」 칸, 따로둘사람.csv 의 「조장:이름」).
+    Write-FakeText $apartFile ("# 함께 두지 않을 사람`r`n{0},{1}`r`n조장:{2},{3}`r`n" -f (Get-FakeName 705), (Get-FakeName 706), (Get-FakeName 761), (Get-FakeName 707)) 'utf8bom'
+    $apartLeaders = Join-Path $inputs '묶음_조장.csv'
+    $apartLeaderRows = New-Object System.Collections.Generic.List[object]
+    $apartLeaderRows.Add([ordered]@{ '이름' = (Get-FakeName 760); '센터' = '하람센터'; '과정' = '행복반'; '따로둘묶음' = '가족2'; '조' = '' })
+    $apartLeaderRows.Add([ordered]@{ '이름' = (Get-FakeName 761); '센터' = '고운센터'; '과정' = '행복반'; '따로둘묶음' = ''; '조' = '' })
+    Write-FakeCsv $apartLeaders $apartLeaderRows @('이름', '센터', '과정', '따로둘묶음', '조')
+    $draft7 = Invoke-Tool $w7 'Draft' 0 @('-Round', '3차', '-Roster', $apartCsv, '-Leaders', $apartLeaders, '-EventDate', '2027-03-06', '-Groups', '2')
     $assign7 = Get-Assignments $w7 '3차' 'v001'
     $groupOf = @{}
     foreach ($row in $assign7) { $groupOf[$row['이름']] = $row['조'] }
     Assert-True ($groupOf[(Get-FakeName 701)] -cne $groupOf[(Get-FakeName 702)]) '산하단체 묶음(가람지부·가람모임)이 같은 조'
     Assert-True ($groupOf[(Get-FakeName 703)] -cne $groupOf[(Get-FakeName 704)]) '따로 둘 묶음 칸이 같은 조'
     Assert-True ($groupOf[(Get-FakeName 705)] -cne $groupOf[(Get-FakeName 706)]) '따로둘사람.csv 가 같은 조'
+    Assert-True ($groupOf[(Get-FakeName 760)] -cne $groupOf[(Get-FakeName 708)]) '조장 목록의 따로둘묶음 칸(조장과 참가자)이 같은 조'
+    Assert-True ($groupOf[(Get-FakeName 761)] -cne $groupOf[(Get-FakeName 707)]) '따로둘사람.csv 의 「조장:이름」이 같은 조'
     Assert-True (@(Get-Rows $draft7 '4').Count -eq 0) '묶음 자료의 기준 4 어긋남'
+    Assert-True (@($draft7.needs_check | Where-Object { $_.what -match '따로 둘 사람' }).Count -eq 0) '따로둘사람.csv 의 조장 이름을 찾음'
     # 같은 조로 옮기면 걸리는지(묶음이 검사에도 쓰이는지)
     $model7 = (Get-Inputs $w7 '3차' @{ roster = $apartCsv } '2027-03-06').model
     $model7.Groups = New-Object System.Collections.Generic.List[object]
@@ -356,7 +459,18 @@ try {
     Assert-True (@($check7.rows | Where-Object { $_.criterion -eq '4' -and $_.what -match '가람' -and $_.kind -ceq 'not_found' }).Count -eq 1) '산하단체 묶음 검사'
     Assert-True (@($check7.rows | Where-Object { $_.criterion -eq '4' -and $_.what -match '따로 둘 묶음 「가족1」' }).Count -eq 1) '따로 둘 묶음 검사'
     Assert-True (@($check7.rows | Where-Object { $_.criterion -eq '4' -and $_.what -match '따로둘사람.csv' }).Count -eq 1) '따로둘사람.csv 검사'
-    Pass '7 산하단체 묶음·따로 둘 묶음 칸·따로둘사람.csv'
+    # 조장과 같은 따로 둘 묶음 참가자를 같은 조에 넣으면 기준 4로 걸림
+    $model7b = (Get-Inputs $w7 '3차' @{ roster = $apartCsv; leaders = $apartLeaders } '2027-03-06').model
+    $model7b.Groups = New-Object System.Collections.Generic.List[object]
+    $model7b.Groups.Add(@{ No = 1; Course = 2; Cap = 4 }); $model7b.Groups.Add(@{ No = 2; Course = 2; Cap = 4 })
+    $model7b.Assign = New-Object int[] $model7b.People.Count
+    $model7b.LeaderGroup = New-Object int[] $model7b.Leaders.Count
+    for ($l = 0; $l -lt $model7b.Leaders.Count; $l++) { if ($model7b.Leaders[$l].Name -ceq (Get-FakeName 760)) { $model7b.LeaderGroup[$l] = 1 } else { $model7b.LeaderGroup[$l] = 2 } }
+    $firstFour = @((Get-FakeName 708), (Get-FakeName 701), (Get-FakeName 703), (Get-FakeName 705))
+    for ($p = 0; $p -lt $model7b.People.Count; $p++) { if ($firstFour -ccontains $model7b.People[$p].Name) { $model7b.Assign[$p] = 1 } else { $model7b.Assign[$p] = 2 } }
+    $check7b = Test-GroupCriteria $model7b
+    Assert-True (@($check7b.rows | Where-Object { $_.criterion -eq '4' -and $_.group -ceq '1조' -and $_.what -match '가족2' -and $_.what -match (Get-FakeName 760) -and $_.kind -ceq 'not_found' }).Count -eq 1) '조장과 같은 따로 둘 묶음 검사'
+    Pass '7 산하단체 묶음·따로 둘 묶음 칸·따로둘사람.csv·조장의 가족·지인(M1)'
 
     # ---------- 8. 반대 시험: 일부러 어긴 배정 ----------
     $model8 = (Get-Inputs $w1 '3차' @{ roster = $normalRoster; leaders = $normalLeaders } '2027-03-06').model
@@ -442,6 +556,20 @@ try {
     foreach ($key in $map1.Keys) { Assert-True ($map1[$key] -ceq $map9[$key]) "행 순서만 바꿨는데 조가 다릅니다: $key" }
     Pass '9 결정성: 같은 입력 바이트 동일, 행 순서만 섞어도 사람-조 같음'
 
+    # L1: 어긋남이 많은 자료(시험 3)의 행 순서를 섞어도 기준어긋남·조별요약 바이트가 같고, 조편성표는 명단 행 칸만 다름
+    $hardShuffled = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $hardPeople.Count; $i++) { $hardShuffled.Add($hardPeople[(($i * 29) + 11) % $hardPeople.Count]) }
+    $hardShuffledRoster = Join-Path $inputs '섞은_어려운_최종명단.csv'
+    Write-FakeCsv $hardShuffledRoster $hardShuffled $script:FakeRosterColumns
+    $w9c = New-Work 'hard-shuffled'
+    $null = Invoke-Tool $w9c 'Draft' 0 @('-Round', '3차', '-Roster', $hardShuffledRoster, '-Leaders', $hardLeaders, '-EventDate', '2027-03-06', '-Groups', '과정생=3,희망반=2,행복반=2')
+    $hHard = Get-FolderHashes (Get-VersionDir $w3 '3차' 'v001')
+    $hHardShuffled = Get-FolderHashes (Get-VersionDir $w9c '3차' 'v001')
+    foreach ($name in @('기준어긋남.csv', '조별요약.csv')) { Assert-True ($hHard[$name] -ceq $hHardShuffled[$name]) "행 순서만 섞었는데 $name 바이트가 다릅니다(L1)." }
+    $plainRows = { param($Rows) ($Rows | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $_['조'], $_['역할'], $_['이름'], $_['과정'], $_['성별'], $_['연령그룹'], $_['센터'] }) -join "`n" }
+    Assert-True ((& $plainRows (Get-Assignments $w3 '3차' 'v001')) -ceq (& $plainRows (Get-Assignments $w9c '3차' 'v001'))) '행 순서만 섞었는데 조편성표(명단 행 칸 빼고)가 다릅니다(L1).'
+    Pass '9b 행 순서 무관(L1): 섞은 명단의 기준어긋남·조별요약 바이트 동일, 조편성표는 명단 행 칸만 다름'
+
     # ---------- 11. 수정·확정·버전 ----------
     $v1dir = Get-VersionDir $w1 '3차' 'v001'
     $v1hash = Get-FolderHashes $v1dir
@@ -523,6 +651,38 @@ try {
     Assert-True ($confirm7.routing.problem -and ([IO.File]::ReadAllText((Join-Path $w7 ($confirm7.notice_draft -replace '/', [IO.Path]::DirectorySeparatorChar)), [Text.Encoding]::UTF8)).Contains('알릴 곳 확인 필요')) '연쇄순서 없음 → 알릴 곳 확인 필요'
     Pass '11 수정(swap·move·leader)·생긴/없어진 어긋남·digest·버전·취소·확정·알림 초안'
 
+    # ---------- 11b. 직원 수정 뒤 분류(H3, e8): 12명·3개 조·엑스 센터 4명 ----------
+    $e8People = New-Object System.Collections.Generic.List[object]
+    $e8Centers = @('가람센터', '가람센터', '가람센터', '가람센터', '나래센터', '다온센터', '라온센터', '마루센터', '바른센터', '사랑센터', '아라센터', '자람센터')
+    for ($i = 0; $i -lt 12; $i++) {
+        $e8People.Add([ordered]@{ '이름' = (Get-FakeName (1700 + $i)); '성별' = @('남', '여')[$i % 2]; '생년월일' = ('{0}-06-06' -f (1950 + $i * 3)); '과정' = '과정생'; '센터' = $e8Centers[$i] })
+    }
+    $e8Roster = Join-Path $inputs 'e8_최종명단.csv'
+    Write-FakeCsv $e8Roster $e8People @('이름', '성별', '생년월일', '과정', '센터')
+    foreach ($e8Op in @('swap', 'move')) {
+        $w8e = New-Work ('e8-' + $e8Op)
+        $e8 = Invoke-Tool $w8e 'Draft' 0 @('-Round', 'e8', '-Roster', $e8Roster, '-EventDate', '2027-03-06', '-Groups', '3')
+        $e8Assign = Get-Assignments $w8e 'e8' 'v001'
+        $xRows = @(Get-Rows $e8 '4' | Where-Object { $_.what -match '가람' })
+        Assert-True ($xRows.Count -eq 1 -and $xRows[0].kind -ceq 'unavoidable') 'e8 준비: 가람 2명 조 하나(피할 수 없음)'
+        $doubleGroup = $xRows[0].group -replace '조', ''
+        $others = @('1', '2', '3' | Where-Object { $_ -cne $doubleGroup })
+        $xPerson = @($e8Assign | Where-Object { $_['조'] -ceq $others[0] -and $_['센터'] -ceq '가람센터' })[0]
+        $nonX = @($e8Assign | Where-Object { $_['조'] -ceq $others[1] -and $_['센터'] -cne '가람센터' })[0]
+        if ($e8Op -eq 'swap') {
+            Write-Request $w8e 'e8' 'h3' ('{{"changes":[{{"op":"swap","a":{{"group":{0},"name":"{1}"}},"b":{{"group":{2},"name":"{3}"}}}}]}}' -f $others[0], $xPerson['이름'], $others[1], $nonX['이름'])
+        }
+        else {
+            Write-Request $w8e 'e8' 'h3' ('{{"changes":[{{"op":"move","person":{{"group":{0},"name":"{1}"}},"to":{2}}}]}}' -f $others[0], $xPerson['이름'], $others[1])
+        }
+        $e8rev = Invoke-Tool $w8e 'Revise' 0 @('-Round', 'e8', '-Version', 'v001', '-Digest', $e8.digest, '-Request', 'h3')
+        $doubleRow = @(Get-Rows $e8rev '4' | Where-Object { $_.what -match '가람' -and $_.group -ceq ('{0}조' -f $doubleGroup) })
+        Assert-True ($doubleRow.Count -eq 1 -and $doubleRow[0].kind -ceq 'staff_edit' -and $doubleRow[0].why -match 'v002 수정 1') ("H3 {0}: 수정이 닿지 않은 {1}조의 줄도 직원 수정 때문: {2}" -f $e8Op, $doubleGroup, (($doubleRow | ForEach-Object { $_.kind + ' ' + $_.why }) -join ' / '))
+        Assert-True (@($e8rev.violations | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) "H3 ${e8Op}: 수정 뒤 「프로그램이 못 찾음」이 나옴"
+        Assert-True (@($e8rev.changes.reclassified | Where-Object { $_ -match ('{0}조 기준 4' -f $doubleGroup) }).Count -eq 1) "H3 ${e8Op}: changes 에 분류가 바뀐 줄"
+    }
+    Pass '11b 직원 수정 뒤 분류(H3, e8): 맞바꾸기·옮기기 모두 그 과정의 피할 수 없음 아닌 줄이 직원 수정 때문, changes 에 분류 바뀐 줄'
+
     # ---------- 12. 원본 바이트 불변 ----------
     foreach ($path in $sourceHashes.Keys) {
         Assert-True ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ceq $sourceHashes[$path]) "원본이 바뀌었습니다: $([IO.Path]::GetFileName($path))"
@@ -566,12 +726,217 @@ try {
     Assert-True ($watch.Elapsed.TotalSeconds -lt 30) "200명 초안이 30초를 넘었습니다: $($watch.Elapsed.TotalSeconds)"
     Assert-True ($draft13.counts.participants -eq 200 -and $draft13.decision.total_groups -eq 25) '200명 조 수'
     $script:timings['200명 어긋남(피할 수 없음 제외)'] = @($draft13.violations | Where-Object { $_.kind -ne 'unavoidable' }).Count
-    Pass ('13 200명 성능: {0}초' -f $script:timings['200명 Draft 초'])
+    # e9: 한 센터가 몰린 200명(과정생 120명 중 60명, 희망반 50명 중 20명, 행복반 30명 중 12명), 조장 25명 중 5명이 큰 센터
+    $bigCenter = { param($i) if ($i % 2 -eq 0) { '큰센터' } else { @('가람센터', '나래센터', '다온센터', '라온센터', '마루센터', '바른센터', '사랑센터', '아라센터', '자람센터', '차오름센터', '카라센터', '타래센터')[$i % 12] } }
+    $bigCenter2 = { param($i) if ($i % 5 -lt 2) { '큰센터' } else { @('가람센터', '나래센터', '다온센터', '라온센터', '마루센터', '바른센터', '사랑센터', '아라센터')[$i % 8] } }
+    $e9People = New-FakePeople @(@{ course = '과정생'; count = 120; center_of = $bigCenter }, @{ course = '희망반'; count = 50; center_of = $bigCenter2 }, @{ course = '행복반'; count = 30; center_of = $bigCenter2 }) 2000
+    $e9Roster = Join-Path $inputs 'e9_최종명단.csv'
+    Write-FakeCsv $e9Roster $e9People $script:FakeRosterColumns
+    $e9Spec = @()
+    for ($i = 0; $i -lt 15; $i++) { $center = $script:FakeCenters[$i] + '센터'; if ($i -lt 5) { $center = '큰센터' }; $e9Spec += @{ course = '과정생'; center = $center } }
+    for ($i = 0; $i -lt 6; $i++) { $e9Spec += @{ course = '희망반'; center = ($script:FakeCenters[$i + 3] + '센터') } }
+    for ($i = 0; $i -lt 4; $i++) { $e9Spec += @{ course = '행복반'; center = ($script:FakeCenters[$i + 7] + '센터') } }
+    $e9Leaders = Join-Path $inputs 'e9_조장.csv'
+    Write-FakeCsv $e9Leaders (New-FakeLeaders $e9Spec 2300) $script:FakeLeaderColumns
+    $w13e = New-Work 'large-e9'
+    foreach ($withLeaders in @($true, $false)) {
+        $e9Round = '조장없음'
+        $e9Options = @('-Roster', $e9Roster, '-EventDate', '2027-03-06', '-Groups', '과정생=15,희망반=6,행복반=4')
+        if ($withLeaders) { $e9Round = '조장있음'; $e9Options += @('-Leaders', $e9Leaders) }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $e9Draft = Invoke-Tool $w13e 'Draft' 0 (@('-Round', $e9Round) + $e9Options)
+        $watch.Stop()
+        $script:timings[('e9 ' + $e9Round + ' Draft 초')] = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+        Assert-True ($watch.Elapsed.TotalSeconds -lt 60) "e9($e9Round) 초안이 60초를 넘었습니다: $($watch.Elapsed.TotalSeconds)"
+        Assert-True (@($e9Draft.violations | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) "e9($e9Round) 에서 「프로그램이 못 찾음」이 나옴"
+        $script:timings[('e9 ' + $e9Round + ' 줄(피할 수 없음·맞섬)')] = ('{0}·{1}' -f @($e9Draft.violations | Where-Object { $_.kind -ceq 'unavoidable' }).Count, @($e9Draft.violations | Where-Object { $_.kind -ceq 'tradeoff' }).Count)
+    }
+    Pass ('13 200명 성능: {0}초, e9(큰 센터) 조장 있음 {1}초·없음 {2}초' -f $script:timings['200명 Draft 초'], $script:timings['e9 조장있음 Draft 초'], $script:timings['e9 조장없음 Draft 초'])
+
+    # ---------- 14. 전수 불변식: 작은 사례의 모든 배정을 도구 자신의 계산으로 세어 분류를 확인 ----------
+    # 원칙: 「프로그램이 못 찾음」은 정말 더 나은 배정이 있을 때만, 「피할 수 없음」은 정말 피할 수 없을 때만.
+    function Get-LexLess([long[]]$A, [long[]]$B, [int]$Upto) {
+        for ($i = 0; $i -le $Upto; $i++) { if ($A[$i] -lt $B[$i]) { return $true }; if ($A[$i] -gt $B[$i]) { return $false } }
+        return $false
+    }
+    function Get-EnumRecord($S, [int[]]$AllGroups) {
+        $allKeys = [int[]](0..($S.K - 1))
+        $vec = Get-PartVector $S $AllGroups $allKeys
+        $keyCQ = New-Object 'object[]' $S.K
+        for ($k = 0; $k -lt $S.K; $k++) { $v = Get-PartVector $S $AllGroups @($k); $keyCQ[$k] = [long[]]@($v[0], $v[1]) }
+        $gState = New-Object int[] $S.G; $gDev = New-Object long[] $S.G; $aState = New-Object int[] $S.G; $aDev = New-Object long[] $S.G
+        for ($g = 0; $g -lt $S.G; $g++) {
+            $gState[$g] = $S.stG[$S.knG[$g]][$S.men[$g]]; $gDev[$g] = $S.dvG[$S.knG[$g]][$S.men[$g]]
+            $aState[$g] = $S.stA[$S.knA[$g]][$S.young[$g]]; $aDev[$g] = $S.dvA[$S.knA[$g]][$S.young[$g]]
+        }
+        return @{ vec = $vec; keyCQ = $keyCQ; gState = $gState; gDev = $gDev; aState = $aState; aDev = $aDev; assign = [int[]]$S.pg.Clone() }
+    }
+    function Get-AllAssignments([int]$PeopleCount, [int]$SlotCount) {
+        $list = New-Object System.Collections.Generic.List[object]
+        $total = [int][Math]::Pow($SlotCount, $PeopleCount)
+        $digits = New-Object int[] $PeopleCount
+        $sizes = New-Object int[] $SlotCount
+        for ($code = 0; $code -lt $total; $code++) {
+            $rest = $code
+            for ($slot = 0; $slot -lt $SlotCount; $slot++) { $sizes[$slot] = 0 }
+            for ($i = 0; $i -lt $PeopleCount; $i++) { $digits[$i] = $rest % $SlotCount; $rest = [int][Math]::Floor($rest / $SlotCount); $sizes[$digits[$i]]++ }
+            $max = 0; $min = $PeopleCount
+            foreach ($size in $sizes) { if ($size -gt $max) { $max = $size }; if ($size -lt $min) { $min = $size } }
+            if ($max - $min -le 1) { $list.Add([int[]]$digits.Clone()) }
+        }
+        return , $list
+    }
+    function Invoke-InvariantCase([string]$Label, $People, $LeaderRows, [int]$GroupCount) {
+        $work = New-Work ('inv-' + $Label)
+        $roster = Join-Path $inputs ('불변식_' + $Label + '.csv')
+        Write-FakeCsv $roster $People @('이름', '성별', '생년월일', '과정', '센터', '따로둘묶음')
+        $paths = @{ roster = $roster }
+        if ($LeaderRows -and $LeaderRows.Count -gt 0) {
+            $leaderPath = Join-Path $inputs ('불변식_' + $Label + '_조장.csv')
+            Write-FakeCsv $leaderPath $LeaderRows @('이름', '센터', '과정', '따로둘묶음', '조')
+            $paths['leaders'] = $leaderPath
+        }
+        $model = (Get-Inputs $work 'inv' $paths '2027-03-06').model
+        $decision = Get-GroupDecision $model ('과정생={0}' -f $GroupCount) 0
+        Set-GroupLayout $model $decision.groups
+        Invoke-Assignment $model
+        $programAssign = [int[]]$model.Assign.Clone()
+        $programCheck = Test-GroupCriteria $model
+        Assert-True (@($programCheck.rows | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) "불변식 ${Label}: 프로그램 배정에 「프로그램이 못 찾음」"
+        $n = $model.People.Count
+        $members = [int[]](0..($n - 1))
+        $allGroups = [int[]](0..($GroupCount - 1))
+        $localOfNo = @{}
+        for ($g = 0; $g -lt $model.Groups.Count; $g++) { $localOfNo[[int]$model.Groups[$g].No] = $g }
+        $placed = New-Object int[] $n
+        for ($p = 0; $p -lt $n; $p++) { $placed[$p] = $localOfNo[$programAssign[$p]] }
+        $S = New-CourseState $model 0 $members $placed
+        $measure = Get-CourseMeasure $S
+        $programRecord = Get-EnumRecord $S $allGroups
+        $assignments = Get-AllAssignments $n $GroupCount
+        $records = New-Object System.Collections.Generic.List[object]
+        foreach ($target in $assignments) {
+            for ($i = 0; $i -lt $n; $i++) { if ($S.pg[$i] -ne $target[$i]) { Move-StatePerson $S $i $target[$i] } }
+            $records.Add((Get-EnumRecord $S $allGroups))
+        }
+        # (가) 묶음마다 최소(조장 조 고정): Get-OverlapMinimum 의 값 = 전수로 찾은 최소
+        for ($k = 0; $k -lt $S.K; $k++) {
+            $best = $null
+            foreach ($r in $records) { if ($null -eq $best -or (Get-LexLess $r.keyCQ[$k] $best 1)) { $best = $r.keyCQ[$k] } }
+            Assert-True ($best[0] -eq $measure.minC[$k] -and $best[1] -eq $measure.minQ[$k]) ("불변식 ${Label}: 묶음 {0} 최소 계산 {1},{2} ≠ 전수 {3},{4}" -f $k, $measure.minC[$k], $measure.minQ[$k], $best[0], $best[1])
+        }
+        # (나) 조장 자리까지 바꿔 본 전체 (겹침, 몰림) 최소 = 프로그램 값
+        $courseLeaders = @(); for ($l = 0; $l -lt $model.Leaders.Count; $l++) { if ($model.LeaderGroup[$l] -gt 0) { $courseLeaders += $l } }
+        $bestTotal = $null
+        $leaderNos = @($courseLeaders | ForEach-Object { $model.LeaderGroup[$_] })
+        $perms = New-Object System.Collections.Generic.List[object]
+        if ($courseLeaders.Count -eq 0) { $perms.Add(@()) }
+        else {
+            # 조장 수만큼 서로 다른 조를 고르는 모든 경우
+            $pick = { param($left, $used, $acc) if ($left -eq 0) { $perms.Add([int[]]$acc); return }; for ($g = 0; $g -lt $GroupCount; $g++) { if ($used -notcontains $g) { & $pick ($left - 1) ($used + @($g)) ($acc + @($g)) } } }
+            & $pick $courseLeaders.Count @() @()
+        }
+        $savedLeaders = [int[]]$model.LeaderGroup.Clone()
+        foreach ($perm in $perms) {
+            for ($t = 0; $t -lt $courseLeaders.Count; $t++) { $model.LeaderGroup[$courseLeaders[$t]] = [int]$model.Groups[$perm[$t]].No }
+            $SP = New-CourseState $model 0 $members $placed
+            foreach ($target in $assignments) {
+                for ($i = 0; $i -lt $n; $i++) { if ($SP.pg[$i] -ne $target[$i]) { Move-StatePerson $SP $i $target[$i] } }
+                $v = Get-PartVector $SP $allGroups ([int[]](0..($SP.K - 1)))
+                if ($null -eq $bestTotal -or (Get-LexLess $v $bestTotal 1)) { $bestTotal = [long[]]@($v[0], $v[1]) }
+            }
+        }
+        $model.LeaderGroup = $savedLeaders
+        Assert-True ($programRecord.vec[0] -eq $bestTotal[0] -and $programRecord.vec[1] -eq $bestTotal[1]) ("불변식 ${Label}: 프로그램 겹침·몰림 {0},{1} > 전수 최소 {2},{3}" -f $programRecord.vec[0], $programRecord.vec[1], $bestTotal[0], $bestTotal[1])
+        # (다) 프로그램 배정과 고르게 뽑은 배정마다 도구 검사의 줄을 전수 결과와 대조
+        $samples = New-Object System.Collections.Generic.List[object]
+        $samples.Add($programRecord)
+        $step = [Math]::Max(1, [int][Math]::Floor($records.Count / 40))
+        for ($i = 0; $i -lt $records.Count; $i += $step) { $samples.Add($records[$i]) }
+        $counts = @{ rows = 0; unavoidable = 0; not_found = 0; tradeoff = 0 }
+        foreach ($sample in $samples) {
+            for ($p = 0; $p -lt $n; $p++) { $model.Assign[$p] = [int]$model.Groups[$sample.assign[$p]].No }
+            $check = Test-GroupCriteria $model
+            foreach ($row in $check.rows) {
+                $counts.rows++
+                if ($counts.ContainsKey([string]$row.kind)) { $counts[[string]$row.kind]++ }
+                $parts = ([string]$row.signature).Split('|')
+                if (@('4', '5') -ccontains $parts[0] -and $parts.Count -ge 3 -and $parts[1] -ne 'unknown' -and $parts[1] -ne 'none' -and $parts[1] -ne 'spare') {
+                    $k = -1
+                    for ($j = 0; $j -lt $S.K; $j++) { if ($model.KeyInfo[$S.keyGlobal[$j]].key -ceq $parts[2]) { $k = $j } }
+                    Assert-True ($k -ge 0) "불변식 ${Label}: 줄의 묶음을 찾지 못함 $($row.signature)"
+                    $mine = $sample.keyCQ[$k]
+                    $better = @($records | Where-Object { Get-LexLess $_.keyCQ[$k] $mine 1 }).Count
+                    if ($row.kind -ceq 'unavoidable') { Assert-True ($better -eq 0) "불변식 ${Label}: 「피할 수 없음」인데 더 나은 배정 $better 개: $($row.group) $($row.what)" }
+                    if ($row.kind -ceq 'not_found') { Assert-True ($better -gt 0) "불변식 ${Label}: 「프로그램이 못 찾음」인데 더 나은 배정이 없음: $($row.group) $($row.what)" }
+                }
+                elseif (@('2', '3') -ccontains $parts[0] -and $parts.Count -ge 2 -and $parts[1] -ne 'unknown' -and $parts[1] -ne 'course') {
+                    $g = $localOfNo[[int]$parts[$parts.Count - 1]]
+                    $isGender = $parts[0] -ceq '3'
+                    if ($row.kind -ceq 'unavoidable') {
+                        $balanced = @($records | Where-Object { ($isGender -and $_.gState[$g] -eq 0) -or (-not $isGender -and $_.aState[$g] -eq 0) }).Count
+                        Assert-True ($balanced -eq 0) "불변식 ${Label}: 「피할 수 없음」인데 이 조를 대등하게 만드는 배정 $balanced 개: $($row.group) $($row.what)"
+                    }
+                    if ($row.kind -ceq 'not_found') {
+                        $upto = 3; if (-not $isGender) { $upto = 5 }
+                        $mineDev = $sample.gDev[$g]; if (-not $isGender) { $mineDev = $sample.aDev[$g] }
+                        $better = 0
+                        foreach ($r in $records) {
+                            $dev = $r.gDev[$g]; if (-not $isGender) { $dev = $r.aDev[$g] }
+                            if ($dev -lt $mineDev -and (Get-LexLess $r.vec $sample.vec $upto)) { $better++; break }
+                        }
+                        Assert-True ($better -gt 0) "불변식 ${Label}: 「프로그램이 못 찾음」인데 더 나은 배정이 없음: $($row.group) $($row.what)"
+                    }
+                }
+            }
+        }
+        $model.Assign = $programAssign
+        $script:timings[('불변식 ' + $Label)] = ('배정 {0}개 전수, 검사 {1}회, 줄 {2}(피할 수 없음 {3}·못 찾음 {4}·맞섬 {5})' -f $records.Count, $samples.Count, $counts.rows, $counts.unavoidable, $counts.not_found, $counts.tradeoff)
+    }
+    function New-InvPerson([int]$Index, [string]$Gender, [int]$Year, [string]$Center, [string]$Apart = '') {
+        return [ordered]@{ '이름' = (Get-FakeName $Index); '성별' = $Gender; '생년월일' = ('{0}-05-05' -f $Year); '과정' = '과정생'; '센터' = $Center; '따로둘묶음' = $Apart }
+    }
+    function New-InvLeader([int]$Index, [string]$Center, [string]$Apart = '') {
+        return [ordered]@{ '이름' = (Get-FakeName $Index); '센터' = $Center; '과정' = '과정생'; '따로둘묶음' = $Apart; '조' = '' }
+    }
+    $invWatch = [Diagnostics.Stopwatch]::StartNew()
+    # A. b108: 2개 조 8명, 가람 4·나래 4, 조장 가람·나래
+    $caseA = @(); for ($i = 0; $i -lt 8; $i++) { $caseA += (New-InvPerson (1000 + $i) @('남', '여')[$i % 2] (1950 + $i * 5) @('가람센터', '나래센터')[[int][Math]::Floor($i / 4)]) }
+    Invoke-InvariantCase 'A_b108' $caseA @((New-InvLeader 1090 '가람센터'), (New-InvLeader 1091 '나래센터')) 2
+    # B. b101: 3개 조 9명, 나래 3명, 조장 나래·다온·라온
+    $caseB = @(); $bCenters = @('나래센터', '나래센터', '나래센터', '가람센터', '가람센터', '마루센터', '바른센터', '사랑센터', '아라센터')
+    for ($i = 0; $i -lt 9; $i++) { $caseB += (New-InvPerson (1100 + $i) @('남', '여')[$i % 2] (1950 + $i * 4) $bCenters[$i]) }
+    Invoke-InvariantCase 'B_b101' $caseB @((New-InvLeader 1190 '나래센터'), (New-InvLeader 1191 '다온센터'), (New-InvLeader 1192 '라온센터')) 3
+    # C. 조장 없음, 비둘기집(가람 5명/3개 조)과 기운 남녀(남 2·여 7)
+    $caseC = @(); $cCenters = @('가람센터', '가람센터', '가람센터', '가람센터', '가람센터', '나래센터', '나래센터', '다온센터', '라온센터')
+    for ($i = 0; $i -lt 9; $i++) { $sex = '여'; if ($i -eq 1 -or $i -eq 6) { $sex = '남' }; $caseC += (New-InvPerson (1200 + $i) $sex (1950 + $i * 4) $cCenters[$i]) }
+    Invoke-InvariantCase 'C_pigeon' $caseC @() 3
+    # D. 따로 둘 묶음과 조장이 든 묶음: 2개 조 8명
+    $caseD = @()
+    $dSpec = @(@('가람센터', '가족1'), @('나래센터', '가족1'), @('다온센터', '가족2'), @('라온센터', ''), @('마루센터', '가족2'), @('바른센터', ''), @('가람센터', ''), @('사랑센터', ''))
+    for ($i = 0; $i -lt 8; $i++) { $caseD += (New-InvPerson (1300 + $i) @('남', '여')[$i % 2] (1950 + $i * 5) $dSpec[$i][0] $dSpec[$i][1]) }
+    Invoke-InvariantCase 'D_apart' $caseD @((New-InvLeader 1390 '아라센터' '가족2'), (New-InvLeader 1391 '자람센터')) 2
+    # E. 남녀와 센터가 맞섬: 가람 남 3·여 1, 나래 여 3·남 1, 조장 가람·나래
+    $caseE = @(); $eSpec = @(@('가람센터', '남'), @('가람센터', '남'), @('가람센터', '남'), @('가람센터', '여'), @('나래센터', '여'), @('나래센터', '여'), @('나래센터', '여'), @('나래센터', '남'))
+    for ($i = 0; $i -lt 8; $i++) { $caseE += (New-InvPerson (1400 + $i) $eSpec[$i][1] (1950 + (($i * 7) % 8) * 5) $eSpec[$i][0]) }
+    Invoke-InvariantCase 'E_conflict' $caseE @((New-InvLeader 1490 '가람센터'), (New-InvLeader 1491 '나래센터')) 2
+    # F. 2개 조 10명, 연령이 기움
+    $caseF = @(); $fCenters = @('가람센터', '가람센터', '가람센터', '나래센터', '나래센터', '다온센터', '라온센터', '마루센터', '바른센터', '사랑센터')
+    for ($i = 0; $i -lt 10; $i++) { $caseF += (New-InvPerson (1500 + $i) @('남', '여', '여')[$i % 3] @(1950, 1952, 1990, 1954, 1956, 1958, 1960, 1991, 1962, 1964)[$i] $fCenters[$i]) }
+    Invoke-InvariantCase 'F_ten' $caseF @((New-InvLeader 1590 '가람센터'), (New-InvLeader 1591 '아라센터')) 2
+    # G. 3개 조 8명(3·3·2), 가람 3·나래 2, 조장 가람 하나
+    $caseG = @(); $gCenters = @('가람센터', '가람센터', '가람센터', '나래센터', '나래센터', '다온센터', '라온센터', '마루센터')
+    for ($i = 0; $i -lt 8; $i++) { $caseG += (New-InvPerson (1600 + $i) @('남', '여')[$i % 2] (1950 + $i * 5) $gCenters[$i]) }
+    Invoke-InvariantCase 'G_caps' $caseG @((New-InvLeader 1690 '가람센터')) 3
+    $invWatch.Stop()
+    $script:timings['불변식 전체 초'] = [Math]::Round($invWatch.Elapsed.TotalSeconds, 1)
+    Pass '14 전수 불변식(A b108·B b101·C 비둘기집·D 따로 둘 묶음·E 남녀와 센터 맞섬·F 10명·G 조 인원 한도): 최소 계산 = 전수 최소, 프로그램 = 전수 최소, 「피할 수 없음」은 더 나은 배정 없음, 「프로그램이 못 찾음」은 더 나은 배정 있음'
 
     # ---------- 10. 개인정보: 출력과 결과 폴더 전체 ----------
     $texts = New-Object System.Collections.Generic.List[string]
     foreach ($text in $script:allOutput) { $texts.Add($text) }
-    foreach ($work in @($w1, $w2, $w3, $w6, $w7, $w9, $w9b, $w13)) {
+    $allWorks = @(Get-ChildItem -LiteralPath $base -Directory | Where-Object { $_.Name -cne '받은자료' } | ForEach-Object { $_.FullName })
+    foreach ($work in $allWorks) {
         foreach ($folder in @('결과', '.상태')) {
             $dir = Join-Path $work $folder
             if (-not (Test-Path -LiteralPath $dir)) { continue }
@@ -582,11 +947,11 @@ try {
         }
     }
     $birthStrings = New-Object System.Collections.Generic.List[string]
-    foreach ($group in @('normalPeople', 'hardPeople', 'largePeople', 'unevenPeople')) { foreach ($person in (Get-Variable -Name $group -ValueOnly)) { $birthStrings.Add($person['생년월일']) } }
+    foreach ($group in @('normalPeople', 'hardPeople', 'largePeople', 'unevenPeople', 'e9People', 'e8People')) { foreach ($person in (Get-Variable -Name $group -ValueOnly)) { $birthStrings.Add($person['생년월일']) } }
     foreach ($item in $edgeData) { if ($item[2] -match '\d{4}-\d{2}-\d{2}|\d{6,8}|\d{4}\.\d') { $birthStrings.Add($item[2]) } }
     $hits = 0
     foreach ($text in $texts) {
-        foreach ($marker in @('PHONE-MARKER', 'ADDR-MARKER', 'COUNSEL-MARKER', '연습 메모')) { if ($text.Contains($marker)) { $hits++ } }
+        foreach ($marker in @('PHONE-MARKER', 'ADDR-MARKER', 'COUNSEL-MARKER', '연습 메모', 'PHN', 'ADDRMARK', 'COUNSELMARK', 'MAILMARK')) { if ($text.Contains($marker)) { $hits++ } }
         foreach ($birth in $birthStrings) { if ($text.Contains($birth)) { $hits++ } }
         if ($text -match '"(?:birth|age|birth_year|ages?|age_value|생년월일값)"\s*:') { $hits++ }
     }

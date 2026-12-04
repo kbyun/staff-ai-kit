@@ -56,7 +56,9 @@ $ErrorActionPreference = 'Stop'
 
 $script:CodeText = @{
     invalid_arguments = '명령에 필요한 값이 빠졌거나 모양이 맞지 않습니다.'
-    unsafe_path = '업무 폴더나 파일 경로를 쓸 수 없습니다(바로가기, 네트워크 경로, 상대 경로 등).'
+    unsafe_path = '업무 폴더나 파일 경로를 쓸 수 없습니다(바로가기·링크, 네트워크 경로(\\로 시작), 상대 경로 등). C:\처럼 드라이브 문자로 시작하는 전체 경로를 써 주세요(연결된 네트워크 드라이브 Z:\ 같은 경로는 됩니다).'
+    file_not_local = '파일이 이 PC에 내려받아져 있지 않습니다(OneDrive 「필요할 때 다운로드」 등). OneDrive 에서 파일을 열어 내려받은 뒤(또는 「항상 이 디바이스에 유지」를 고른 뒤) 다시 해 주세요.'
+    sensitive_column = '지정한 칸이 연락처·주소·메일·상담·메모 같은 칸이거나, 값이 전화번호·날짜·메일 주소처럼 보여 읽지 않았습니다. 이름·성별·과정·센터 칸을 다시 알려 주세요.'
     missing_path = '파일이나 폴더를 찾지 못했습니다.'
     file_busy_or_unreadable = '파일이 다른 프로그램에서 쓰는 중이거나 열 수 없습니다. 엑셀에서 닫고 다시 해 주세요.'
     file_too_large = '파일이 너무 큽니다(50MB 넘음).'
@@ -233,11 +235,32 @@ function Get-SafeItem([string]$Path, [bool]$IsFolder, [bool]$Optional = $false) 
         if ($Optional) { return $null }
         Stop-Group 'missing_path'
     }
-    $unsafe = [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline -bor [IO.FileAttributes]::Device
-    if ($item.PSProvider.Name -ne 'FileSystem' -or $item.PSIsContainer -ne $IsFolder -or ($item.Attributes -band $unsafe)) {
-        Stop-Group 'unsafe_path'
-    }
+    if ($item.PSProvider.Name -ne 'FileSystem' -or $item.PSIsContainer -ne $IsFolder) { Stop-Group 'unsafe_path' }
+    # 심볼릭 링크·정션은 다른 곳을 가리킬 수 있어 막습니다. OneDrive 같은 클라우드 파일은 ReparsePoint 속성이 있어도
+    # 이 PC에 내려받아져 있으면 씁니다. 내려받아지지 않은 파일(Offline, RecallOnOpen 0x40000, RecallOnDataAccess 0x400000)은
+    # 열 때 내려받기가 일어나므로 읽지 않고 따로 알립니다.
+    $link = [string]$item.LinkType
+    if ($link -ceq 'SymbolicLink' -or $link -ceq 'Junction') { Stop-Group 'unsafe_path' }
+    $flags = [long]$item.Attributes
+    if ($flags -band [long][IO.FileAttributes]::Device) { Stop-Group 'unsafe_path' }
+    if (($flags -band [long][IO.FileAttributes]::ReparsePoint) -and -not $link -and $env:OS -ne 'Windows_NT') { Stop-Group 'unsafe_path' }
+    if ($flags -band ([long][IO.FileAttributes]::Offline -bor 0x40000L -bor 0x400000L)) { Stop-Group 'file_not_local' }
     return $item
+}
+
+# 명단·조장 목록 경로: 상대 경로, 네트워크 경로(\\ 나 // 로 시작), . 과 .. 이 든 경로는 막습니다.
+# Windows 에서는 드라이브 문자로 시작해야 합니다(연결된 네트워크 드라이브 문자도 허용, 해시 전후 비교는 그대로).
+function Assert-InputPath([string]$Path) {
+    if (-not $Path -or -not [IO.Path]::IsPathRooted($Path) -or $Path -match '\A[\\/]{2}|(?:^|[/\\])\.{1,2}(?:[/\\]|$)') { Stop-Group 'unsafe_path' }
+    if ($env:OS -eq 'Windows_NT' -and $Path -notmatch '\A[A-Za-z]:[\\/]') { Stop-Group 'unsafe_path' }
+    $full = [IO.Path]::GetFullPath($Path)
+    $null = Get-SafeItem $full $false
+    $parent = [IO.Path]::GetDirectoryName($full)
+    while ($parent) {
+        $null = Get-SafeItem $parent $true
+        $parent = [IO.Path]::GetDirectoryName($parent)
+    }
+    return $full
 }
 
 function Get-LocalWorkRoot([string]$Path) {
@@ -509,9 +532,10 @@ function Get-AgeInfo($Record, [datetime]$Event) {
         if ($text -match '\A(\d{1,3})\s*(?:세|살)?\z') { $age = [int]$Matches[1] }
         else { return @{ age = -1; problem = '해석할 수 없음' } }
     }
-    elseif ($kind -eq 'birth_year') {
-        if ($text -match '\A(\d{4})\s*년?\z') { $year = [int]$Matches[1] }
-        else { return @{ age = -1; problem = '해석할 수 없음' } }
+    elseif ($kind -eq 'birth_year' -and $text -match '\A(\d{4})\s*년?\z') { $year = [int]$Matches[1] }
+    elseif ($kind -eq 'birth_year' -and $text -notmatch '\A\d{4}\s*[-./년]|\A\d{2}\s*[-./]\s*\d{1,2}\s*[-./]|\A\d{5,8}(?:\.\d+)?\z') {
+        # 출생연도 칸의 두 자리 숫자 같은 값은 나이와 헷갈리므로 읽지 않습니다. 날짜 전체가 있으면 아래 생년월일 규칙으로 읽습니다.
+        return @{ age = -1; problem = '해석할 수 없음' }
     }
     elseif ($text -match '\A(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?\z') {
         $year = [int]$Matches[1]; $month = [int]$Matches[2]; $day = [int]$Matches[3]
@@ -576,15 +600,54 @@ function ConvertFrom-ColumnSpec([string]$Spec) {
 }
 
 function Test-SensitiveHeader([string]$Key) {
-    return ($Key -match '연락처|전화|휴대|핸드폰|주소|메일|상담|메모|비고|설문|주민|계좌|사진|직업|건강|질환|병|약')
+    # $Key 는 ConvertTo-HeaderKey 로 다듬은 값(공백 없음, 소문자)입니다.
+    return ($Key -match '연락처|전화|휴대|핸드폰|폰번호|주소|메일|상담|메모|비고|설문|주민|계좌|사진|직업|건강|질환|병|약|특이|사항|phone|tel|mobile|cell|addr|mail|memo|note|comment|remark|survey|account|bank|ssn')
+}
+
+function Test-BirthHeader([string]$Key) {
+    return ($Key -match '생년|생일|출생|나이|연령|태어난|birth|dob|born|^age')
+}
+
+# 셀 값처럼 보이는 글자(전화번호, 메일, 날짜, 긴 숫자, 주소)인지 봅니다. 머리글로 잘못 잡힌 데이터 줄을 가릴 때 씁니다.
+function Test-ValueLike([string]$Text) {
+    if (-not $Text) { return $false }
+    $t = $Text.Trim()
+    if ($t -match '@.*\.') { return $true }
+    if ($t -match '\A\d{2,4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}') { return $true }
+    if ($t -match '\A\d{5,}(?:\.\d+)?\z') { return $true }
+    if (($t -replace '\D', '').Length -ge 8) { return $true }
+    if ($t -match '\d' -and $t -match '(?:로|길|동|번지|읍|면|리)\s*\d') { return $true }
+    if ($t.Length -gt 30) { return $true }
+    return $false
+}
+
+function Get-SafeTitle([string]$Text) {
+    $title = Get-CleanText $Text 40
+    if (Test-ValueLike $title) { return '(값처럼 보여 가림)' }
+    return $title
 }
 
 function Get-HeaderList($Row) {
     $list = New-Object System.Collections.Generic.List[object]
-    foreach ($col in @($Row.Cells.Keys | Sort-Object)) {
-        $list.Add([ordered]@{ column = (Get-ColumnLetter $col); title = (Get-CleanText ([string]$Row.Cells[$col]) 40) })
+    $cols = [int[]]@($Row.Cells.Keys)
+    [Array]::Sort($cols)
+    foreach ($col in $cols) {
+        $list.Add([ordered]@{ column = (Get-ColumnLetter $col); title = (Get-SafeTitle ([string]$Row.Cells[$col])) })
     }
     return , $list.ToArray()
+}
+
+# 머리글 줄을 못 찾았을 때: 셀 값은 하나도 내보내지 않고 열 문자와 칸 수만 돌려줍니다.
+function Get-ColumnOutline($Block) {
+    $max = -1
+    $limit = [Math]::Min(15, $Block.Rows.Count)
+    for ($i = 0; $i -lt $limit; $i++) {
+        foreach ($col in $Block.Rows[$i].Cells.Keys) { if ([int]$col -gt $max) { $max = [int]$col } }
+    }
+    $letters = New-Object System.Collections.Generic.List[string]
+    for ($c = 0; $c -le [Math]::Min($max, 51); $c++) { $letters.Add((Get-ColumnLetter $c)) }
+    return [ordered]@{ header_found = $false; column_count = ($max + 1); columns = $letters.ToArray()
+        note = '머리글로 보이는 줄을 찾지 못했습니다. 셀 값은 보여 주지 않습니다. 어느 열이 이름인지(필요하면 성별·생년월일·과정·센터도) 열 문자로 알려 주세요.' }
 }
 
 function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]$Role, $Config, [string[]]$Fields) {
@@ -598,58 +661,88 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     foreach ($field in $Fields) {
         $candidates[$field] = @($Config.columns[$field] | ForEach-Object { ConvertTo-HeaderKey $_ })
     }
-    $overrideTitles = @{}
-    foreach ($field in $overrides.Keys) {
-        if ($overrides[$field] -notmatch '\A[A-Za-z]{1,3}\z') { $overrideTitles[(ConvertTo-HeaderKey $overrides[$field])] = $field }
-    }
-    $namePattern = '^(이름|성명|성함|참가자|참가자명|참가자이름|신청자|신청자명|조장|조장명|조장이름)(\(.*\))?$'
-    $headerAt = -1
-    $limit = [Math]::Min(15, $block.Rows.Count)
-    for ($i = 0; $i -lt $limit -and $headerAt -lt 0; $i++) {
-        foreach ($value in $block.Rows[$i].Cells.Values) {
-            $key = ConvertTo-HeaderKey ([string]$value)
-            if (($overrideTitles.ContainsKey($key) -and $overrideTitles[$key] -eq 'name') -or
-                (-not $overrides.Contains('name') -and ($candidates['name'] -ccontains $key -or $key -match $namePattern))) {
-                $headerAt = $i
-                break
-            }
-        }
-    }
-    if ($headerAt -lt 0 -and $overrides.Contains('name')) {
-        for ($i = 0; $i -lt $limit -and $headerAt -lt 0; $i++) {
-            foreach ($value in $block.Rows[$i].Cells.Values) {
-                $key = ConvertTo-HeaderKey ([string]$value)
-                if ($overrideTitles.ContainsKey($key)) { $headerAt = $i; break }
-                foreach ($field in $Fields) { if ($candidates[$field] -ccontains $key) { $headerAt = $i; break } }
-                if ($headerAt -ge 0) { break }
-            }
-        }
-        if ($headerAt -lt 0) { $headerAt = 0 }
-    }
-    if ($headerAt -lt 0) {
-        $first = $null
-        if ($block.Rows.Count -gt 0) { $first = Get-HeaderList $block.Rows[0] }
-        Stop-Group 'needs_column' @{ role = $Role; field = '이름'; first_row = $first }
-    }
-    $header = $block.Rows[$headerAt]
-    $map = [ordered]@{}
-    $used = @{}
-    $headerCols = @($header.Cells.Keys | Sort-Object)
+    # 직원이 지정한 칸: A, B, AB 처럼 열 문자 모양이면 열 문자로 먼저 봅니다. 아니면 머리글 이름이 똑같은 칸만 찾습니다.
+    $letterOf = [ordered]@{}
+    $titleOf = [ordered]@{}
     foreach ($field in $overrides.Keys) {
         if ($Fields -cnotcontains $field) { Stop-Group 'invalid_arguments' }
         $wanted = $overrides[$field]
-        $wantedKey = ConvertTo-HeaderKey $wanted
-        $col = -1
-        foreach ($k in $headerCols) { if ((ConvertTo-HeaderKey ([string]$header.Cells[$k])) -ceq $wantedKey) { $col = $k; break } }
-        if ($col -lt 0) {
-            foreach ($k in $headerCols) {
-                $title = ConvertTo-HeaderKey ([string]$header.Cells[$k])
-                if ($title.Length -le 30 -and $title.Contains($wantedKey)) { $col = $k; break }
+        if ($wanted -cmatch '\A[A-Za-z]{1,3}\z') { $letterOf[$field] = Get-ColumnIndex $wanted }
+        else { $titleOf[$field] = ConvertTo-HeaderKey $wanted }
+    }
+    $namePattern = '^(이름|성명|성함|참가자|참가자명|참가자이름|신청자|신청자명|조장|조장명|조장이름)(\(.*\))?$'
+    $limit = [Math]::Min(15, $block.Rows.Count)
+    $headerAt = -1
+    # 1) 이름 칸이 있는 줄
+    for ($i = 0; $i -lt $limit -and $headerAt -lt 0; $i++) {
+        foreach ($value in $block.Rows[$i].Cells.Values) {
+            $key = ConvertTo-HeaderKey ([string]$value)
+            if (-not $key) { continue }
+            if ($titleOf.Contains('name')) { if ($key -ceq $titleOf['name']) { $headerAt = $i; break } }
+            elseif (-not $letterOf.Contains('name') -and ($candidates['name'] -ccontains $key -or $key -match $namePattern)) { $headerAt = $i; break }
+        }
+    }
+    # 2) 이름 칸을 직원이 열 문자로 정했으면: 지정한 머리글 이름이나 아는 칸 이름이 하나라도 있는 줄
+    #    이름 칸을 지정하지 않았으면: 아는 칸 이름이 둘 이상 있는 줄(데이터 줄을 머리글로 잡지 않게)
+    $headerless = $false
+    if ($headerAt -lt 0) {
+        $need = 2
+        if ($letterOf.Contains('name')) { $need = 1 }
+        for ($i = 0; $i -lt $limit -and $headerAt -lt 0; $i++) {
+            $hits = 0
+            foreach ($value in $block.Rows[$i].Cells.Values) {
+                $key = ConvertTo-HeaderKey ([string]$value)
+                if (-not $key) { continue }
+                $known = $false
+                foreach ($field in $titleOf.Keys) { if ($titleOf[$field] -ceq $key) { $known = $true } }
+                foreach ($field in $Fields) { if ($candidates[$field] -ccontains $key) { $known = $true } }
+                if ($known) { $hits++ }
+            }
+            if ($hits -ge $need) { $headerAt = $i }
+        }
+        if ($headerAt -lt 0) {
+            if ($letterOf.Contains('name') -and $titleOf.Count -eq 0) { $headerless = $true }
+            else {
+                $outline = Get-ColumnOutline $block
+                $outline['role'] = $Role
+                $outline['field'] = '이름'
+                Stop-Group 'needs_column' $outline
             }
         }
-        if ($col -lt 0 -and $wanted -match '\A[A-Za-z]{1,3}\z') { $col = Get-ColumnIndex $wanted }
+    }
+    $header = $null
+    $headerCols = @()
+    $dataStart = 0
+    if (-not $headerless) {
+        $header = $block.Rows[$headerAt]
+        $cols = [int[]]@($header.Cells.Keys)
+        [Array]::Sort($cols)
+        $headerCols = $cols
+        $dataStart = $headerAt + 1
+    }
+    $map = [ordered]@{}
+    $used = @{}
+    foreach ($field in $overrides.Keys) {
+        $col = -1
+        if ($letterOf.Contains($field)) { $col = $letterOf[$field] }
+        else {
+            foreach ($k in $headerCols) { if ((ConvertTo-HeaderKey ([string]$header.Cells[$k])) -ceq $titleOf[$field]) { $col = $k; break } }
+        }
         if ($col -lt 0) {
-            Stop-Group 'needs_column' @{ role = $Role; field = $script:FieldLabel[$field]; headers = (Get-HeaderList $header); header_row = $header.Number }
+            Stop-Group 'needs_column' @{ role = $Role; field = $script:FieldLabel[$field]; header_found = $true; headers = (Get-HeaderList $header); header_row = $header.Number }
+        }
+        if ($used.ContainsKey($col)) { Stop-Group 'invalid_arguments' }
+        # 지정한 칸이라도 연락처·주소·메일·상담·메모 같은 칸이면 값을 읽지 않고 멈춥니다.
+        # 생년월일·나이 칸은 생년월일·출생연도·나이로 지정할 때만 씁니다.
+        if ($header) {
+            $title = ConvertTo-HeaderKey ([string]$header.Cells[$col])
+            $isBirthField = @('birth', 'birth_year', 'age') -ccontains $field
+            if ((Test-SensitiveHeader $title) -and -not ($isBirthField -and (Test-BirthHeader $title))) {
+                Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $col) }
+            }
+            if (-not $isBirthField -and (Test-BirthHeader $title)) {
+                Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $col) }
+            }
         }
         $map[$field] = $col
         $used[$col] = $true
@@ -666,7 +759,8 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
                     $hit = $candidates[$field] -ccontains $title
                     if (-not $hit -and $field -eq 'name' -and $title -match $namePattern) { $hit = $true }
                 }
-                elseif (-not (Test-SensitiveHeader $title) -and $title.Length -le 20) {
+                elseif (-not (Test-SensitiveHeader $title) -and $title.Length -le 20 -and
+                    (@('birth', 'birth_year', 'age') -ccontains $field -or -not (Test-BirthHeader $title))) {
                     foreach ($candidate in $candidates[$field]) {
                         if ($candidate.Length -ge 2 -and $title.Contains($candidate)) { $hit = $true; break }
                     }
@@ -676,22 +770,38 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
         }
     }
     if (-not $map.Contains('name')) {
-        Stop-Group 'needs_column' @{ role = $Role; field = '이름'; headers = (Get-HeaderList $header); header_row = $header.Number }
+        Stop-Group 'needs_column' @{ role = $Role; field = '이름'; header_found = $true; headers = (Get-HeaderList $header); header_row = $header.Number }
     }
     $records = New-Object System.Collections.Generic.List[object]
-    for ($r = $headerAt + 1; $r -lt $block.Rows.Count; $r++) {
+    for ($r = $dataStart; $r -lt $block.Rows.Count; $r++) {
         $row = $block.Rows[$r]
         $record = [ordered]@{ row = $row.Number }
         foreach ($field in $map.Keys) { $record[$field] = [string]$row.Cells[$map[$field]] }
         $records.Add($record)
     }
+    # 이름·성별·과정·센터·따로 둘 묶음은 결과와 AI 출력에 나갑니다. 값이 전화번호·메일·날짜·주소처럼 보이면 칸을 잘못 고른 것으로 보고 멈춥니다.
+    foreach ($field in @('name', 'gender', 'course', 'center', 'apart')) {
+        if (-not $map.Contains($field)) { continue }
+        $filled = 0
+        $odd = 0
+        foreach ($record in $records) {
+            $value = [string]$record[$field]
+            if (-not $value.Trim()) { continue }
+            $filled++
+            if (Test-ValueLike $value) { $odd++ }
+        }
+        if ($odd -ge 2 -and $odd * 10 -ge $filled * 3) {
+            Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $map[$field]) }
+        }
+    }
     $unread = 0
     foreach ($k in $headerCols) { if (-not $used.ContainsKey($k)) { $unread++ } }
+    if ($headerless) { $unread = [Math]::Max(0, (Get-ColumnOutline $block).column_count - $used.Count) }
     $columnsUsed = [ordered]@{}
     foreach ($field in $map.Keys) {
-        $columnsUsed[$script:FieldLabel[$field]] = [ordered]@{
-            column = (Get-ColumnLetter $map[$field]); title = (Get-CleanText ([string]$header.Cells[$map[$field]]) 40)
-        }
+        $title = ''
+        if ($header) { $title = Get-SafeTitle ([string]$header.Cells[$map[$field]]) }
+        $columnsUsed[$script:FieldLabel[$field]] = [ordered]@{ column = (Get-ColumnLetter $map[$field]); title = $title }
     }
     $sheetLabel = ''
     if ($block.Label -ne 'CSV') { $sheetLabel = Get-CleanText $block.Label 60 }
@@ -699,8 +809,10 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     $blocks = $null
     $block = $null
     $header = $null
+    $headerRow = $headerAt + 1
+    if ($headerless) { $headerRow = 0 }
     return @{
-        records = $records; header_row = $headerAt + 1; header_row_number = $records.Count; columns = $columnsUsed
+        records = $records; header_row = $headerRow; columns = $columnsUsed
         mapped = @($map.Keys); unread_columns = $unread; stamp = $before; sheet = $sheetLabel; file = $File
     }
 }
@@ -733,13 +845,21 @@ function Get-KeyId($Model, [string]$Key, [string]$Label, [string]$Kind) {
     return $Model.KeyIds[$Key]
 }
 
+function Get-OrdinalSorted($Items) {
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($item in (Get-Items $Items)) { $list.Add([string]$item) }
+    $array = $list.ToArray()
+    [Array]::Sort($array, [StringComparer]::Ordinal)
+    return , $array
+}
+
 function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $ApartLines) {
     $model = @{
         Config = $Config; Courses = (New-Object System.Collections.Generic.List[string]); People = (New-Object System.Collections.Generic.List[object])
         Leaders = (New-Object System.Collections.Generic.List[object]); Unassigned = (New-Object System.Collections.Generic.List[object])
         NeedsCheck = (New-Object System.Collections.Generic.List[object]); Excluded = [ordered]@{}; ExcludedCount = 0
         KeyIds = @{}; KeyInfo = (New-Object System.Collections.Generic.List[object]); Groups = (New-Object System.Collections.Generic.List[object])
-        Assign = $null; LeaderGroup = $null; AgeRule = ''; TouchedGroups = @{}; Edits = (New-Object System.Collections.Generic.List[object])
+        Assign = $null; LeaderGroup = $null; AgeRule = ''; HasLeaderList = ($null -ne $LeaderTable)
     }
     $records = (Get-Items $RosterTable.records)
     $active = New-Object System.Collections.Generic.List[object]
@@ -768,9 +888,7 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
             $value = Get-CleanText $item.record['course'] 20
             if ($value -and -not $values.Contains($value)) { $values.Add($value) }
         }
-        $sorted = $values.ToArray()
-        [Array]::Sort($sorted, [StringComparer]::Ordinal)
-        foreach ($value in $sorted) { $model.Courses.Add($value) }
+        foreach ($value in (Get-OrdinalSorted $values)) { $model.Courses.Add($value) }
     }
     else { $model.Courses.Add('전체') }
     $courseNames = $model.Courses.ToArray()
@@ -786,7 +904,7 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
         if ($nameCount[$item.key] -gt 1) { $display = '{0}({1}행)' -f $item.name, $row }
         $person = @{
             Name = $item.name; Key = $item.key; Display = $display; Row = $row; Course = -1; Gender = 2; GenderText = '모름'
-            AgeGroup = 2; Age = -1; Center = -1; CenterText = ''; CenterKey = ''; Apart = @(); Canon = ''
+            AgeGroup = 2; Age = -1; Center = -1; CenterText = ''; CenterKey = ''; Apart = (New-Object System.Collections.Generic.List[int]); Canon = ''
         }
         # 과정
         if ($Config.courses.Count -gt 0 -or $RosterTable.mapped -ccontains 'course') {
@@ -839,15 +957,13 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
             if (-not ($RosterTable.mapped -ccontains 'center')) { $why = '센터 칸 없음' }
             $model.NeedsCheck.Add([ordered]@{ name = $display; row = $row; what = '센터 확인 필요'; reason = $why })
         }
-        $apart = New-Object System.Collections.Generic.List[int]
         if ($record.Contains('apart')) {
             $apartValue = Get-CleanText $record['apart'] 30
-            if ($apartValue) { $apart.Add((Get-KeyId $model ('a:' + (ConvertTo-HeaderKey $apartValue)) $apartValue 'apart')) }
+            if ($apartValue) { $person.Apart.Add((Get-KeyId $model ('a:' + (ConvertTo-HeaderKey $apartValue)) $apartValue 'apart')) }
         }
-        $person.Apart = $apart
         $model.People.Add($person)
     }
-    foreach ($key in @($nameCount.Keys | Sort-Object)) {
+    foreach ($key in (Get-OrdinalSorted $nameCount.Keys)) {
         if ($nameCount[$key] -gt 1) {
             $rows = @($model.People | Where-Object { $_.Key -ceq $key } | ForEach-Object { $_.Row })
             if ($rows.Count -gt 1) {
@@ -856,7 +972,56 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
             }
         }
     }
-    # 따로둘사람.csv
+    # 조장
+    if ($LeaderTable) {
+        foreach ($record in $LeaderTable.records) {
+            $name = Get-CleanText $record['name'] 40
+            $nameKey = ConvertTo-NameKey $name
+            if (-not $nameKey -or $nameKey -match '\A(?:이름|성명|조장|합계|계)\z' -or $nameKey -match '\A\d+\z') { continue }
+            if ($record.Contains('status')) {
+                $status = ConvertTo-HeaderKey $record['status']
+                $skip = $false
+                foreach ($word in $Config.exclude_status) { if ($word -and $status.Contains($word)) { $skip = $true } }
+                if ($skip) { continue }
+            }
+            $leader = @{
+                Name = $name; Key = $nameKey; Display = $name; Row = [int]$record['row']; Course = -1; Center = -1; CenterText = ''
+                CenterKey = ''; Fixed = 0; GenderText = ''; Canon = ''; Apart = (New-Object System.Collections.Generic.List[int])
+            }
+            if ($record.Contains('course') -and (ConvertTo-HeaderKey $record['course'])) {
+                $course = Get-CourseIndex $record['course'] $Config $courseNames
+                if ($course.index -ge 0) { $leader.Course = $course.index }
+                else { $model.NeedsCheck.Add([ordered]@{ name = $name; row = $leader.Row; what = '조장 과정 확인 필요'; reason = $course.problem }) }
+            }
+            $centerValue = ''
+            if ($record.Contains('center')) { $centerValue = Get-CleanText $record['center'] 30 }
+            if ($centerValue) {
+                $centerKey = ConvertTo-CenterKey $centerValue $Config.center_suffixes
+                if ($Config.center_groups.ContainsKey($centerKey)) { $centerKey = $Config.center_groups[$centerKey] }
+                $leader.CenterText = $centerValue
+                $leader.CenterKey = $centerKey
+                $leader.Center = Get-KeyId $model ('c:' + $centerKey) $centerKey 'center'
+            }
+            else { $model.NeedsCheck.Add([ordered]@{ name = $name; row = $leader.Row; what = '조장 센터 확인 필요'; reason = '센터 빈칸' }) }
+            if ($record.Contains('gender')) {
+                $genderKey = ConvertTo-HeaderKey $record['gender']
+                if ($Config.gender.ContainsKey($genderKey)) { $leader.GenderText = $Config.gender[$genderKey] }
+            }
+            if ($record.Contains('apart')) {
+                $apartValue = Get-CleanText $record['apart'] 30
+                if ($apartValue) { $leader.Apart.Add((Get-KeyId $model ('a:' + (ConvertTo-HeaderKey $apartValue)) $apartValue 'apart')) }
+            }
+            if ($record.Contains('group') -and $record['group'] -match '\A\s*(\d{1,2})\s*조?\s*\z') { $leader.Fixed = [int]$Matches[1] }
+            $model.Leaders.Add($leader)
+        }
+        $leaderNames = @{}
+        foreach ($leader in $model.Leaders) {
+            if (-not $leaderNames.ContainsKey($leader.Key)) { $leaderNames[$leader.Key] = 0 }
+            $leaderNames[$leader.Key]++
+        }
+        foreach ($leader in $model.Leaders) { if ($leaderNames[$leader.Key] -gt 1) { $leader.Display = '{0}(조장 {1}행)' -f $leader.Name, $leader.Row } }
+    }
+    # 따로둘사람.csv: 참가자와 조장 이름을 모두 찾습니다. 「조장:이름」은 조장만, 「이름(12행)」은 명단 행, 「조장:이름(3행)」은 조장 목록 행.
     if ($ApartLines) {
         $lineNo = 0
         foreach ($line in $ApartLines) {
@@ -867,21 +1032,25 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
             foreach ($part in ($text -split '[,\t]')) {
                 $raw = $part.Trim().Trim('"').Trim()
                 if (-not $raw) { continue }
+                $leaderOnly = $false
+                if ($raw -match '\A조장\s*[:：]\s*(.+)\z') { $raw = $Matches[1].Trim(); $leaderOnly = $true }
                 $wantRow = 0
                 if ($raw -match '\A(.+?)\s*\(\s*(\d+)\s*행?\s*\)\z') { $raw = $Matches[1]; $wantRow = [int]$Matches[2] }
                 $key = ConvertTo-NameKey $raw
                 if ($key -match '\A(?:이름|성명)\z') { continue }
-                $found = @($model.People | Where-Object { $_.Key -ceq $key -and ($wantRow -eq 0 -or $_.Row -eq $wantRow) })
+                $found = New-Object System.Collections.Generic.List[object]
+                if (-not $leaderOnly) { foreach ($p in $model.People) { if ($p.Key -ceq $key -and ($wantRow -eq 0 -or $p.Row -eq $wantRow)) { $found.Add($p) } } }
+                if ($leaderOnly -or $wantRow -eq 0) { foreach ($l in $model.Leaders) { if ($l.Key -ceq $key -and ($wantRow -eq 0 -or $l.Row -eq $wantRow)) { $found.Add($l) } } }
                 if ($found.Count -eq 1) { $members.Add($found[0]) }
                 elseif ($found.Count -eq 0) {
                     $model.NeedsCheck.Add([ordered]@{ name = (Get-CleanText $raw 20); row = 0; what = '따로 둘 사람 못 찾음'; reason = ('따로둘사람.csv {0}번째 줄' -f $lineNo) })
                 }
                 else {
-                    $model.NeedsCheck.Add([ordered]@{ name = (Get-CleanText $raw 20); row = 0; what = '따로 둘 사람 동명이인'; reason = ('따로둘사람.csv {0}번째 줄에 「이름(12행)」처럼 행 번호를 적어 주세요' -f $lineNo) })
+                    $model.NeedsCheck.Add([ordered]@{ name = (Get-CleanText $raw 20); row = 0; what = '따로 둘 사람 동명이인'; reason = ('따로둘사람.csv {0}번째 줄에 「이름(12행)」이나 조장이면 「조장:이름」처럼 적어 주세요' -f $lineNo) })
                 }
             }
             if ($members.Count -ge 2) {
-                $id = Get-KeyId $model ('f:' + $lineNo) ('따로둘사람.csv {0}번째 줄' -f $lineNo) 'apart'
+                $id = Get-KeyId $model ('f:{0:D5}' -f $lineNo) ('따로둘사람.csv {0}번째 줄' -f $lineNo) 'apart'
                 foreach ($member in $members) { if (-not $member.Apart.Contains($id)) { $member.Apart.Add($id) } }
             }
         }
@@ -920,56 +1089,35 @@ function New-Model($Config, $RosterTable, $LeaderTable, [datetime]$Event, $Apart
         $explain = '과정마다 나이 중간쯤에서 반씩 나눔: 연령1 = 젊은 쪽, 연령2 = 나이 많은 쪽(회차 시작일 기준 만 나이. 기준 나이는 보여 주지 않음)'
     }
     $model.AgeRule = $explain
+    # 묶음 번호를 만난 차례가 아니라 묶음 이름의 서수 순서로 다시 붙입니다(행 순서를 섞어도 같은 결과).
+    $oldInfo = $model.KeyInfo.ToArray()
+    $keyNames = New-Object string[] $oldInfo.Count
+    $keyOrder = New-Object int[] $oldInfo.Count
+    for ($i = 0; $i -lt $oldInfo.Count; $i++) { $keyNames[$i] = [string]$oldInfo[$i].key; $keyOrder[$i] = $i }
+    [Array]::Sort([Array]$keyNames, [Array]$keyOrder, [Collections.IComparer][StringComparer]::Ordinal)
+    $remap = New-Object int[] $oldInfo.Count
+    $model.KeyInfo = New-Object System.Collections.Generic.List[object]
+    $model.KeyIds = @{}
+    for ($i = 0; $i -lt $keyOrder.Count; $i++) {
+        $remap[$keyOrder[$i]] = $i
+        $model.KeyInfo.Add($oldInfo[$keyOrder[$i]])
+        $model.KeyIds[[string]$oldInfo[$keyOrder[$i]].key] = $i
+    }
+    foreach ($holder in ((Get-Items $model.People) + (Get-Items $model.Leaders))) {
+        if ($holder.Center -ge 0) { $holder.Center = $remap[$holder.Center] }
+        $newApart = New-Object System.Collections.Generic.List[int]
+        foreach ($k in $holder.Apart) { $newApart.Add($remap[$k]) }
+        $newApart.Sort()
+        $holder.Apart = $newApart
+    }
     foreach ($person in $model.People) {
         $person.Age = -1
-        $apartKeys = (@($person.Apart | ForEach-Object { $model.KeyInfo[$_].key }) | Sort-Object) -join '/'
+        $apartKeys = (Get-OrdinalSorted @($person.Apart | ForEach-Object { $model.KeyInfo[$_].key })) -join '/'
         $person.Canon = '{0}|{1:D3}|{2}|{3}|{4}|{5}|{6:D7}' -f $person.Key, $person.Course, $person.Gender, $person.AgeGroup, $person.CenterKey, $apartKeys, $person.Row
     }
-    # 조장
-    if ($LeaderTable) {
-        foreach ($record in $LeaderTable.records) {
-            $name = Get-CleanText $record['name'] 40
-            $nameKey = ConvertTo-NameKey $name
-            if (-not $nameKey -or $nameKey -match '\A(?:이름|성명|조장|합계|계)\z' -or $nameKey -match '\A\d+\z') { continue }
-            if ($record.Contains('status')) {
-                $status = ConvertTo-HeaderKey $record['status']
-                $skip = $false
-                foreach ($word in $Config.exclude_status) { if ($word -and $status.Contains($word)) { $skip = $true } }
-                if ($skip) { continue }
-            }
-            $leader = @{
-                Name = $name; Key = $nameKey; Display = $name; Row = [int]$record['row']; Course = -1; Center = -1; CenterText = ''
-                CenterKey = ''; Fixed = 0; GenderText = ''; Canon = ''
-            }
-            if ($record.Contains('course') -and (ConvertTo-HeaderKey $record['course'])) {
-                $course = Get-CourseIndex $record['course'] $Config $courseNames
-                if ($course.index -ge 0) { $leader.Course = $course.index }
-                else { $model.NeedsCheck.Add([ordered]@{ name = $name; row = $leader.Row; what = '조장 과정 확인 필요'; reason = $course.problem }) }
-            }
-            $centerValue = ''
-            if ($record.Contains('center')) { $centerValue = Get-CleanText $record['center'] 30 }
-            if ($centerValue) {
-                $centerKey = ConvertTo-CenterKey $centerValue $Config.center_suffixes
-                if ($Config.center_groups.ContainsKey($centerKey)) { $centerKey = $Config.center_groups[$centerKey] }
-                $leader.CenterText = $centerValue
-                $leader.CenterKey = $centerKey
-                $leader.Center = Get-KeyId $model ('c:' + $centerKey) $centerKey 'center'
-            }
-            else { $model.NeedsCheck.Add([ordered]@{ name = $name; row = $leader.Row; what = '조장 센터 확인 필요'; reason = '센터 빈칸' }) }
-            if ($record.Contains('gender')) {
-                $genderKey = ConvertTo-HeaderKey $record['gender']
-                if ($Config.gender.ContainsKey($genderKey)) { $leader.GenderText = $Config.gender[$genderKey] }
-            }
-            if ($record.Contains('group') -and $record['group'] -match '\A\s*(\d{1,2})\s*조?\s*\z') { $leader.Fixed = [int]$Matches[1] }
-            $leader.Canon = '{0}|{1:D3}|{2}|{3:D2}|{4:D7}' -f $nameKey, ($leader.Course + 1), $leader.CenterKey, $leader.Fixed, $leader.Row
-            $model.Leaders.Add($leader)
-        }
-        $leaderNames = @{}
-        foreach ($leader in $model.Leaders) {
-            if (-not $leaderNames.ContainsKey($leader.Key)) { $leaderNames[$leader.Key] = 0 }
-            $leaderNames[$leader.Key]++
-        }
-        foreach ($leader in $model.Leaders) { if ($leaderNames[$leader.Key] -gt 1) { $leader.Display = '{0}(조장 {1}행)' -f $leader.Name, $leader.Row } }
+    foreach ($leader in $model.Leaders) {
+        $apartKeys = (Get-OrdinalSorted @($leader.Apart | ForEach-Object { $model.KeyInfo[$_].key })) -join '/'
+        $leader.Canon = '{0}|{1:D3}|{2}|{3:D2}|{4}|{5:D7}' -f $leader.Key, ($leader.Course + 1), $leader.CenterKey, $leader.Fixed, $apartKeys, $leader.Row
     }
     # 정렬: 입력 행 순서가 아니라 사람의 값으로 정합니다(행 번호는 마지막 기준).
     $model.People = Get-SortedList $model.People 'Canon'
@@ -1135,7 +1283,263 @@ function Get-GroupIndexByNo($Model, [int]$No) {
     return -1
 }
 
+# ---------- 겹침과 비율 계산 (배정과 검사가 같은 정의를 씁니다) ----------
+#
+# 기준 4·5: 묶음(센터 묶음 또는 따로 둘 묶음) k 하나를 놓고, 조 g 에 그 묶음 참가자가 x 명, 그 묶음 조장이 l 명 있으면
+#   겹침 C(x, l) = l > 0 이면 x, 아니면 max(0, x - 1)   (조장을 그 조의 첫 사람으로 셉니다)
+#   몰림 Q(x, l) = x*x + 2*x*l                          (조장까지 센 사람 수의 제곱에서 조장끼리 몫을 뺀 값)
+# 묶음마다 겹침 합이 먼저, 몰림 합이 다음입니다. 기준 4(넘친 수)와 기준 5(조장과 같은 센터)를 한 양으로 셉니다.
+# 하한: 겹침 합의 최소는 조장 없는 조에 한 명씩 먼저 두고 나머지 한 명마다 1 이므로 max(0, 인원 - (조 수 - 조장 있는 조 수))
+# 입니다. 조 인원 한도까지 따지는 정확한 최소는 Get-OverlapMinimum 이 계산합니다.
+
+function Get-OverlapMinimum([int]$Members, [int[]]$Leads, [int]$CourseSize) {
+    # 한 사람씩, 더해지는 (겹침, 몰림)이 가장 작은 조에 넣습니다. 조마다 더해지는 값이 줄지 않으므로 이 방법이 정확한 최소입니다.
+    # 조 인원은 과정 인원을 조 수로 나눈 몫이고, 나머지 수만큼의 조만 한 명 더 받을 수 있습니다(어느 조든).
+    $g = $Leads.Count
+    $result = [long[]]@(0, 0)
+    if ($g -eq 0 -or $Members -le 0) { return , $result }
+    $floor = [int][Math]::Floor([double]$CourseSize / $g)
+    $extra = $CourseSize - $floor * $g
+    $x = New-Object int[] $g
+    $tops = 0
+    for ($t = 0; $t -lt $Members; $t++) {
+        $best = -1; $bc = 0; $bq = 0; $btop = 0
+        for ($i = 0; $i -lt $g; $i++) {
+            $xi = $x[$i]
+            $top = 0
+            if ($xi -lt $floor) { $top = 0 }
+            elseif ($xi -eq $floor -and $tops -lt $extra) { $top = 1 }
+            else { continue }
+            $dc = 0
+            if ($Leads[$i] -gt 0 -or $xi -ge 1) { $dc = 1 }
+            $dq = 2 * $xi + 1 + 2 * $Leads[$i]
+            if ($best -lt 0 -or $dc -lt $bc -or ($dc -eq $bc -and ($dq -lt $bq -or ($dq -eq $bq -and $top -lt $btop)))) {
+                $best = $i; $bc = $dc; $bq = $dq; $btop = $top
+            }
+        }
+        if ($best -lt 0) { break }
+        $x[$best]++
+        $result[0] += $bc
+        $result[1] += $bq
+        if ($btop) { $tops++ }
+    }
+    return , $result
+}
+
+# 남녀(연령) 비율 표: 조에 알려진 사람이 kn 명이고 그중 남자(연령1)가 m 명일 때
+#   state 0 = 대등(또는 따질 수 없음), 1 = 과정 비율 몫의 내림~올림 밖, 2 = 비율 몫 안이지만 과정 비율이 기울어 대등할 수 없음
+#   dev   = (m × 과정의 알려진 수 − 과정의 남자 수 × kn)²
+function Get-ShareTable([long]$Part, [long]$Total, [int]$MaxKnown, [int]$MinKnown) {
+    $state = New-Object 'int[][]' ($MaxKnown + 1)
+    $dev = New-Object 'long[][]' ($MaxKnown + 1)
+    for ($kn = 0; $kn -le $MaxKnown; $kn++) {
+        $state[$kn] = New-Object int[] ($kn + 1)
+        $dev[$kn] = New-Object long[] ($kn + 1)
+        for ($m = 0; $m -le $kn; $m++) {
+            $d = [long]$m * $Total - $Part * $kn
+            $dev[$kn][$m] = $d * $d
+            if ($Part -le 0 -or $Part -ge $Total -or $kn -lt $MinKnown) { continue }
+            if ([Math]::Abs(2 * $m - $kn) -le ($kn % 2)) { continue }
+            $lo = [long][Math]::Floor([double]($Part * $kn) / $Total)
+            $hi = [long][Math]::Ceiling([double]($Part * $kn) / $Total)
+            if ($m -lt $lo -or $m -gt $hi) { $state[$kn][$m] = 1; continue }
+            $bestGap = [long]::MaxValue
+            for ($v = $lo; $v -le $hi; $v++) { $bestGap = [Math]::Min($bestGap, [Math]::Abs(2 * $v - $kn)) }
+            if ($bestGap -ge 2) { $state[$kn][$m] = 2 }
+        }
+    }
+    return @{ state = $state; dev = $dev }
+}
+
+function Get-PersonKeys($Holder) {
+    $keys = New-Object System.Collections.Generic.List[int]
+    if ($Holder.Center -ge 0) { $keys.Add($Holder.Center) }
+    foreach ($k in $Holder.Apart) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
+    return , $keys.ToArray()
+}
+
+# 한 과정의 계산 상태. $Placed[i] 는 i 번째 참가자의 조(과정 안 번호), 아직 없으면 -1.
+function New-CourseState($Model, [int]$CourseIdx, [int[]]$MemberList, [int[]]$Placed) {
+    $groupIdx = New-Object System.Collections.Generic.List[int]
+    for ($i = 0; $i -lt $Model.Groups.Count; $i++) { if ($Model.Groups[$i].Course -eq $CourseIdx) { $groupIdx.Add($i) } }
+    $groupCount = $groupIdx.Count
+    $localOf = @{}
+    for ($g = 0; $g -lt $groupCount; $g++) { $localOf[[int]$Model.Groups[$groupIdx[$g]].No] = $g }
+    $n = $MemberList.Count
+    $keyLocal = @{}
+    $keyGlobal = New-Object System.Collections.Generic.List[int]
+    $pk = New-Object 'object[]' $n
+    for ($i = 0; $i -lt $n; $i++) {
+        $local = New-Object System.Collections.Generic.List[int]
+        foreach ($k in (Get-PersonKeys $Model.People[$MemberList[$i]])) {
+            if (-not $keyLocal.ContainsKey($k)) { $keyLocal[$k] = $keyGlobal.Count; $keyGlobal.Add($k) }
+            $local.Add($keyLocal[$k])
+        }
+        $pk[$i] = [int[]]$local.ToArray()
+    }
+    $leaderAt = New-Object System.Collections.Generic.List[int]
+    $leaderLocal = New-Object System.Collections.Generic.List[int]
+    $leaderKeys = New-Object System.Collections.Generic.List[object]
+    for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
+        $no = 0
+        if ($Model.LeaderGroup) { $no = $Model.LeaderGroup[$l] }
+        if ($no -le 0 -or -not $localOf.ContainsKey($no)) { continue }
+        $local = New-Object System.Collections.Generic.List[int]
+        foreach ($k in (Get-PersonKeys $Model.Leaders[$l])) {
+            if (-not $keyLocal.ContainsKey($k)) { $keyLocal[$k] = $keyGlobal.Count; $keyGlobal.Add($k) }
+            $local.Add($keyLocal[$k])
+        }
+        $leaderAt.Add($l); $leaderLocal.Add($localOf[$no]); $leaderKeys.Add([int[]]$local.ToArray())
+    }
+    $keyCount = [Math]::Max(1, $keyGlobal.Count)
+    $cnt = New-Object 'int[][]' $groupCount
+    $lead = New-Object 'int[][]' $groupCount
+    for ($g = 0; $g -lt $groupCount; $g++) { $cnt[$g] = New-Object int[] $keyCount; $lead[$g] = New-Object int[] $keyCount }
+    for ($t = 0; $t -lt $leaderAt.Count; $t++) { foreach ($k in $leaderKeys[$t]) { $lead[$leaderLocal[$t]][$k]++ } }
+    $size = New-Object int[] $groupCount
+    $men = New-Object int[] $groupCount; $knG = New-Object int[] $groupCount; $young = New-Object int[] $groupCount; $knA = New-Object int[] $groupCount
+    $pgen = New-Object int[] $n; $page = New-Object int[] $n; $pg = New-Object int[] $n
+    $MT = 0; $WT = 0; $YT = 0; $OT = 0
+    for ($i = 0; $i -lt $n; $i++) {
+        $person = $Model.People[$MemberList[$i]]
+        $pgen[$i] = $person.Gender; $page[$i] = $person.AgeGroup
+        if ($person.Gender -eq 0) { $MT++ } elseif ($person.Gender -eq 1) { $WT++ }
+        if ($person.AgeGroup -eq 0) { $YT++ } elseif ($person.AgeGroup -eq 1) { $OT++ }
+        $pg[$i] = -1
+        $g = $Placed[$i]
+        if ($g -ge 0) {
+            $pg[$i] = $g
+            $size[$g]++
+            foreach ($k in $pk[$i]) { $cnt[$g][$k]++ }
+            if ($person.Gender -lt 2) { $knG[$g]++; if ($person.Gender -eq 0) { $men[$g]++ } }
+            if ($person.AgeGroup -lt 2) { $knA[$g]++; if ($person.AgeGroup -eq 0) { $young[$g]++ } }
+        }
+    }
+    $gender = Get-ShareTable $MT ($MT + $WT) $n 1
+    $age = Get-ShareTable $YT ($YT + $OT) $n 2
+    return @{
+        G = $groupCount; n = $n; K = $keyCount; groupIdx = $groupIdx.ToArray(); localOf = $localOf; members = $MemberList; pk = $pk; pg = $pg
+        pgen = $pgen; page = $page; cnt = $cnt; lead = $lead; size = $size; men = $men; knG = $knG; young = $young; knA = $knA
+        keyGlobal = $keyGlobal.ToArray(); leaderAt = $leaderAt.ToArray(); leaderLocal = $leaderLocal.ToArray(); leaderKeys = $leaderKeys.ToArray()
+        stG = $gender.state; dvG = $gender.dev; stA = $age.state; dvA = $age.dev
+        MT = $MT; KT = ($MT + $WT); YT = $YT; AT = ($YT + $OT)
+    }
+}
+
+# 묶음마다 (겹침, 몰림)과 그 최소, 남녀·연령 비율 상태. 검사와 시험이 씁니다.
+function Get-CourseMeasure($S) {
+    $keyC = New-Object long[] $S.K
+    $keyQ = New-Object long[] $S.K
+    $members = New-Object int[] $S.K
+    $total = 0
+    for ($g = 0; $g -lt $S.G; $g++) {
+        $total += $S.size[$g]
+        for ($k = 0; $k -lt $S.K; $k++) {
+            $x = $S.cnt[$g][$k]; $l = $S.lead[$g][$k]
+            $members[$k] += $x
+            if ($l -gt 0) { $keyC[$k] += $x } elseif ($x -gt 1) { $keyC[$k] += $x - 1 }
+            $keyQ[$k] += [long]$x * $x + 2L * $x * $l
+        }
+    }
+    $minC = New-Object long[] $S.K
+    $minQ = New-Object long[] $S.K
+    $leadCounts = New-Object int[] $S.G
+    for ($k = 0; $k -lt $S.K; $k++) {
+        for ($g = 0; $g -lt $S.G; $g++) { $leadCounts[$g] = $S.lead[$g][$k] }
+        $min = Get-OverlapMinimum $members[$k] $leadCounts $total
+        $minC[$k] = $min[0]; $minQ[$k] = $min[1]
+    }
+    $g1 = 0; $a1 = 0
+    $gs = New-Object int[] $S.G; $as = New-Object int[] $S.G
+    for ($g = 0; $g -lt $S.G; $g++) {
+        $gs[$g] = $S.stG[$S.knG[$g]][$S.men[$g]]
+        $as[$g] = $S.stA[$S.knA[$g]][$S.young[$g]]
+        if ($gs[$g] -eq 1) { $g1++ }
+        if ($as[$g] -eq 1) { $a1++ }
+    }
+    return @{ keyC = $keyC; keyQ = $keyQ; minC = $minC; minQ = $minQ; members = $members; total = $total; genderState = $gs; ageState = $as; g1 = $g1; a1 = $a1 }
+}
+
+function Move-StatePerson($S, [int]$i, [int]$to) {
+    $from = $S.pg[$i]
+    foreach ($k in $S.pk[$i]) { $S.cnt[$from][$k]--; $S.cnt[$to][$k]++ }
+    $S.size[$from]--; $S.size[$to]++
+    if ($S.pgen[$i] -lt 2) { $S.knG[$from]--; $S.knG[$to]++; if ($S.pgen[$i] -eq 0) { $S.men[$from]--; $S.men[$to]++ } }
+    if ($S.page[$i] -lt 2) { $S.knA[$from]--; $S.knA[$to]++; if ($S.page[$i] -eq 0) { $S.young[$from]--; $S.young[$to]++ } }
+    $S.pg[$i] = $to
+}
+
+# 몇 조·몇 묶음에 대한 (겹침, 몰림, 남녀 어긋난 조 수, 남녀 치우침, 연령 어긋난 조 수, 연령 치우침)
+function Get-PartVector($S, [int[]]$Groups, [int[]]$Keys) {
+    $v = New-Object long[] 6
+    foreach ($g in $Groups) {
+        foreach ($k in $Keys) {
+            $x = $S.cnt[$g][$k]; $l = $S.lead[$g][$k]
+            if ($l -gt 0) { $v[0] += $x } elseif ($x -gt 1) { $v[0] += $x - 1 }
+            $v[1] += [long]$x * $x + 2L * $x * $l
+        }
+        if ($S.stG[$S.knG[$g]][$S.men[$g]] -eq 1) { $v[2]++ }
+        $v[3] += $S.dvG[$S.knG[$g]][$S.men[$g]]
+        if ($S.stA[$S.knA[$g]][$S.young[$g]] -eq 1) { $v[4]++ }
+        $v[5] += $S.dvA[$S.knA[$g]][$S.young[$g]]
+    }
+    return , $v
+}
+
+function Compare-Vector([long[]]$A, [long[]]$B) {
+    for ($i = 0; $i -lt $A.Count; $i++) {
+        if ($A[$i] -lt $B[$i]) { return -1 }
+        if ($A[$i] -gt $B[$i]) { return 1 }
+    }
+    return 0
+}
+
+# 검사용: 이 조의 남녀(또는 연령) 치우침을 줄이면서 (겹침, 몰림, 남녀 어긋난 조 수, 남녀 치우침[, 연령 어긋난 조 수, 연령 치우침])을
+# 앞에서부터 비교해 더 낫게 만드는 맞바꾸기 또는 옮기기(조 인원 차 1 안에서)가 실제로 있는지 찾습니다.
+# 찾으면 그 배정이 「더 나은 배정」의 실제 예이므로 「프로그램이 못 찾음」으로 적습니다.
+function Find-ShareWitness($S, [int]$Group, [string]$Kind) {
+    $stage = 3
+    if ($Kind -eq 'age') { $stage = 5 }
+    if ($Kind -eq 'gender') { $devBefore = $S.dvG[$S.knG[$Group]][$S.men[$Group]] }
+    else { $devBefore = $S.dvA[$S.knA[$Group]][$S.young[$Group]] }
+    for ($a = 0; $a -lt $S.n; $a++) {
+        if ($S.pg[$a] -ne $Group) { continue }
+        for ($b = -1; $b -lt $S.n; $b++) {
+            $targets = @()
+            if ($b -ge 0) {
+                if ($S.pg[$b] -eq $Group) { continue }
+                $targets = @($S.pg[$b])
+            }
+            else {
+                for ($h = 0; $h -lt $S.G; $h++) { if ($h -ne $Group -and $S.size[$Group] -eq $S.size[$h] + 1) { $targets += $h } }
+            }
+            foreach ($other in $targets) {
+                $keys = New-Object System.Collections.Generic.List[int]
+                foreach ($k in $S.pk[$a]) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
+                if ($b -ge 0) { foreach ($k in $S.pk[$b]) { if (-not $keys.Contains($k)) { $keys.Add($k) } } }
+                $groups = [int[]]@($Group, $other)
+                $before = Get-PartVector $S $groups $keys.ToArray()
+                Move-StatePerson $S $a $other
+                if ($b -ge 0) { Move-StatePerson $S $b $Group }
+                $after = Get-PartVector $S $groups $keys.ToArray()
+                if ($Kind -eq 'gender') { $devAfter = $S.dvG[$S.knG[$Group]][$S.men[$Group]] }
+                else { $devAfter = $S.dvA[$S.knA[$Group]][$S.young[$Group]] }
+                if ($b -ge 0) { Move-StatePerson $S $b $other }
+                Move-StatePerson $S $a $Group
+                if ($devAfter -ge $devBefore) { continue }
+                for ($i = 0; $i -le $stage; $i++) {
+                    if ($after[$i] -lt $before[$i]) { return $true }
+                    if ($after[$i] -gt $before[$i]) { break }
+                }
+            }
+        }
+    }
+    return $false
+}
+
 # ---------- 배정 (결정적: 같은 입력이면 같은 결과) ----------
+
+$script:CycleBudget = 4000
 
 function Set-LeaderPlacement($Model) {
     $placement = New-Object int[] $Model.Leaders.Count
@@ -1172,226 +1576,198 @@ function Set-LeaderPlacement($Model) {
 }
 
 function Invoke-CourseAssignment($Model, [int]$CourseIdx) {
-    $groupIdx = @()
-    for ($i = 0; $i -lt $Model.Groups.Count; $i++) { if ($Model.Groups[$i].Course -eq $CourseIdx) { $groupIdx += $i } }
-    $groupCount = $groupIdx.Count
-    if ($groupCount -eq 0) { return }
-    $members = @()
-    for ($p = 0; $p -lt $Model.People.Count; $p++) { if ($Model.People[$p].Course -eq $CourseIdx) { $members += $p } }
-    $n = $members.Count
-    if ($n -eq 0) { return }
-    $keyCount = [Math]::Max(1, $Model.KeyInfo.Count)
-    $cnt = New-Object 'int[][]' $groupCount
-    $lead = New-Object 'int[][]' $groupCount
-    for ($g = 0; $g -lt $groupCount; $g++) { $cnt[$g] = New-Object int[] $keyCount; $lead[$g] = New-Object int[] $keyCount }
-    $size = New-Object int[] $groupCount
-    $cap = New-Object int[] $groupCount
-    $menIn = New-Object long[] $groupCount; $knownGIn = New-Object long[] $groupCount; $youngIn = New-Object long[] $groupCount; $knownAIn = New-Object long[] $groupCount
-    $localOf = @{}
-    for ($g = 0; $g -lt $groupCount; $g++) { $cap[$g] = $Model.Groups[$groupIdx[$g]].Cap; $localOf[$Model.Groups[$groupIdx[$g]].No] = $g }
-    $leaderLocal = New-Object int[] $Model.Leaders.Count
-    for ($leaderAt = 0; $leaderAt -lt $Model.Leaders.Count; $leaderAt++) {
-        $leaderLocal[$leaderAt] = -1
-        $no = $Model.LeaderGroup[$leaderAt]
-        if ($no -gt 0 -and $localOf.ContainsKey($no)) {
-            $leaderLocal[$leaderAt] = $localOf[$no]
-            if ($Model.Leaders[$leaderAt].Center -ge 0) { $lead[$localOf[$no]][$Model.Leaders[$leaderAt].Center]++ }
-        }
-    }
-    $pgen = New-Object int[] $n; $page = New-Object int[] $n; $pcen = New-Object int[] $n; $pg = New-Object int[] $n
-    $pkeys = New-Object 'object[]' $n
-    [long]$menTotal = 0; [long]$womenTotal = 0; [long]$youngTotal = 0; [long]$oldTotal = 0
+    $memberList = New-Object System.Collections.Generic.List[int]
+    for ($p = 0; $p -lt $Model.People.Count; $p++) { if ($Model.People[$p].Course -eq $CourseIdx) { $memberList.Add($p) } }
+    $n = $memberList.Count
+    $placed = New-Object int[] $n
+    for ($i = 0; $i -lt $n; $i++) { $placed[$i] = -1 }
+    $S = New-CourseState $Model $CourseIdx $memberList.ToArray() $placed
+    $GN = $S.G
+    if ($GN -eq 0 -or $n -eq 0) { return }
+    $cnt = $S.cnt; $lead = $S.lead; $size = $S.size; $men = $S.men; $knG = $S.knG; $young = $S.young; $knA = $S.knA
+    $pk = $S.pk; $pg = $S.pg; $pgen = $S.pgen; $page = $S.page; $stG = $S.stG; $dvG = $S.dvG; $stA = $S.stA; $dvA = $S.dvA
+    $cap = New-Object int[] $GN
+    for ($g = 0; $g -lt $GN; $g++) { $cap[$g] = $Model.Groups[$S.groupIdx[$g]].Cap }
+    $sig = New-Object string[] $n
+    for ($i = 0; $i -lt $n; $i++) { $sig[$i] = '{0}|{1}|{2}' -f $pgen[$i], $page[$i], (($pk[$i] | ForEach-Object { [string]$_ }) -join ',') }
+    # 처음 놓기: 큰 묶음의 사람부터, 같은 크기면 사람의 값 순서
     $cluster = @{}
-    for ($i = 0; $i -lt $n; $i++) {
-        $person = $Model.People[$members[$i]]
-        $pgen[$i] = $person.Gender; $page[$i] = $person.AgeGroup; $pcen[$i] = $person.Center
-        $keys = New-Object System.Collections.Generic.List[int]
-        if ($person.Center -ge 0) { $keys.Add($person.Center) }
-        foreach ($k in $person.Apart) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
-        $pkeys[$i] = [int[]]$keys.ToArray()
-        foreach ($k in $pkeys[$i]) { if (-not $cluster.ContainsKey($k)) { $cluster[$k] = 0 }; $cluster[$k]++ }
-        if ($person.Gender -eq 0) { $menTotal++ } elseif ($person.Gender -eq 1) { $womenTotal++ }
-        if ($person.AgeGroup -eq 0) { $youngTotal++ } elseif ($person.AgeGroup -eq 1) { $oldTotal++ }
-        $pg[$i] = -1
-    }
-    [long]$genderKnownTotal = $menTotal + $womenTotal; [long]$ageKnownTotal = $youngTotal + $oldTotal
-    $useG = ($menTotal -gt 0 -and $womenTotal -gt 0); $useA = ($youngTotal -gt 0 -and $oldTotal -gt 0)
-    # 처음 놓기: 큰 센터 묶음부터, 같은 크기면 사람의 값 순서
+    for ($i = 0; $i -lt $n; $i++) { foreach ($k in $pk[$i]) { if (-not $cluster.ContainsKey($k)) { $cluster[$k] = 0 }; $cluster[$k]++ } }
     $orderKeys = New-Object string[] $n
     $order = New-Object int[] $n
     for ($i = 0; $i -lt $n; $i++) {
         $biggest = 0
-        foreach ($k in $pkeys[$i]) { if ($cluster[$k] -gt $biggest) { $biggest = $cluster[$k] } }
+        foreach ($k in $pk[$i]) { if ($cluster[$k] -gt $biggest) { $biggest = $cluster[$k] } }
         $orderKeys[$i] = '{0:D5}|{1:D6}' -f (99999 - $biggest), $i
         $order[$i] = $i
     }
     [Array]::Sort([Array]$orderKeys, [Array]$order, [Collections.IComparer][StringComparer]::Ordinal)
     foreach ($i in $order) {
-        $best = -1; $b1 = 0; $b2 = 0; $b3 = 0; $b4 = 0
-        for ($g = 0; $g -lt $groupCount; $g++) {
+        $best = -1; $b1 = 0; $b2 = 0; $b3 = 0; $b4 = 0; $b5 = 0
+        for ($g = 0; $g -lt $GN; $g++) {
             if ($size[$g] -ge $cap[$g]) { continue }
-            $t1 = 0
-            foreach ($k in $pkeys[$i]) { $t1 += $cnt[$g][$k] }
-            if ($pcen[$i] -ge 0) { $t1 += $lead[$g][$pcen[$i]] }
-            $t2 = 0
-            if ($pgen[$i] -eq 0) { $t2 = [Math]::Floor(1000.0 * $menIn[$g] / $cap[$g]) }
-            elseif ($pgen[$i] -eq 1) { $t2 = [Math]::Floor(1000.0 * ($knownGIn[$g] - $menIn[$g]) / $cap[$g]) }
+            $t1 = 0; $t2 = 0
+            foreach ($k in $pk[$i]) {
+                $x = $cnt[$g][$k]; $l = $lead[$g][$k]
+                if ($l -gt 0 -or $x -ge 1) { $t1++ }
+                $t2 += 2 * $x + 1 + 2 * $l
+            }
             $t3 = 0
-            if ($page[$i] -eq 0) { $t3 = [Math]::Floor(1000.0 * $youngIn[$g] / $cap[$g]) }
-            elseif ($page[$i] -eq 1) { $t3 = [Math]::Floor(1000.0 * ($knownAIn[$g] - $youngIn[$g]) / $cap[$g]) }
-            $t4 = [Math]::Floor(1000.0 * $size[$g] / $cap[$g])
-            if ($best -lt 0 -or $t1 -lt $b1 -or ($t1 -eq $b1 -and ($t2 -lt $b2 -or ($t2 -eq $b2 -and ($t3 -lt $b3 -or ($t3 -eq $b3 -and $t4 -lt $b4)))))) {
-                $best = $g; $b1 = $t1; $b2 = $t2; $b3 = $t3; $b4 = $t4
+            if ($pgen[$i] -eq 0) { $t3 = [Math]::Floor(1000.0 * $men[$g] / $cap[$g]) }
+            elseif ($pgen[$i] -eq 1) { $t3 = [Math]::Floor(1000.0 * ($knG[$g] - $men[$g]) / $cap[$g]) }
+            $t4 = 0
+            if ($page[$i] -eq 0) { $t4 = [Math]::Floor(1000.0 * $young[$g] / $cap[$g]) }
+            elseif ($page[$i] -eq 1) { $t4 = [Math]::Floor(1000.0 * ($knA[$g] - $young[$g]) / $cap[$g]) }
+            $t5 = [Math]::Floor(1000.0 * $size[$g] / $cap[$g])
+            if ($best -lt 0 -or $t1 -lt $b1 -or ($t1 -eq $b1 -and ($t2 -lt $b2 -or ($t2 -eq $b2 -and ($t3 -lt $b3 -or ($t3 -eq $b3 -and ($t4 -lt $b4 -or ($t4 -eq $b4 -and $t5 -lt $b5)))))))) {
+                $best = $g; $b1 = $t1; $b2 = $t2; $b3 = $t3; $b4 = $t4; $b5 = $t5
             }
         }
         $pg[$i] = $best
         $size[$best]++
-        foreach ($k in $pkeys[$i]) { $cnt[$best][$k]++ }
-        if ($pgen[$i] -lt 2) { $knownGIn[$best]++; if ($pgen[$i] -eq 0) { $menIn[$best]++ } }
-        if ($page[$i] -lt 2) { $knownAIn[$best]++; if ($page[$i] -eq 0) { $youngIn[$best]++ } }
+        foreach ($k in $pk[$i]) { $cnt[$best][$k]++ }
+        if ($pgen[$i] -lt 2) { $knG[$best]++; if ($pgen[$i] -eq 0) { $men[$best]++ } }
+        if ($page[$i] -lt 2) { $knA[$best]++; if ($page[$i] -eq 0) { $young[$best]++ } }
     }
-    # 세 조 돌리기에서 쓰는 도우미: 한 조의 (겹침, 남녀 치우침, 연령 치우침) 값과 한 사람 옮기기
-    function Get-CycleCost([int]$g) {
-        [long]$c1 = 0
-        $row = $cnt[$g]
-        for ($k = 0; $k -lt $keyCount; $k++) {
-            $v = $row[$k]
-            if ($v -gt 1) { $c1 += [long]$v * ($v - 1) / 2 }
-            if ($v -gt 0) { $c1 += [long]$v * $lead[$g][$k] }
-        }
-        [long]$c2 = 0; [long]$c3 = 0
-        if ($useG) { $x = $menIn[$g] * $genderKnownTotal - $menTotal * $knownGIn[$g]; $c2 = $x * $x }
-        if ($useA) { $x = $youngIn[$g] * $ageKnownTotal - $youngTotal * $knownAIn[$g]; $c3 = $x * $x }
-        return , ([long[]]@($c1, $c2, $c3))
-    }
-    function Get-CycleTotal([int[]]$Groups) {
-        $sum = [long[]]@(0, 0, 0)
-        foreach ($g in $Groups) { $one = Get-CycleCost $g; $sum[0] += $one[0]; $sum[1] += $one[1]; $sum[2] += $one[2] }
-        return , $sum
-    }
-    function Move-CyclePerson([int]$i, [int]$to) {
-        $from = $pg[$i]
-        foreach ($k in $pkeys[$i]) { $cnt[$from][$k]--; $cnt[$to][$k]++ }
-        $size[$from]--; $size[$to]++
-        if ($pgen[$i] -lt 2) { $knownGIn[$from]--; $knownGIn[$to]++; if ($pgen[$i] -eq 0) { $menIn[$from]--; $menIn[$to]++ } }
-        if ($page[$i] -lt 2) { $knownAIn[$from]--; $knownAIn[$to]++; if ($page[$i] -eq 0) { $youngIn[$from]--; $youngIn[$to]++ } }
-        $pg[$i] = $to
-    }
-    # 맞바꾸기로 다듬기: (센터·조장 겹침, 남녀, 연령) 순서로 앞의 것이 줄거나, 같으면 뒤의 것이 줄 때만 바꿉니다.
+    # 다듬기: (겹침, 몰림, 남녀 어긋난 조 수, 남녀 치우침, 연령 어긋난 조 수, 연령 치우침)을 앞에서부터 줄이는 맞바꾸기·옮기기만 합니다.
+    # 검사 함수(Test-GroupCriteria)와 같은 양입니다. 횟수에 상한이 있어 기계와 관계없이 같은 결과가 나옵니다.
+    $cycleLeft = $script:CycleBudget
     $improved = $true
     $pass = 0
     while ($improved -and $pass -lt 60) {
         $improved = $false
         $pass++
         for ($i = 0; $i -lt $n; $i++) {
-            $ki = $pkeys[$i]; $ci = $pcen[$i]; $gi = $pgen[$i]; $ai = $page[$i]
             for ($j = $i + 1; $j -lt $n; $j++) {
-                $groupA = $pg[$i]; $groupB = $pg[$j]
-                if ($groupA -eq $groupB) { continue }
-                $kj = $pkeys[$j]; $cj = $pcen[$j]; $gj = $pgen[$j]; $aj = $page[$j]
-                $d1 = 0
-                if ($ci -ne $cj -or $ki.Count -gt 1 -or $kj.Count -gt 1) {
-                    $countA = $cnt[$groupA]; $countB = $cnt[$groupB]
-                    foreach ($k in $ki) { if ($kj -notcontains $k) { $d1 += $countB[$k] - $countA[$k] + 1 } }
-                    foreach ($k in $kj) { if ($ki -notcontains $k) { $d1 += $countA[$k] - $countB[$k] + 1 } }
-                    if ($ci -ne $cj) {
-                        if ($ci -ge 0) { $d1 += $lead[$groupB][$ci] - $lead[$groupA][$ci] }
-                        if ($cj -ge 0) { $d1 += $lead[$groupA][$cj] - $lead[$groupB][$cj] }
-                    }
+                $A = $pg[$i]; $B = $pg[$j]
+                if ($A -eq $B -or $sig[$i] -ceq $sig[$j]) { continue }
+                $ki = $pk[$i]; $kj = $pk[$j]
+                $dC = 0; $dQ = 0
+                foreach ($k in $ki) {
+                    if ($kj -contains $k) { continue }
+                    $x = $cnt[$A][$k]; $l = $lead[$A][$k]
+                    if ($l -gt 0 -or $x -ge 2) { $dC-- }
+                    $dQ -= 2 * $x - 1 + 2 * $l
+                    $x = $cnt[$B][$k]; $l = $lead[$B][$k]
+                    if ($l -gt 0 -or $x -ge 1) { $dC++ }
+                    $dQ += 2 * $x + 1 + 2 * $l
                 }
-                if ($d1 -gt 0) { continue }
-                [long]$d2 = 0
-                if ($useG -and $gi -ne $gj) {
-                    $menA = $menIn[$groupA]; $knownA = $knownGIn[$groupA]; $menB = $menIn[$groupB]; $knownB = $knownGIn[$groupB]
-                    $x = $menA * $genderKnownTotal - $menTotal * $knownA; $y = $menB * $genderKnownTotal - $menTotal * $knownB
-                    $old = $x * $x + $y * $y
-                    if ($gi -eq 0) { $menA--; $menB++ }
-                    if ($gj -eq 0) { $menA++; $menB-- }
-                    if ($gi -lt 2) { $knownA--; $knownB++ }
-                    if ($gj -lt 2) { $knownA++; $knownB-- }
-                    $x = $menA * $genderKnownTotal - $menTotal * $knownA; $y = $menB * $genderKnownTotal - $menTotal * $knownB
-                    $d2 = $x * $x + $y * $y - $old
+                foreach ($k in $kj) {
+                    if ($ki -contains $k) { continue }
+                    $x = $cnt[$B][$k]; $l = $lead[$B][$k]
+                    if ($l -gt 0 -or $x -ge 2) { $dC-- }
+                    $dQ -= 2 * $x - 1 + 2 * $l
+                    $x = $cnt[$A][$k]; $l = $lead[$A][$k]
+                    if ($l -gt 0 -or $x -ge 1) { $dC++ }
+                    $dQ += 2 * $x + 1 + 2 * $l
                 }
-                if ($d1 -eq 0 -and $d2 -gt 0) { continue }
-                [long]$d3 = 0
-                if ($useA -and $ai -ne $aj) {
-                    $youngA = $youngIn[$groupA]; $ageKnownA = $knownAIn[$groupA]; $youngB = $youngIn[$groupB]; $ageKnownB = $knownAIn[$groupB]
-                    $x = $youngA * $ageKnownTotal - $youngTotal * $ageKnownA; $y = $youngB * $ageKnownTotal - $youngTotal * $ageKnownB
-                    $old = $x * $x + $y * $y
-                    if ($ai -eq 0) { $youngA--; $youngB++ }
-                    if ($aj -eq 0) { $youngA++; $youngB-- }
-                    if ($ai -lt 2) { $ageKnownA--; $ageKnownB++ }
-                    if ($aj -lt 2) { $ageKnownA++; $ageKnownB-- }
-                    $x = $youngA * $ageKnownTotal - $youngTotal * $ageKnownA; $y = $youngB * $ageKnownTotal - $youngTotal * $ageKnownB
-                    $d3 = $x * $x + $y * $y - $old
+                if ($dC -gt 0 -or ($dC -eq 0 -and $dQ -gt 0)) { continue }
+                [long]$dG1 = 0; [long]$dGd = 0; [long]$dA1 = 0; [long]$dAd = 0
+                if ($pgen[$i] -ne $pgen[$j]) {
+                    $mA = $men[$A]; $nA = $knG[$A]; $mB = $men[$B]; $nB = $knG[$B]
+                    $before1 = [int]($stG[$nA][$mA] -eq 1) + [int]($stG[$nB][$mB] -eq 1); $beforeD = $dvG[$nA][$mA] + $dvG[$nB][$mB]
+                    if ($pgen[$i] -lt 2) { $nA--; $nB++; if ($pgen[$i] -eq 0) { $mA--; $mB++ } }
+                    if ($pgen[$j] -lt 2) { $nB--; $nA++; if ($pgen[$j] -eq 0) { $mB--; $mA++ } }
+                    $dG1 = [int]($stG[$nA][$mA] -eq 1) + [int]($stG[$nB][$mB] -eq 1) - $before1
+                    $dGd = $dvG[$nA][$mA] + $dvG[$nB][$mB] - $beforeD
                 }
-                if ($d1 -lt 0 -or ($d1 -eq 0 -and ($d2 -lt 0 -or ($d2 -eq 0 -and $d3 -lt 0)))) {
-                    foreach ($k in $ki) { $cnt[$groupA][$k]--; $cnt[$groupB][$k]++ }
-                    foreach ($k in $kj) { $cnt[$groupB][$k]--; $cnt[$groupA][$k]++ }
-                    if ($gi -lt 2) { $knownGIn[$groupA]--; $knownGIn[$groupB]++; if ($gi -eq 0) { $menIn[$groupA]--; $menIn[$groupB]++ } }
-                    if ($gj -lt 2) { $knownGIn[$groupB]--; $knownGIn[$groupA]++; if ($gj -eq 0) { $menIn[$groupB]--; $menIn[$groupA]++ } }
-                    if ($ai -lt 2) { $knownAIn[$groupA]--; $knownAIn[$groupB]++; if ($ai -eq 0) { $youngIn[$groupA]--; $youngIn[$groupB]++ } }
-                    if ($aj -lt 2) { $knownAIn[$groupB]--; $knownAIn[$groupA]++; if ($aj -eq 0) { $youngIn[$groupB]--; $youngIn[$groupA]++ } }
-                    $pg[$i] = $groupB; $pg[$j] = $groupA
+                if ($dC -eq 0 -and $dQ -eq 0 -and ($dG1 -gt 0 -or ($dG1 -eq 0 -and $dGd -gt 0))) { continue }
+                if ($page[$i] -ne $page[$j]) {
+                    $yA = $young[$A]; $nA = $knA[$A]; $yB = $young[$B]; $nB = $knA[$B]
+                    $before1 = [int]($stA[$nA][$yA] -eq 1) + [int]($stA[$nB][$yB] -eq 1); $beforeD = $dvA[$nA][$yA] + $dvA[$nB][$yB]
+                    if ($page[$i] -lt 2) { $nA--; $nB++; if ($page[$i] -eq 0) { $yA--; $yB++ } }
+                    if ($page[$j] -lt 2) { $nB--; $nA++; if ($page[$j] -eq 0) { $yB--; $yA++ } }
+                    $dA1 = [int]($stA[$nA][$yA] -eq 1) + [int]($stA[$nB][$yB] -eq 1) - $before1
+                    $dAd = $dvA[$nA][$yA] + $dvA[$nB][$yB] - $beforeD
+                }
+                $better = ($dC -lt 0 -or ($dC -eq 0 -and ($dQ -lt 0 -or ($dQ -eq 0 -and ($dG1 -lt 0 -or ($dG1 -eq 0 -and ($dGd -lt 0 -or ($dGd -eq 0 -and ($dA1 -lt 0 -or ($dA1 -eq 0 -and $dAd -lt 0))))))))))
+                if ($better) {
+                    Move-StatePerson $S $i $B
+                    Move-StatePerson $S $j $A
                     $improved = $true
                 }
+            }
+        }
+        # 옮기기: 한 명 많은 조에서 한 명 적은 조로(과정 안 조 인원 차는 그대로 1 이하)
+        for ($i = 0; $i -lt $n; $i++) {
+            $A = $pg[$i]
+            for ($B = 0; $B -lt $GN; $B++) {
+                if ($B -eq $A -or $size[$A] -ne $size[$B] + 1) { continue }
+                $before = Get-PartVector $S ([int[]]@($A, $B)) $pk[$i]
+                Move-StatePerson $S $i $B
+                $after = Get-PartVector $S ([int[]]@($A, $B)) $pk[$i]
+                if ((Compare-Vector $after $before) -lt 0) { $improved = $true; $A = $B; continue }
+                Move-StatePerson $S $i $A
             }
         }
         # 조장 맞바꾸기(같은 과정 안, 조가 정해지지 않은 조장끼리)
-        for ($leaderAt = 0; $leaderAt -lt $Model.Leaders.Count; $leaderAt++) {
-            $groupA = $leaderLocal[$leaderAt]
-            if ($groupA -lt 0 -or $Model.Leaders[$leaderAt].Fixed -gt 0) { continue }
-            for ($other = $leaderAt + 1; $other -lt $Model.Leaders.Count; $other++) {
-                $groupB = $leaderLocal[$other]
-                if ($groupB -lt 0 -or $groupB -eq $groupA -or $Model.Leaders[$other].Fixed -gt 0) { continue }
-                $centerL = $Model.Leaders[$leaderAt].Center; $centerM = $Model.Leaders[$other].Center
-                if ($centerL -eq $centerM) { continue }
-                $delta = 0
-                if ($centerL -ge 0) { $delta += $cnt[$groupB][$centerL] - $cnt[$groupA][$centerL] }
-                if ($centerM -ge 0) { $delta += $cnt[$groupA][$centerM] - $cnt[$groupB][$centerM] }
-                if ($delta -lt 0) {
-                    if ($centerL -ge 0) { $lead[$groupA][$centerL]--; $lead[$groupB][$centerL]++ }
-                    if ($centerM -ge 0) { $lead[$groupB][$centerM]--; $lead[$groupA][$centerM]++ }
-                    $leaderLocal[$leaderAt] = $groupB; $leaderLocal[$other] = $groupA
-                    $Model.LeaderGroup[$leaderAt] = $Model.Groups[$groupIdx[$groupB]].No
-                    $Model.LeaderGroup[$other] = $Model.Groups[$groupIdx[$groupA]].No
-                    $groupA = $groupB
+        for ($t = 0; $t -lt $S.leaderAt.Count; $t++) {
+            $leaderA = $S.leaderAt[$t]
+            if ($Model.Leaders[$leaderA].Fixed -gt 0) { continue }
+            for ($u = $t + 1; $u -lt $S.leaderAt.Count; $u++) {
+                $leaderB = $S.leaderAt[$u]
+                $A = $S.leaderLocal[$t]; $B = $S.leaderLocal[$u]
+                if ($A -eq $B -or $Model.Leaders[$leaderB].Fixed -gt 0) { continue }
+                $keys = New-Object System.Collections.Generic.List[int]
+                foreach ($k in $S.leaderKeys[$t]) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
+                foreach ($k in $S.leaderKeys[$u]) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
+                if ($keys.Count -eq 0) { continue }
+                $before = Get-PartVector $S ([int[]]@($A, $B)) $keys.ToArray()
+                foreach ($k in $S.leaderKeys[$t]) { $lead[$A][$k]--; $lead[$B][$k]++ }
+                foreach ($k in $S.leaderKeys[$u]) { $lead[$B][$k]--; $lead[$A][$k]++ }
+                $after = Get-PartVector $S ([int[]]@($A, $B)) $keys.ToArray()
+                if ((Compare-Vector $after $before) -lt 0) {
+                    $S.leaderLocal[$t] = $B; $S.leaderLocal[$u] = $A
+                    $Model.LeaderGroup[$leaderA] = $Model.Groups[$S.groupIdx[$B]].No
+                    $Model.LeaderGroup[$leaderB] = $Model.Groups[$S.groupIdx[$A]].No
                     $improved = $true
+                }
+                else {
+                    foreach ($k in $S.leaderKeys[$u]) { $lead[$A][$k]--; $lead[$B][$k]++ }
+                    foreach ($k in $S.leaderKeys[$t]) { $lead[$B][$k]--; $lead[$A][$k]++ }
                 }
             }
         }
-        if (-not $improved -and $groupCount -ge 3) {
-            # 둘씩 맞바꿔서는 더 나아지지 않을 때: 세 조를 도는 이동(가→나, 나→다, 다→가)을 봅니다.
-            # 어긋난 조(센터 겹침이 있거나, 남녀·연령이 과정 비율에서 한 명 이상 벗어난 조)끼리만 찾습니다.
+        if (-not $improved -and $GN -ge 3 -and $cycleLeft -gt 0) {
+            # 둘씩 바꿔서는 더 나아지지 않을 때: 세 조를 도는 이동(가→나, 나→다, 다→가)을 봅니다.
+            # 아직 최소가 아닌 묶음이 있거나 남녀·연령이 비율 밖인 조끼리만 찾고, 전체 시도 횟수에 상한을 둡니다.
+            $measure = Get-CourseMeasure $S
+            $unsettled = New-Object bool[] $S.K
+            for ($k = 0; $k -lt $S.K; $k++) { $unsettled[$k] = ($measure.keyC[$k] -gt $measure.minC[$k] -or ($measure.keyC[$k] -eq $measure.minC[$k] -and $measure.keyQ[$k] -gt $measure.minQ[$k])) }
             $bad = New-Object System.Collections.Generic.List[int]
-            for ($g = 0; $g -lt $groupCount; $g++) {
-                if ((Get-CycleCost $g)[0] -gt 0) { $bad.Add($g); continue }
-                if ($useG -and [Math]::Abs($menIn[$g] * $genderKnownTotal - $menTotal * $knownGIn[$g]) -ge $genderKnownTotal) { $bad.Add($g); continue }
-                if ($useA -and [Math]::Abs($youngIn[$g] * $ageKnownTotal - $youngTotal * $knownAIn[$g]) -ge $ageKnownTotal) { $bad.Add($g) }
+            for ($g = 0; $g -lt $GN; $g++) {
+                $isBad = ($measure.genderState[$g] -eq 1 -or $measure.ageState[$g] -eq 1)
+                if (-not $isBad) {
+                    for ($k = 0; $k -lt $S.K; $k++) { if ($unsettled[$k] -and ($cnt[$g][$k] + $lead[$g][$k]) -ge 2) { $isBad = $true; break } }
+                }
+                if ($isBad) { $bad.Add($g) }
             }
-            $byGroup = New-Object 'object[]' $groupCount
-            for ($g = 0; $g -lt $groupCount; $g++) { $byGroup[$g] = New-Object System.Collections.Generic.List[int] }
+            $byGroup = New-Object 'object[]' $GN
+            for ($g = 0; $g -lt $GN; $g++) { $byGroup[$g] = New-Object System.Collections.Generic.List[int] }
             for ($i = 0; $i -lt $n; $i++) { $byGroup[$pg[$i]].Add($i) }
             foreach ($groupA in $bad) {
-                if ($improved) { break }
+                if ($improved -or $cycleLeft -le 0) { break }
                 foreach ($groupB in $bad) {
-                    if ($improved) { break }
+                    if ($improved -or $cycleLeft -le 0) { break }
                     if ($groupB -eq $groupA) { continue }
                     foreach ($i in $byGroup[$groupA].ToArray()) {
-                        if ($improved) { break }
+                        if ($improved -or $cycleLeft -le 0) { break }
                         foreach ($j in $byGroup[$groupB].ToArray()) {
-                            if ($improved) { break }
+                            if ($improved -or $cycleLeft -le 0) { break }
+                            if ($sig[$i] -ceq $sig[$j]) { continue }
                             for ($k = 0; $k -lt $n; $k++) {
                                 $groupC = $pg[$k]
                                 if ($groupC -eq $groupA -or $groupC -eq $groupB) { continue }
-                                $before = Get-CycleTotal @($groupA, $groupB, $groupC)
-                                Move-CyclePerson $i $groupB; Move-CyclePerson $j $groupC; Move-CyclePerson $k $groupA
-                                $after = Get-CycleTotal @($groupA, $groupB, $groupC)
-                                if ($after[0] -lt $before[0] -or ($after[0] -eq $before[0] -and ($after[1] -lt $before[1] -or ($after[1] -eq $before[1] -and $after[2] -lt $before[2])))) {
-                                    $improved = $true
-                                    break
-                                }
-                                Move-CyclePerson $k $groupC; Move-CyclePerson $j $groupB; Move-CyclePerson $i $groupA
+                                $cycleLeft--
+                                if ($cycleLeft -lt 0) { break }
+                                $keys = New-Object System.Collections.Generic.List[int]
+                                foreach ($one in @($pk[$i], $pk[$j], $pk[$k])) { foreach ($key in $one) { if (-not $keys.Contains($key)) { $keys.Add($key) } } }
+                                $groups3 = [int[]]@($groupA, $groupB, $groupC)
+                                $before = Get-PartVector $S $groups3 $keys.ToArray()
+                                Move-StatePerson $S $i $groupB; Move-StatePerson $S $j $groupC; Move-StatePerson $S $k $groupA
+                                $after = Get-PartVector $S $groups3 $keys.ToArray()
+                                if ((Compare-Vector $after $before) -lt 0) { $improved = $true; break }
+                                Move-StatePerson $S $k $groupC; Move-StatePerson $S $j $groupB; Move-StatePerson $S $i $groupA
                             }
                         }
                     }
@@ -1399,7 +1775,9 @@ function Invoke-CourseAssignment($Model, [int]$CourseIdx) {
             }
         }
     }
-    for ($i = 0; $i -lt $n; $i++) { $Model.Assign[$members[$i]] = $Model.Groups[$groupIdx[$pg[$i]]].No }
+    for ($i = 0; $i -lt $n; $i++) { $Model.Assign[$memberList[$i]] = $Model.Groups[$S.groupIdx[$pg[$i]]].No }
+    # 옮기기로 한 명 많은 조가 바뀌었을 수 있어 정원을 실제 인원으로 맞춥니다(과정 안 인원 차는 1 이하 그대로).
+    for ($g = 0; $g -lt $GN; $g++) { $Model.Groups[$S.groupIdx[$g]].Cap = $size[$g] }
 }
 
 function Invoke-Assignment($Model) {
@@ -1419,38 +1797,32 @@ function Get-CourseRange($Model, [int]$Course) {
     return ('{0}~{1}조' -f $nos[0], $nos[-1])
 }
 
+$script:KindText = @{ unavoidable = '피할 수 없음'; missing_data = '자료 부족'; staff_edit = '직원 수정 때문'; not_found = '프로그램이 못 찾음'; tradeoff = '다른 기준과 맞섬(추정)' }
+
+function Set-ViolationKind($Row, [string]$Kind, [string]$Edit) {
+    $Row.kind = $Kind
+    $Row.kind_text = $script:KindText[$Kind]
+    $Row.edit = $Edit
+    $prefix = ''
+    if ($Kind -eq 'staff_edit') { $prefix = '직원이 고친 결과입니다(' + $Edit + '). ' }
+    elseif ($Kind -eq 'not_found') { $prefix = '피할 수 있었는데 프로그램이 더 나은 배정을 찾지 못했습니다. ' }
+    elseif ($Kind -eq 'tradeoff') { $prefix = '센터 기준(4·5)을 지키면서 이 조를 더 고르게 하는 배정을 프로그램이 찾지 못했습니다. 그런 배정이 없을 수도 있습니다(추정). ' }
+    $Row.why = ($prefix + $Row.reason).Trim()
+}
+
 function New-Violation($Model, [int]$No, [int]$Course, [string]$Criterion, [string]$What, [string]$Why, [string]$Kind, [string]$Signature, [int]$Excess = 0) {
-    $edit = ''
-    if ($Kind -eq 'avoidable') {
-        $Kind = 'not_found'
-        if ($No -gt 0 -and $Model.TouchedGroups.ContainsKey($No)) {
-            $Kind = 'staff_edit'
-            $edit = ($Model.TouchedGroups[$No] | Select-Object -Unique) -join ', '
-        }
-    }
-    $kindText = @{ unavoidable = '피할 수 없음'; missing_data = '자료 부족'; staff_edit = '직원 수정 때문'; not_found = '프로그램이 못 찾음' }[$Kind]
-    if ($Kind -eq 'staff_edit') { $Why = '직원이 고친 결과입니다(' + $edit + '). ' + $Why }
-    elseif ($Kind -eq 'not_found') { $Why = '피할 수 있었는데 프로그램이 더 나은 배정을 찾지 못했습니다. ' + $Why }
+    if ($Kind -eq 'avoidable') { $Kind = 'not_found' }
     $groupText = '-'
     if ($No -gt 0) { $groupText = '{0}조' -f $No }
     elseif ($No -lt 0) { $groupText = Get-CourseRange $Model $Course }
     $courseText = ''
     if ($Course -ge 0) { $courseText = $Model.Courses[$Course] }
-    return [ordered]@{
-        group = $groupText; group_no = $No; course = $courseText; criterion = $Criterion; what = $What; why = $Why.Trim()
-        kind = $Kind; kind_text = $kindText; edit = $edit; excess = $Excess; signature = $Signature
+    $row = [ordered]@{
+        group = $groupText; group_no = $No; course = $courseText; course_index = $Course; criterion = $Criterion; what = $What; why = ''
+        kind = ''; kind_text = ''; edit = ''; excess = $Excess; signature = $Signature; reason = $Why.Trim()
     }
-}
-
-function Test-ShareBound([long]$Part, [long]$Known, [long]$CourseA, [long]$CourseTotal) {
-    # 비율대로 나눈 몫의 내림·올림 사이이면 대등으로 봅니다. 가능한 가장 대등한 차이도 함께 돌려줍니다.
-    $numerator = $CourseA * $Known
-    $lo = [long][Math]::Floor([double]$numerator / $CourseTotal)
-    $hi = [long][Math]::Ceiling([double]$numerator / $CourseTotal)
-    $best = [long]::MaxValue
-    for ($x = $lo; $x -le $hi; $x++) { $best = [Math]::Min($best, [Math]::Abs(2 * $x - $Known)) }
-    $inShare = ($Part -ge $lo -and $Part -le $hi)
-    return @{ inside = $inShare; best = $best; lo = $lo; hi = $hi }
+    Set-ViolationKind $row $Kind ''
+    return $row
 }
 
 function Test-GroupCriteria($Model) {
@@ -1459,6 +1831,7 @@ function Test-GroupCriteria($Model) {
     foreach ($group in $Model.Groups) {
         $groupsByNo[$group.No] = @{ No = $group.No; Course = $group.Course; Members = (New-Object System.Collections.Generic.List[object]); Leaders = (New-Object System.Collections.Generic.List[object]) }
     }
+    $memberIndex = @{}
     for ($p = 0; $p -lt $Model.People.Count; $p++) {
         $no = $Model.Assign[$p]
         if ($groupsByNo.ContainsKey($no)) { $groupsByNo[$no].Members.Add($Model.People[$p]) }
@@ -1470,6 +1843,7 @@ function Test-GroupCriteria($Model) {
         else { $spare.Add($Model.Leaders[$l]) }
     }
     $stats = [ordered]@{ center_excess_total = 0; center_excess_minimum = 0 }
+    $measures = New-Object System.Collections.Generic.List[object]
     for ($c = 0; $c -lt $Model.Courses.Count; $c++) {
         $groups = @($Model.Groups | Where-Object { $_.Course -eq $c } | ForEach-Object { $groupsByNo[$_.No] })
         if ($groups.Count -eq 0) { continue }
@@ -1499,198 +1873,180 @@ function Test-GroupCriteria($Model) {
                 }
             }
         }
+        # 이 과정 조에 실제로 들어 있는 사람으로 계산 상태를 만듭니다.
+        $memberList = New-Object System.Collections.Generic.List[int]
+        $placedList = New-Object System.Collections.Generic.List[int]
+        $localNo = @{}
+        for ($g = 0; $g -lt $groups.Count; $g++) { $localNo[[int]$groups[$g].No] = $g }
+        for ($p = 0; $p -lt $Model.People.Count; $p++) {
+            $no = $Model.Assign[$p]
+            if ($localNo.ContainsKey($no)) { $memberList.Add($p); $placedList.Add($localNo[$no]) }
+        }
+        $S = New-CourseState $Model $c $memberList.ToArray() $placedList.ToArray()
+        $M = Get-CourseMeasure $S
+        $measures.Add(@{ course = $c; state = $S; measure = $M })
         $all = @($groups | ForEach-Object { $_.Members } | ForEach-Object { $_ })
-        # 기준 3: 남녀
-        [long]$courseMen = @($all | Where-Object { $_.Gender -eq 0 }).Count
-        [long]$courseWomen = @($all | Where-Object { $_.Gender -eq 1 }).Count
-        if ($courseMen + $courseWomen -gt 0 -and ($courseMen -eq 0 -or $courseWomen -eq 0)) {
-            $only = '여자'
-            if ($courseWomen -eq 0) { $only = '남자' }
-            if (@($groups | Where-Object { @($_.Members | Where-Object { $_.Gender -lt 2 }).Count -ge 2 }).Count -gt 0) {
-                $rows.Add((New-Violation $Model -1 $c '3' ('이 과정은 성별을 아는 사람이 모두 {0}' -f $only) '과정을 섞지 않으므로 남녀를 맞출 수 없습니다.' 'unavoidable' ('3|course|{0}' -f $c)))
-            }
-        }
-        foreach ($group in $groups) {
-            $men = [long]@($group.Members | Where-Object { $_.Gender -eq 0 }).Count
-            $women = [long]@($group.Members | Where-Object { $_.Gender -eq 1 }).Count
-            $unknownCount = @($group.Members | Where-Object { $_.Gender -eq 2 }).Count
-            if ($unknownCount -gt 0) {
-                $rows.Add((New-Violation $Model $group.No $c '3' ('성별 모름 {0}명' -f $unknownCount) '성별 칸이 비었거나 알아볼 수 없어 남녀 계산에서 따로 셌습니다.' 'missing_data' ('3|unknown|{0}' -f $group.No)))
-            }
-            if ($courseMen -gt 0 -and $courseWomen -gt 0 -and ($men + $women) -ge 1) {
-                $bound = Test-ShareBound $men ($men + $women) $courseMen ($courseMen + $courseWomen)
-                $balanced = [Math]::Abs($men - $women) -le (($men + $women) % 2)
-                if (-not $bound.inside -and -not $balanced) {
-                    $rows.Add((New-Violation $Model $group.No $c '3' ('남 {0}·여 {1}' -f $men, $women) ('과정 전체가 남 {0}·여 {1}이라 이 조는 남 {2}~{3}명이면 대등합니다.' -f $courseMen, $courseWomen, $bound.lo, $bound.hi) 'avoidable' ('3|{0}' -f $group.No)))
-                }
-                elseif ($bound.best -ge 2 -and -not $balanced) {
-                    $rows.Add((New-Violation $Model $group.No $c '3' ('남 {0}·여 {1}' -f $men, $women) ('과정 전체가 남 {0}·여 {1}이라 이 조에서 이보다 대등하게 할 수 없습니다.' -f $courseMen, $courseWomen) 'unavoidable' ('3|share|{0}' -f $group.No)))
+        # 기준 3: 남녀, 기준 2: 연령
+        foreach ($spec in @(
+                @{ criterion = '3'; kind = 'gender'; field = 'Gender'; a = '남'; b = '여'; one = '남자'; other = '여자'; states = $M.genderState; minKnown = 1; label = '성별' },
+                @{ criterion = '2'; kind = 'age'; field = 'AgeGroup'; a = '연령1'; b = '연령2'; one = ''; other = ''; states = $M.ageState; minKnown = 2; label = '연령' })) {
+            $field = $spec.field
+            [long]$courseA = @($all | Where-Object { $_.$field -eq 0 }).Count
+            [long]$courseB = @($all | Where-Object { $_.$field -eq 1 }).Count
+            if ($courseA + $courseB -gt 0 -and ($courseA -eq 0 -or $courseB -eq 0)) {
+                if (@($groups | Where-Object { @($_.Members | Where-Object { $_.$field -lt 2 }).Count -ge 2 }).Count -gt 0) {
+                    if ($spec.kind -eq 'gender') {
+                        $only = '여자'
+                        if ($courseB -eq 0) { $only = '남자' }
+                        $rows.Add((New-Violation $Model -1 $c '3' ('이 과정은 성별을 아는 사람이 모두 {0}' -f $only) '과정을 섞지 않으므로 남녀를 맞출 수 없습니다.' 'unavoidable' ('3|course|{0}' -f $c)))
+                    }
+                    else {
+                        $rows.Add((New-Violation $Model -1 $c '2' '이 과정은 나이를 아는 사람이 모두 한 연령 그룹' '나이가 모두 같거나 기준 나이의 한쪽에만 있어 섞을 수 없습니다.' 'unavoidable' ('2|course|{0}' -f $c)))
+                    }
                 }
             }
-        }
-        # 기준 2: 연령
-        [long]$courseYoung = @($all | Where-Object { $_.AgeGroup -eq 0 }).Count
-        [long]$courseOld = @($all | Where-Object { $_.AgeGroup -eq 1 }).Count
-        if ($courseYoung + $courseOld -gt 0 -and ($courseYoung -eq 0 -or $courseOld -eq 0)) {
-            if (@($groups | Where-Object { @($_.Members | Where-Object { $_.AgeGroup -lt 2 }).Count -ge 2 }).Count -gt 0) {
-                $rows.Add((New-Violation $Model -1 $c '2' '이 과정은 나이를 아는 사람이 모두 한 연령 그룹' '나이가 모두 같거나 기준 나이의 한쪽에만 있어 섞을 수 없습니다.' 'unavoidable' ('2|course|{0}' -f $c)))
-            }
-        }
-        foreach ($group in $groups) {
-            $young = [long]@($group.Members | Where-Object { $_.AgeGroup -eq 0 }).Count
-            $old = [long]@($group.Members | Where-Object { $_.AgeGroup -eq 1 }).Count
-            $unknownCount = @($group.Members | Where-Object { $_.AgeGroup -eq 2 }).Count
-            if ($unknownCount -gt 0) {
-                $rows.Add((New-Violation $Model $group.No $c '2' ('연령 모름 {0}명' -f $unknownCount) '생년월일·나이가 비었거나 알아볼 수 없어 연령 계산에서 따로 셌습니다.' 'missing_data' ('2|unknown|{0}' -f $group.No)))
-            }
-            if ($courseYoung -gt 0 -and $courseOld -gt 0 -and ($young + $old) -ge 2) {
-                $bound = Test-ShareBound $young ($young + $old) $courseYoung ($courseYoung + $courseOld)
-                $balanced = [Math]::Abs($young - $old) -le (($young + $old) % 2)
-                if (-not $bound.inside -and -not $balanced) {
-                    $rows.Add((New-Violation $Model $group.No $c '2' ('연령1 {0}·연령2 {1}' -f $young, $old) ('과정 전체가 연령1 {0}·연령2 {1}이라 이 조는 연령1 {2}~{3}명이면 섞인 것으로 봅니다.' -f $courseYoung, $courseOld, $bound.lo, $bound.hi) 'avoidable' ('2|{0}' -f $group.No)))
+            for ($g = 0; $g -lt $groups.Count; $g++) {
+                $group = $groups[$g]
+                [long]$a = @($group.Members | Where-Object { $_.$field -eq 0 }).Count
+                [long]$b = @($group.Members | Where-Object { $_.$field -eq 1 }).Count
+                $unknownCount = @($group.Members | Where-Object { $_.$field -eq 2 }).Count
+                if ($unknownCount -gt 0) {
+                    if ($spec.kind -eq 'gender') {
+                        $rows.Add((New-Violation $Model $group.No $c '3' ('성별 모름 {0}명' -f $unknownCount) '성별 칸이 비었거나 알아볼 수 없어 남녀 계산에서 따로 셌습니다.' 'missing_data' ('3|unknown|{0}' -f $group.No)))
+                    }
+                    else {
+                        $rows.Add((New-Violation $Model $group.No $c '2' ('연령 모름 {0}명' -f $unknownCount) '생년월일·나이가 비었거나 알아볼 수 없어 연령 계산에서 따로 셌습니다.' 'missing_data' ('2|unknown|{0}' -f $group.No)))
+                    }
                 }
-                elseif ($bound.best -ge 2 -and -not $balanced) {
-                    $rows.Add((New-Violation $Model $group.No $c '2' ('연령1 {0}·연령2 {1}' -f $young, $old) ('과정 전체가 연령1 {0}·연령2 {1}이라 이 조에서 이보다 고르게 할 수 없습니다.' -f $courseYoung, $courseOld) 'unavoidable' ('2|share|{0}' -f $group.No)))
+                $state = $spec.states[$g]
+                if ($state -eq 0) { continue }
+                $known = $a + $b
+                $lo = [long][Math]::Floor([double]($courseA * $known) / ($courseA + $courseB))
+                $hi = [long][Math]::Ceiling([double]($courseA * $known) / ($courseA + $courseB))
+                if ($spec.kind -eq 'gender') {
+                    $what = '남 {0}·여 {1}' -f $a, $b
+                    $range = '과정 전체가 남 {0}·여 {1}이라 이 조는 남 {2}~{3}명이면 대등합니다.' -f $courseA, $courseB, $lo, $hi
+                    $skew = '과정 전체가 남 {0}·여 {1}이라 이 조에서 이보다 대등하게 할 수 없습니다.' -f $courseA, $courseB
+                }
+                else {
+                    $what = '연령1 {0}·연령2 {1}' -f $a, $b
+                    $range = '과정 전체가 연령1 {0}·연령2 {1}이라 이 조는 연령1 {2}~{3}명이면 섞인 것으로 봅니다.' -f $courseA, $courseB, $lo, $hi
+                    $skew = '과정 전체가 연령1 {0}·연령2 {1}이라 이 조에서 이보다 고르게 할 수 없습니다.' -f $courseA, $courseB
+                }
+                if ($state -eq 2) {
+                    $rows.Add((New-Violation $Model $group.No $c $spec.criterion $what $skew 'unavoidable' ('{0}|share|{1}' -f $spec.criterion, $group.No)))
+                }
+                else {
+                    $kind = 'tradeoff'
+                    if (Find-ShareWitness $S $g $spec.kind) { $kind = 'not_found' }
+                    $rows.Add((New-Violation $Model $group.No $c $spec.criterion $what $range $kind ('{0}|{1}' -f $spec.criterion, $group.No)))
                 }
             }
         }
-        # 기준 4: 같은 센터·따로 둘 묶음
-        $keyTotals = @{}
-        foreach ($person in $all) {
-            $keys = New-Object System.Collections.Generic.List[int]
-            if ($person.Center -ge 0) { $keys.Add($person.Center) }
-            foreach ($k in $person.Apart) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
-            foreach ($k in $keys) { if (-not $keyTotals.ContainsKey($k)) { $keyTotals[$k] = 0 }; $keyTotals[$k]++ }
-        }
-        $perKeyRows = @{}
-        $perKeyExcess = @{}
-        $perKeyMax = @{}
+        # 기준 4·5: 센터 묶음과 따로 둘 묶음. 조장을 그 조의 첫 사람으로 셉니다.
         foreach ($group in $groups) {
             $unknown = @($group.Members | Where-Object { $_.Center -lt 0 })
             if ($unknown.Count -gt 0) {
                 $rows.Add((New-Violation $Model $group.No $c '4' ('센터 모름 {0}명: {1}' -f $unknown.Count, (($unknown | ForEach-Object { $_.Display }) -join ', ')) '센터 칸이 비어 같은 센터인지 검사하지 못했습니다(기준 5도 마찬가지).' 'missing_data' ('4|unknown|{0}' -f $group.No)))
             }
-            $byKey = @{}
-            foreach ($person in $group.Members) {
-                $keys = New-Object System.Collections.Generic.List[int]
-                if ($person.Center -ge 0) { $keys.Add($person.Center) }
-                foreach ($k in $person.Apart) { if (-not $keys.Contains($k)) { $keys.Add($k) } }
-                foreach ($k in $keys) {
-                    if (-not $byKey.ContainsKey($k)) { $byKey[$k] = New-Object System.Collections.Generic.List[object] }
-                    $byKey[$k].Add($person)
-                }
-            }
-            foreach ($k in @($byKey.Keys | Sort-Object)) {
-                $list = $byKey[$k]
-                if (-not $perKeyMax.ContainsKey($k) -or $perKeyMax[$k] -lt $list.Count) { $perKeyMax[$k] = $list.Count }
-                if ($list.Count -lt 2) { continue }
-                if (-not $perKeyRows.ContainsKey($k)) { $perKeyRows[$k] = New-Object System.Collections.Generic.List[object]; $perKeyExcess[$k] = 0 }
-                $perKeyExcess[$k] += $list.Count - 1
-                $perKeyRows[$k].Add(@{ group = $group; list = $list })
-            }
         }
-        foreach ($k in @($keyTotals.Keys | Sort-Object)) {
-            $total = $keyTotals[$k]
-            $minimum = [Math]::Max(0, $total - $groupTotal)
-            $stats.center_excess_minimum += $minimum
-            if (-not $perKeyRows.ContainsKey($k)) { continue }
-            $stats.center_excess_total += $perKeyExcess[$k]
-            $fair = ($perKeyExcess[$k] -le $minimum -and $perKeyMax[$k] -le [Math]::Ceiling([double]$total / $groupTotal))
-            $info = $Model.KeyInfo[$k]
-            foreach ($entry in $perKeyRows[$k]) {
-                $names = ($entry.list | ForEach-Object { $_.Display }) -join ', '
-                if ($info.kind -eq 'center') { $what = '같은 센터 묶음 「{0}」 {1}명: {2}' -f $info.label, $entry.list.Count, $names }
-                else { $what = '따로 둘 묶음 「{0}」 {1}명: {2}' -f $info.label, $entry.list.Count, $names }
-                if ($fair) {
-                    $why = '이 과정에 이 묶음이 {0}명이고 조가 {1}개라 조마다 {2}명까지 겹칠 수밖에 없습니다.' -f $total, $groupTotal, [Math]::Ceiling([double]$total / $groupTotal)
-                    $rows.Add((New-Violation $Model $entry.group.No $c '4' $what $why 'unavoidable' ('4|{0}|{1}' -f $entry.group.No, $info.key) ($entry.list.Count - 1)))
+        for ($k = 0; $k -lt $S.K; $k++) {
+            if ($k -ge $S.keyGlobal.Count) { break }
+            $info = $Model.KeyInfo[$S.keyGlobal[$k]]
+            $stats.center_excess_total += $M.keyC[$k]
+            $stats.center_excess_minimum += $M.minC[$k]
+            $settled = ($M.keyC[$k] -eq $M.minC[$k] -and $M.keyQ[$k] -eq $M.minQ[$k])
+            $leaderGroups = 0
+            for ($g = 0; $g -lt $S.G; $g++) { if ($S.lead[$g][$k] -gt 0) { $leaderGroups++ } }
+            $people = $M.members[$k]
+            if ($settled) {
+                if ($leaderGroups -gt 0 -and $people -gt 0) {
+                    $why = '이 과정에 이 묶음 참가자가 {0}명, 조가 {1}개, 같은 묶음 조장이 있는 조가 {2}개입니다. 조장도 그 조의 한 사람으로 세면 겹침 {3}이 가장 적고 지금이 그 배치입니다(기준 4와 5가 맞섬: 조장 조에서 빼면 다른 조에 더 몰립니다).' -f $people, $groupTotal, $leaderGroups, $M.minC[$k]
                 }
                 else {
-                    $why = '이 과정에 이 묶음이 {0}명이고 조가 {1}개라 겹치지 않게(또는 덜 겹치게) 나눌 수 있습니다.' -f $total, $groupTotal
-                    $rows.Add((New-Violation $Model $entry.group.No $c '4' $what $why 'avoidable' ('4|{0}|{1}' -f $entry.group.No, $info.key) ($entry.list.Count - 1)))
+                    $why = '이 과정에 이 묶음이 {0}명이고 조가 {1}개라 조마다 {2}명까지 겹칠 수밖에 없습니다.' -f $people, $groupTotal, [Math]::Ceiling([double]$people / $groupTotal)
+                }
+                $kind = 'unavoidable'
+            }
+            else {
+                if ($M.keyC[$k] -gt $M.minC[$k]) {
+                    $why = '이 과정에 이 묶음 참가자가 {0}명, 조가 {1}개(같은 묶음 조장이 있는 조 {2}개)라 겹침을 {3}까지 줄일 수 있는데 지금은 {4}입니다.' -f $people, $groupTotal, $leaderGroups, $M.minC[$k], $M.keyC[$k]
+                }
+                else {
+                    $why = '겹침 수는 가장 적지만 한 조에 더 몰려 있습니다. 더 고르게 나눌 수 있습니다.'
+                }
+                $kind = 'avoidable'
+            }
+            for ($g = 0; $g -lt $S.G; $g++) {
+                $group = $groups[$g]
+                $x = $S.cnt[$g][$k]
+                $same = @($group.Members | Where-Object { $_.Center -eq $S.keyGlobal[$k] -or $_.Apart.Contains($S.keyGlobal[$k]) })
+                $names = ($same | ForEach-Object { $_.Display }) -join ', '
+                $keyLeaders = @($group.Leaders | Where-Object { $_.Center -eq $S.keyGlobal[$k] -or $_.Apart.Contains($S.keyGlobal[$k]) })
+                if ($info.kind -eq 'center') {
+                    if ($x -ge 2) {
+                        $rows.Add((New-Violation $Model $group.No $c '4' ('같은 센터 묶음 「{0}」 {1}명: {2}' -f $info.label, $x, $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) ($x - 1)))
+                    }
+                    if ($x -ge 1) {
+                        foreach ($leader in $keyLeaders) {
+                            if ($leader.Center -ne $S.keyGlobal[$k]) { continue }
+                            $rows.Add((New-Violation $Model $group.No $c '5' ('조장 {0}(「{1}」)과 같은 센터 참가자 {2}명: {3}' -f $leader.Display, $info.label, $x, $names) $why $kind ('5|{0}|{1}|{2}' -f $group.No, $info.key, $leader.Row) $x))
+                        }
+                    }
+                }
+                else {
+                    $leaderText = ''
+                    if ($keyLeaders.Count -gt 0) { $leaderText = ' 조장 ' + (($keyLeaders | ForEach-Object { $_.Display }) -join ', ') + ' 포함' }
+                    if ($x -ge 2 -or ($x -ge 1 -and $keyLeaders.Count -gt 0)) {
+                        $excess = $x - 1
+                        if ($keyLeaders.Count -gt 0) { $excess = $x }
+                        $rows.Add((New-Violation $Model $group.No $c '4' ('따로 둘 묶음 「{0}」{1} {2}명: {3}' -f $info.label, $leaderText, ($x + $keyLeaders.Count), $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) $excess))
+                    }
                 }
             }
         }
-        # 기준 5: 조장과 같은 센터
-        $leaderKeyGroups = @{}
-        foreach ($group in $groups) {
-            foreach ($leader in $group.Leaders) {
-                if ($leader.Center -ge 0) {
-                    if (-not $leaderKeyGroups.ContainsKey($leader.Center)) { $leaderKeyGroups[$leader.Center] = @{} }
-                    $leaderKeyGroups[$leader.Center][$group.No] = $true
-                }
-            }
-        }
-        $centerTotals = @{}
-        foreach ($person in $all) { if ($person.Center -ge 0) { if (-not $centerTotals.ContainsKey($person.Center)) { $centerTotals[$person.Center] = 0 }; $centerTotals[$person.Center]++ } }
-        $conflicts = @{}
-        $conflictRows = @{}
+        # 기준 5: 조장 없음(조장 목록이 있을 때만), 조장 센터 모름
         foreach ($group in $groups) {
             if ($group.Leaders.Count -eq 0) {
-                $available = (Get-Items $Model.Leaders).Count
+                if (-not $Model.HasLeaderList) { continue }
                 $kind = 'avoidable'
                 $why = '조장 목록에 남는 조장이 있는데 이 조에 조장이 없습니다.'
                 if ($spare.Count -eq 0) { $kind = 'unavoidable'; $why = '조장 수가 조 수보다 적습니다.' }
-                if ($available -eq 0) { $why = '조장 목록이 없습니다.' }
                 $rows.Add((New-Violation $Model $group.No $c '5' '조장 없음' $why $kind ('5|none|{0}' -f $group.No)))
                 continue
             }
             foreach ($leader in $group.Leaders) {
                 if ($leader.Center -lt 0) {
                     $rows.Add((New-Violation $Model $group.No $c '5' ('조장 {0} 센터 모름' -f $leader.Display) '조장 목록의 센터가 비어 검사하지 못했습니다.' 'missing_data' ('5|unknown|{0}|{1}' -f $group.No, $leader.Row)))
-                    continue
-                }
-                $same = @($group.Members | Where-Object { $_.Center -eq $leader.Center })
-                if ($same.Count -eq 0) { continue }
-                if (-not $conflicts.ContainsKey($leader.Center)) { $conflicts[$leader.Center] = 0; $conflictRows[$leader.Center] = New-Object System.Collections.Generic.List[object] }
-                $conflicts[$leader.Center] += $same.Count
-                $conflictRows[$leader.Center].Add(@{ group = $group; leader = $leader; same = $same })
-            }
-        }
-        foreach ($k in @($conflictRows.Keys | Sort-Object)) {
-            $total = 0
-            if ($centerTotals.ContainsKey($k)) { $total = $centerTotals[$k] }
-            $leaderGroups = $leaderKeyGroups[$k].Count
-            $floor = [int][Math]::Floor([double]$total / $groupTotal)
-            $remainder = $total % $groupTotal
-            $lowerBound = $leaderGroups * $floor + [Math]::Max(0, $remainder - ($groupTotal - $leaderGroups))
-            $fair = ($conflicts[$k] -le $lowerBound)
-            foreach ($entry in $conflictRows[$k]) {
-                $what = '조장 {0}(「{1}」)과 같은 센터 참가자 {2}명: {3}' -f $entry.leader.Display, $Model.KeyInfo[$k].label, $entry.same.Count, (($entry.same | ForEach-Object { $_.Display }) -join ', ')
-                if ($fair) {
-                    $why = '이 과정에 「{0}」 참가자가 {1}명, 조가 {2}개이고 그 센터 조장이 {3}개 조에 있어 기준 4를 지키면 피할 수 없습니다.' -f $Model.KeyInfo[$k].label, $total, $groupTotal, $leaderGroups
-                    $rows.Add((New-Violation $Model $entry.group.No $c '5' $what $why 'unavoidable' ('5|{0}|{1}' -f $entry.group.No, $entry.leader.Row)))
-                }
-                else {
-                    $why = '이 센터 참가자를 조장이 다른 조로 옮기거나 조장을 바꾸면 피할 수 있습니다.'
-                    $rows.Add((New-Violation $Model $entry.group.No $c '5' $what $why 'avoidable' ('5|{0}|{1}' -f $entry.group.No, $entry.leader.Row)))
                 }
             }
         }
     }
     foreach ($leader in $spare) {
-        $why = '조장이 조 수보다 많습니다.'
-        $kind = 'unavoidable'
-        $rows.Add((New-Violation $Model 0 $leader.Course '5' ('남는 조장 {0}' -f $leader.Display) $why $kind ('5|spare|{0}' -f $leader.Row)))
+        $rows.Add((New-Violation $Model 0 $leader.Course '5' ('남는 조장 {0}' -f $leader.Display) '조장이 조 수보다 많습니다.' 'unavoidable' ('5|spare|{0}' -f $leader.Row)))
     }
-    # 조 번호 → 기준 순서로 보여 줍니다(같은 자리는 검사한 순서 그대로).
+    return @{ rows = (Get-SortedViolations $Model $rows); stats = $stats; measures = $measures }
+}
+
+function Get-SortedViolations($Model, $Rows) {
+    # 조 번호 → 기준 → 묶음 이름(서수) 순서. 같은 자리는 검사한 순서 그대로.
     $order = @{ '1' = 1; '인원' = 2; '2' = 4; '3' = 3; '4' = 5; '5' = 6 }
-    $keys = New-Object string[] $rows.Count
-    $items = $rows.ToArray()
+    $items = (Get-Items $Rows)
+    $keys = New-Object string[] $items.Count
     for ($i = 0; $i -lt $items.Count; $i++) {
         $no = $items[$i].group_no
         if ($no -lt 0) {
-            $first = @($Model.Groups | Where-Object { $_.Course -eq ([Array]::IndexOf($Model.Courses.ToArray(), $items[$i].course)) } | Select-Object -First 1)
+            $first = @($Model.Groups | Where-Object { $_.Course -eq $items[$i].course_index } | Select-Object -First 1)
             $no = 0
             if ($first.Count -gt 0) { $no = $first[0].No }
         }
         elseif ($no -eq 0) { $no = 999 }
-        $keys[$i] = '{0:D3}|{1}|{2:D5}' -f $no, $order[[string]$items[$i].criterion], $i
+        $keys[$i] = '{0:D3}|{1}|{2}|{3:D5}' -f $no, $order[[string]$items[$i].criterion], $items[$i].signature, $i
     }
     [Array]::Sort([Array]$keys, [Array]$items, [Collections.IComparer][StringComparer]::Ordinal)
-    $sortedRows = New-Object System.Collections.Generic.List[object]
-    foreach ($item in $items) { $sortedRows.Add($item) }
-    return @{ rows = $sortedRows; stats = $stats }
+    $sorted = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $items) { $sorted.Add($item) }
+    return , $sorted
 }
 
 # ---------- 결과 만들기 ----------
@@ -1751,7 +2107,7 @@ function Get-Summary($Model, $Check) {
 }
 
 function Get-KindCounts($Rows) {
-    $counts = [ordered]@{ unavoidable = 0; missing_data = 0; staff_edit = 0; not_found = 0 }
+    $counts = [ordered]@{ unavoidable = 0; missing_data = 0; staff_edit = 0; not_found = 0; tradeoff = 0 }
     foreach ($row in $Rows) { $counts[$row.kind]++ }
     return $counts
 }
@@ -1760,11 +2116,12 @@ function Get-DraftMarkdown($Model, $Summary, $Check, [string]$RoundName, [string
     $lines = New-Object System.Collections.Generic.List[string]
     $rows = (Get-Items $Check.rows)
     $kinds = Get-KindCounts $rows
-    $real = $kinds.unavoidable + $kinds.staff_edit + $kinds.not_found
+    $real = $kinds.unavoidable + $kinds.staff_edit + $kinds.not_found + $kinds.tradeoff
     $lines.Add(('# {0} 조 배정 초안 {1}' -f $RoundName, $VersionName))
     $lines.Add('')
-    $lines.Add(('**결론**: 참가자 {0}명을 {1}개 조로 나눴습니다. 기준 어긋남 {2}건(피할 수 없음 {3}, 직원 수정 때문 {4}, 프로그램이 못 찾음 {5}), 자료 부족 {6}건, 배정 못 한 사람 {7}명.' -f
-        $Model.People.Count, $Model.Groups.Count, $real, $kinds.unavoidable, $kinds.staff_edit, $kinds.not_found, $kinds.missing_data, $Model.Unassigned.Count))
+    $lines.Add(('**결론**: 참가자 {0}명을 {1}개 조로 나눴습니다. 기준 어긋남 {2}건(피할 수 없음 {3}, 다른 기준과 맞섬(추정) {4}, 직원 수정 때문 {5}, 프로그램이 못 찾음 {6}), 자료 부족 {7}건, 배정 못 한 사람 {8}명.' -f
+        $Model.People.Count, $Model.Groups.Count, $real, $kinds.unavoidable, $kinds.tradeoff, $kinds.staff_edit, $kinds.not_found, $kinds.missing_data, $Model.Unassigned.Count))
+    if (-not $Model.HasLeaderList) { $lines.Add(''); $lines.Add('조장 목록 없음 — 기준 5는 검사하지 않음.') }
     $lines.Add('')
     $lines.Add(('- 회차 시작일: {0}{1}' -f $Info.event_date, $(if ($Info.event_date_source -eq 'today') { ' (말해 주지 않아 오늘로 계산)' } else { '' })))
     $lines.Add(('- 조 수: {0}' -f $Info.basis))
@@ -1794,9 +2151,10 @@ function Get-DraftMarkdown($Model, $Summary, $Check, [string]$RoundName, [string
         $lines.Add('')
         foreach ($edit in $Changes.edits) { $lines.Add('- ' + $edit) }
         foreach ($moved in $Changes.moved) { $lines.Add(('- 옮긴 사람: {0} {1}조 → {2}' -f $moved.name, $moved.from, $moved.to)) }
-        $lines.Add(('- 이번 수정으로 생긴 어긋남 {0}건, 없어진 어긋남 {1}건' -f @($Changes.new_violations).Count, @($Changes.resolved_violations).Count))
+        $lines.Add(('- 이번 수정으로 생긴 어긋남 {0}건, 없어진 어긋남 {1}건, 분류가 바뀐 줄 {2}건' -f @($Changes.new_violations).Count, @($Changes.resolved_violations).Count, @($Changes.reclassified).Count))
         foreach ($item in $Changes.new_violations) { $lines.Add('  - 생김: ' + $item) }
         foreach ($item in $Changes.resolved_violations) { $lines.Add('  - 없어짐: ' + $item) }
+        foreach ($item in $Changes.reclassified) { $lines.Add('  - 분류 바뀜: ' + $item) }
     }
     $lines.Add('')
     $lines.Add(('## 배정 못 한 사람 ({0}명)' -f $Model.Unassigned.Count))
@@ -1856,7 +2214,12 @@ function Open-RoundState([string]$Work, [string]$RoundName, [bool]$Create) {
     $null = Get-SafeItem $lockPath $false $true
     try { $script:Streams.Add([IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)) }
     catch [IO.IOException] { Stop-Group 'round_busy' }
-    $events = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -cmatch '\A[0-9]{8}\.json\z' } | Sort-Object Name)
+    $events = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -cmatch '\A[0-9]{8}\.json\z' })
+    $events = @($events | ForEach-Object { $_ })
+    $eventNames = [string[]]@($events | ForEach-Object { $_.Name })
+    $eventArray = [object[]]$events
+    [Array]::Sort([Array]$eventNames, [Array]$eventArray, [Collections.IComparer][StringComparer]::Ordinal)
+    $events = $eventArray
     $state = $null
     if ($events.Count -gt 0) {
         $latest = $events[-1]
@@ -1909,15 +2272,13 @@ function Get-Inputs([string]$Work, [string]$RoundName, $Paths, [string]$EventTex
     $config = Read-GroupConfig $Work
     $event = Get-EventDate $EventText
     if (-not $Paths.roster) { Stop-Group 'invalid_arguments' }
-    $rosterPath = [IO.Path]::GetFullPath($Paths.roster)
-    $null = Get-SafeItem $rosterPath $false
+    $rosterPath = Assert-InputPath $Paths.roster
     $rosterTable = Read-SourceTable $rosterPath $Paths.roster_sheet $Paths.columns '명단' $config @('name', 'gender', 'birth', 'birth_year', 'age', 'course', 'center', 'status', 'apart')
     $leaderTable = $null
     $leaderPath = ''
     if ($Paths.leaders) {
-        $leaderPath = [IO.Path]::GetFullPath($Paths.leaders)
-        $null = Get-SafeItem $leaderPath $false
-        $leaderTable = Read-SourceTable $leaderPath $Paths.leaders_sheet $Paths.leader_columns '조장 목록' $config @('name', 'center', 'gender', 'course', 'group', 'status')
+        $leaderPath = Assert-InputPath $Paths.leaders
+        $leaderTable = Read-SourceTable $leaderPath $Paths.leaders_sheet $Paths.leader_columns '조장 목록' $config @('name', 'center', 'gender', 'course', 'group', 'status', 'apart')
     }
     $apart = Read-ApartFile $Work $RoundName
     $model = New-Model $config $rosterTable $leaderTable $event.date $apart.lines
@@ -2067,19 +2428,58 @@ function Restore-Layout($Model, $Review) {
     }
 }
 
+# 직원 수정 뒤의 분류: 앞 버전 줄과 (조, 기준, 묶음) 확인 이름으로 짝을 맞춥니다.
+#   - 이번 요청의 수정이 닿은 과정: 「피할 수 없음」·「자료 부족」이 아닌 줄은 「직원 수정 때문」(그 과정에 닿은 수정 번호 모두).
+#     다만 앞 버전에 똑같은 줄(무엇이 까지 같음)이 있었으면 앞 분류를 그대로 둡니다.
+#   - 수정이 닿지 않은 과정: 앞 버전에 같은 줄이 있으면 앞 분류를 그대로 둡니다.
+function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string]$VersionName) {
+    $prefix = $VersionName
+    $courseOfNo = @{}
+    foreach ($group in $Model.Groups) { $courseOfNo[[int]$group.No] = [int]$group.Course }
+    $nowCourses = @{}
+    $courseEdits = @{}
+    foreach ($item in (Get-Items $EditHistory)) {
+        $label = [string]$item.label
+        foreach ($no in (Get-Items $item.groups)) {
+            if (-not $courseOfNo.ContainsKey([int]$no)) { continue }
+            $course = $courseOfNo[[int]$no]
+            if (-not $courseEdits.ContainsKey($course)) { $courseEdits[$course] = New-Object System.Collections.Generic.List[string] }
+            if (-not $courseEdits[$course].Contains($label)) { $courseEdits[$course].Add($label) }
+            if ($label.StartsWith($prefix + ' ', [StringComparison]::Ordinal)) { $nowCourses[$course] = $true }
+        }
+    }
+    $old = @{}
+    foreach ($row in (Get-Items $Previous.review.violations)) { $old[[string]$row.signature] = $row }
+    foreach ($row in $Check.rows) {
+        if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'missing_data') { continue }
+        $before = $null
+        if ($old.ContainsKey($row.signature)) { $before = $old[$row.signature] }
+        $keep = $before -and @('not_found', 'tradeoff', 'staff_edit') -ccontains [string]$before.kind
+        if ($nowCourses.ContainsKey([int]$row.course_index)) {
+            if ($keep -and [string]$before.what -ceq $row.what) { Set-ViolationKind $row ([string]$before.kind) ([string]$before.edit) }
+            else { Set-ViolationKind $row 'staff_edit' ($courseEdits[[int]$row.course_index] -join ', ') }
+        }
+        elseif ($keep) { Set-ViolationKind $row ([string]$before.kind) ([string]$before.edit) }
+    }
+}
+
 function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $Previous, $Changes, $EditHistory, [string]$BaseVersion) {
     $roundDir = Get-ResultRoundDir $Work $RoundName $true
     $versionName = Get-NextVersionName $roundDir
     if (-not $BaseVersion) { $BaseVersion = $versionName }
     $check = Test-GroupCriteria $Model
+    if ($Previous -and (Get-Items $EditHistory).Count -gt 0) { Set-EditClassification $Model $check $Previous $EditHistory $versionName }
     $summary = Get-Summary $Model $check
     $info = @{ event_date = $Inputs.event.date.ToString('yyyy-MM-dd'); event_date_source = $Inputs.event.source; basis = $Decision.basis }
     $changeRecord = $null
     if ($Previous) {
         $oldSignatures = @{}
-        foreach ($row in (Get-Items $Previous.review.violations)) { $oldSignatures[$row.signature] = $row.what }
+        $oldRows = @{}
+        foreach ($row in (Get-Items $Previous.review.violations)) { $oldSignatures[$row.signature] = $row.what; $oldRows[$row.signature] = $row }
         $newSignatures = @{}
         foreach ($row in $check.rows) { $newSignatures[$row.signature] = $row.what }
+        $reclassified = @($check.rows | Where-Object { $oldRows.ContainsKey($_.signature) -and $oldRows[$_.signature].kind -cne $_.kind } | ForEach-Object {
+            '{0} 기준 {1}: {2} — {3} → {4}' -f $_.group, $_.criterion, $_.what, $oldRows[$_.signature].kind_text, $_.kind_text })
         $created = @($check.rows | Where-Object { -not $oldSignatures.ContainsKey($_.signature) } | ForEach-Object { '{0} 기준 {1}: {2}' -f $_.group, $_.criterion, $_.what })
         $resolved = @($Previous.review.violations | Where-Object { -not $newSignatures.ContainsKey($_.signature) } | ForEach-Object { '{0} 기준 {1}: {2}' -f $_.group, $_.criterion, $_.what })
         $oldAssign = @{}
@@ -2105,7 +2505,7 @@ function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $P
         if ($Changes) { $edits = (Get-Items $Changes) }
         $changeRecord = [ordered]@{
             previous_version = $Previous.version; edits = $edits; moved = $moved
-            new_violations = $created; resolved_violations = $resolved
+            new_violations = $created; resolved_violations = $resolved; reclassified = $reclassified
         }
     }
     $markdown = Get-DraftMarkdown $Model $summary $check $RoundName $versionName $info $changeRecord
@@ -2138,6 +2538,7 @@ function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $P
             unassigned = $Model.Unassigned.Count; needs_check = $Model.NeedsCheck.Count
         }
         violations_summary = (Get-KindCounts $check.rows)
+        leader_list = [bool]$Model.HasLeaderList
         center_excess = $check.stats
         violations = (Get-Items $check.rows)
         changes = $changeRecord
@@ -2159,7 +2560,7 @@ function Get-ReviewOutput($Built, [string]$RoundName, $Model) {
         state = 'pending'; round = $RoundName; version = $Built.version; digest = $Built.digest
         folder = ('결과/조배정/{0}/{1}' -f $RoundName, $Built.version)
         decision = $Built.review.decision; settings = $Built.review.settings; counts = $Built.review.counts
-        violations_summary = $Built.review.violations_summary; groups = $Built.summary; violations = $rows
+        violations_summary = $Built.review.violations_summary; leader_list = $Built.review.leader_list; groups = $Built.summary; violations = $rows
         unassigned = (Get-Items $Model.Unassigned); needs_check = (Get-Items $Model.NeedsCheck); changes = $Built.changes
         choices = @('1. 이대로 확정한다 (Confirm)', '2. 수정하고 다시 확인한다 (Update)', '취소')
         delivery = 'not_sent'
@@ -2321,13 +2722,7 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
     Restore-Layout $model $current.review
     Read-VersionAssignment $model $current.review
     $history = New-Object System.Collections.Generic.List[object]
-    foreach ($item in @($current.review.edit_history)) {
-        $history.Add($item)
-        foreach ($no in (Get-Items $item.groups)) {
-            if (-not $model.TouchedGroups.ContainsKey([int]$no)) { $model.TouchedGroups[[int]$no] = New-Object System.Collections.Generic.List[string] }
-            $model.TouchedGroups[[int]$no].Add([string]$item.label)
-        }
-    }
+    foreach ($item in (Get-Items $current.review.edit_history)) { $history.Add($item) }
     $nextVersion = Get-NextVersionName (Get-ResultRoundDir $Work $RoundName $false)
     $texts = New-Object System.Collections.Generic.List[string]
     $index = 0
@@ -2384,10 +2779,6 @@ function Invoke-Revise([string]$Work, [string]$RoundName) {
                 $texts.Add(('{0}: 조장 {1}을(를) {2}에서 {3}조로(그 조의 조장은 {2}로)' -f $label, $model.Leaders[$l].Display, $fromText, $to))
             }
             default { Stop-Group 'request_invalid' }
-        }
-        foreach ($no in $touched) {
-            if (-not $model.TouchedGroups.ContainsKey([int]$no)) { $model.TouchedGroups[[int]$no] = New-Object System.Collections.Generic.List[string] }
-            $model.TouchedGroups[[int]$no].Add($label)
         }
         $history.Add([ordered]@{ label = $label; text = $texts[$texts.Count - 1]; groups = @($touched) })
     }
