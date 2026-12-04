@@ -18,6 +18,9 @@ param(
     [string[]]$Keep,
     [string]$Items,
     [string]$Resend,
+    [string]$PrivacySha256,
+    [string]$ReviewSha256,
+    [string]$ContentSha256,
     [int]$Days = 14
 )
 
@@ -355,6 +358,7 @@ function New-NoticeDrafts {
     }
     $sessionData = $null
     $sessionSha = $null
+    $confirmed = $null
     $reference = $null
     $changeValues = $null
     $baseId = $now.ToString('yyyyMMdd-HHmmss', $script:NoticeInvariant)
@@ -369,6 +373,7 @@ function New-NoticeDrafts {
         if ($sessionId) {
             $sessionData = Read-NoticeSession $sessionId $types ([ref]$sessionSha)
             if (-not [string]::Equals($sessionData.work, $workName, [StringComparison]::Ordinal)) { Stop-Notice 'session_work_mismatch' '이 업무에 해당하는 회차를 골라 주세요.' }
+            $confirmed = Read-NoticeConfirmedSession $sessionData
         }
         if ($Prior) {
             $changeValues = $Prior.change_values
@@ -387,7 +392,7 @@ function New-NoticeDrafts {
                 }
             }
         }
-        $sessionValues = Get-NoticeSessionValues $sessionData $sessionOverrides
+        $sessionValues = Get-NoticeSessionValues $sessionData $confirmed $sessionOverrides
         $fillValues = Merge-NoticeValues $sessionValues $changeValues
         $matchesByTarget = New-NoticeMap
         foreach ($location in $locations) {
@@ -420,6 +425,7 @@ function New-NoticeDrafts {
         $types = Get-NoticeWorkBlanks @(Get-NoticeWorkBundles $workName)
         $sessionData = Read-NoticeSession $sessionId $types ([ref]$sessionSha)
         if (-not [string]::Equals($sessionData.work, $workName, [StringComparison]::Ordinal)) { Stop-Notice 'session_work_mismatch' '공지 묶음과 회차의 업무 이름이 다릅니다.' }
+        $confirmed = Read-NoticeConfirmedSession $sessionData
         $eligible = @($verified.messages | Where-Object { -not $_.change })
         $numbers = @($eligible.no)
         if ($Prior) {
@@ -428,7 +434,7 @@ function New-NoticeDrafts {
                 $sessionOverrides = Merge-NoticeRevisionValues $sessionOverrides $Revision.values $types -Session
             }
         } elseif ($Only) { $numbers = @(Get-NoticeNumberList $Only $numbers -Required) }
-        $sessionValues = Get-NoticeSessionValues $sessionData $sessionOverrides
+        $sessionValues = Get-NoticeSessionValues $sessionData $confirmed $sessionOverrides
         if ($numbers.Count -eq 0) { Stop-Notice 'item_missing' '이 묶음에서 회차 공지 글을 찾지 못했습니다.' }
         $draftItems = @(foreach ($message in $eligible) {
             if ($message.no -in $numbers) {
@@ -441,7 +447,7 @@ function New-NoticeDrafts {
     $drafts = [ordered]@{
         format = 'staff-notice-drafts/1'; id = ''; kind = $(if ($IsChange) { 'change' } else { 'session' })
         work = $workName; bundle = $reference; session = $sessionData.id; change = $(if ($IsChange) { $changeName } else { $null })
-        session_sha256 = $sessionSha; change_values = $changeValues; created_at = $now.ToString('o'); items = @()
+        session_sha256 = $sessionSha; session_confirmed_sha256 = $confirmed.sha256; change_values = $changeValues; created_at = $now.ToString('o'); items = @()
     }
     if ($sessionOverrides) { $drafts.session_overrides = $sessionOverrides }
     if ($Prior -and (Get-NoticeReviewKey $Prior) -cne (Get-NoticeReviewKey $drafts)) {
@@ -451,11 +457,10 @@ function New-NoticeDrafts {
 }
 
 function Get-NoticeSessionValues {
-    param($SessionData, $Overrides)
-    if (-not $Overrides) { return $SessionData.values }
-    # 검증된 원래 회차 파일의 값을 이 후보에서만 보정한다.
-    $combined = Merge-NoticeValues $SessionData.values $Overrides
-    return [pscustomobject]$combined
+    param($SessionData, $Confirmed, $Overrides)
+    $baseValues = if ($Confirmed.latest) { $Confirmed.latest.values } else { $SessionData.values }
+    if (-not $Overrides) { return $baseValues }
+    return [pscustomobject](Merge-NoticeValues $baseValues $Overrides)
 }
 
 function Merge-NoticeRevisionValues {
@@ -524,6 +529,7 @@ function New-NoticeRevision {
     foreach ($field in $prior.PSObject.Properties) { $drafts.Add($field.Name, $field.Value) }
     $now = [datetimeoffset]::Now
     $drafts.created_at = $now.ToString('o')
+    $drafts['session_confirmed_sha256'] = $previous.confirmed.sha256
     $draftItems = @(foreach ($item in $prior.items) {
         $number = [int]$item.no
         if ($revision.texts.ContainsKey($number)) {
@@ -919,6 +925,7 @@ function Get-NoticeCheck {
     $now = [datetimeoffset]::Now
     $today = $now.Date
     $sessionData = $null
+    $confirmed = $null
     $sessionChanged = $false
     if ($data.session) {
         $sessionSha = $null
@@ -929,13 +936,20 @@ function Get-NoticeCheck {
         $sessionChanged = -not $sessionData -or
             -not [string]::Equals($sessionData.work, $data.work, [StringComparison]::Ordinal) -or
             -not [string]::Equals($sessionSha, $data.session_sha256, [StringComparison]::Ordinal)
+        if ($sessionData -and -not $sessionChanged) {
+            $confirmed = Read-NoticeConfirmedSession $sessionData
+            $expected = Get-NoticeField $data 'session_confirmed_sha256' 'missing'
+            $isConfirmedDraft = $draft.sha256 -and $confirmed.latest.dir -ceq $relative -and
+                $confirmed.latest.manifest_sha256 -ceq $draft.sha256
+            if ($confirmed.sha256 -cne $expected -and -not $isConfirmedDraft) { $sessionChanged = $true }
+        }
     }
     $overrides = Get-NoticeField $data 'session_overrides'
     if ($null -ne $overrides -and (-not $data.session -or -not (Test-NoticeObject $overrides))) {
         Stop-Notice 'draft_invalid' '새 초안의 회차 값을 확인해 주세요.'
     }
-    $sessionValues = Get-NoticeSessionValues $sessionData $overrides
-    if ($sessionData -and $overrides) { $sessionData.values = $sessionValues }
+    $sessionValues = Get-NoticeSessionValues $sessionData $confirmed $overrides
+    if ($sessionData) { $sessionData.values = $sessionValues }
     $fillValues = Merge-NoticeValues $sessionValues $data.change_values
     $cache = New-NoticeMap
     $previousId = $null
@@ -972,6 +986,7 @@ function Get-NoticeCheck {
         $snapshots[[int]$item.no] = @{ text = $text; file_sha256 = $fileSha; bytes = $bytes }
         $context = Get-NoticeEntryContext $(if ($item.bundle) { $item.bundle } else { $data.bundle }) $item $fillValues $sessionData $cache $today
         $snapshots[[int]$item.no].basis_files = $context.basis_files
+        $snapshots[[int]$item.no].previous_values = $context.previous.values
         $slots = @(Get-NoticeSlotMatches $text $context)
         if (-not $previousId -and $context.previous) { $previousId = $context.previous.id }
         $targetType = 'unknown'
@@ -1060,7 +1075,7 @@ function Get-NoticeCheck {
     })
     return @{
         dir = $relative; snapshots = $snapshots; settings = $settings; data = $data
-        chain = $chain; manifest_sha256 = $draft.sha256
+        chain = $chain; manifest_sha256 = $draft.sha256; session_values = $sessionValues; confirmed = $confirmed
         check = [ordered]@{
             format = 'staff-notice-check/1'; drafts_id = $data.id; checked_at = $now.ToString('o')
             today = $today.ToString('yyyy-MM-dd', $script:NoticeInvariant); previous_session = $previousId; items = $items
@@ -1265,6 +1280,7 @@ function New-NoticeList {
     }
     if ($result.data.session) {
         $basis.Add("지식/공지/회차/$($result.data.session).json", $result.data.session_sha256)
+        $basis.Add($result.confirmed.relative, $result.confirmed.sha256)
     }
     foreach ($number in $numbers) {
         foreach ($row in $result.snapshots[$number].basis_files) {
@@ -1301,8 +1317,133 @@ function New-NoticeList {
     }
 }
 
+function Get-NoticePrivacyHash {
+    try {
+        $path = Resolve-NoticePath '기관설정/개인정보_규칙.md'
+        $bytes = [IO.File]::ReadAllBytes($path)
+        if ([string]::IsNullOrWhiteSpace($script:NoticeUtf8.GetString($bytes).TrimStart([char]0xFEFF))) {
+            throw '개인정보 규칙 없음'
+        }
+    } catch { Stop-Notice 'privacy_unavailable' '기관의 개인정보 규칙을 읽을 수 없습니다.' }
+    if ($PrivacySha256 -cnotmatch '\A[a-f0-9]{64}\z') {
+        Stop-Notice 'privacy_review_required' '내용을 확인하기 전에 현재 개인정보 규칙을 읽어 주세요.'
+    }
+    $hash = Get-NoticeHash $bytes
+    if ($PrivacySha256 -cne $hash) { Stop-Notice 'privacy_changed' '개인정보 규칙이 바뀌었습니다. 다시 읽고 검토해 주세요.' }
+    return $hash
+}
+
+function Get-NoticeContentBasis {
+    param($Result)
+    $privacy = Get-NoticePrivacyHash
+    $routes = @(foreach ($relative in @('기관설정/연쇄순서.md','내설정/연쇄순서.md')) {
+        $path = Resolve-NoticePath $relative
+        if ([IO.File]::Exists($path)) { Get-NoticeHash ([IO.File]::ReadAllBytes($path)) } else { 'missing' }
+    })
+    return [ordered]@{
+        dir = $Result.dir; manifest_sha256 = $Result.manifest_sha256; privacy_sha256 = $privacy
+        routes = $routes; route_source = $Result.chain.source; route_sha256 = $Result.chain.sha256
+        rooms_sha256 = $Result.settings.sha256; today = $Result.check.today
+        confirmed_session_sha256 = $Result.confirmed.sha256
+        items = @(foreach ($item in $Result.check.items) {
+            $snapshot = $Result.snapshots[[int]$item.no]
+            [ordered]@{
+                check = $item; file_sha256 = $snapshot.file_sha256; basis_files = $snapshot.basis_files
+                previous_values = $snapshot.previous_values
+            }
+        })
+    }
+}
+
+function Get-NoticeContentProof {
+    param($Basis)
+    return (Get-NoticeTextHash (ConvertTo-Json -InputObject $Basis -Depth 24 -Compress))
+}
+
+function Test-NoticeContentBlocked {
+    param($Item)
+    # 글자 수 상한은 자동 전송의 제약이다. 점검표와 발신의 막음은 그대로 둔다.
+    return (@($Item.findings | Where-Object { $_.level -ceq 'block' -and -not $_.kept -and $_.code -cne 'too_long' }).Count -gt 0)
+}
+
+function New-NoticeContentReview {
+    param($Result)
+    Assert-NoticeCurrentDraft $Result.data $Result.dir
+    $proof = Get-NoticeContentProof (Get-NoticeContentBasis $Result)
+    Write-NoticeCheck $Result
+    $review = Get-NoticeCheckOutput $Result
+    $review.session_values = $Result.session_values
+    $review.content_blocked = $false
+    foreach ($item in $review.items) {
+        $item.content_blocked = Test-NoticeContentBlocked $item
+        $item.text = $Result.snapshots[[int]$item.no].text
+        if ($item.content_blocked) { $review.content_blocked = $true }
+    }
+    $latest = Get-NoticeLatestPath $Result.data
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $latest))
+    $record = [ordered]@{ dir = $Result.dir; list_id = $null; list_sha256 = $null }
+    if (-not $review.content_blocked) {
+        $record.review_id = [guid]::NewGuid().ToString('N')
+        $record.review_sha256 = Get-NoticeTextHash ($record.review_id + $proof)
+        $review.review_sha256 = $record.review_sha256
+    }
+    Write-NoticeJson $latest $record
+    return $review
+}
+
+function Complete-NoticeContentReview {
+    param($Draft)
+    Assert-NoticeCurrentDraft $Draft.data $Draft.relative
+    $latest = Get-NoticeLatestPath $Draft.data
+    $record = if ([IO.File]::Exists($latest)) { Read-NoticeJson $latest }
+    if ($ReviewSha256 -cnotmatch '\A[a-f0-9]{64}\z' -or $record.dir -cne $Draft.relative -or
+        $record.review_id -cnotmatch '\A[a-f0-9]{32}\z' -or $record.review_sha256 -cne $ReviewSha256) {
+        Stop-Notice 'content_review_changed' '현재 초안 전체를 다시 보여 주고 새로 확인해 주세요.'
+    }
+
+    # 승인 지문을 먼저 소비한다. 검증이나 저장 실패 뒤에도 이전 승인은 다시 실행할 수 없다.
+    Write-NoticeJson $latest ([ordered]@{ dir = $Draft.relative; list_id = $null; list_sha256 = $null })
+    if ($Action -ceq 'cancel-review') { return [ordered]@{ result = 'content_cancelled'; dir = $Draft.relative } }
+
+    $result = Get-NoticeCheck $Draft.relative
+    $basis = Get-NoticeContentBasis $result
+    $proof = Get-NoticeContentProof $basis
+    if ((Get-NoticeTextHash ($record.review_id + $proof)) -cne $ReviewSha256 -or
+        @($result.check.items | Where-Object { Test-NoticeContentBlocked $_ }).Count -gt 0) {
+        Stop-Notice 'content_review_changed' '초안이나 검토 기준이 바뀌었습니다. 전체를 다시 확인해 주세요.'
+    }
+
+    $entry = [ordered]@{
+        dir = $result.dir; manifest_sha256 = $result.manifest_sha256; review_sha256 = $ReviewSha256
+        content_sha256 = $proof; confirmed_at = [datetimeoffset]::Now.ToString('o')
+    }
+    if ($result.data.kind -ceq 'session') {
+        $entry.values = $result.session_values
+        $confirmed = $result.confirmed
+        $history = [ordered]@{
+            format = 'staff-notice-confirmed-session/1'; session = $result.data.session; work = $result.data.work
+            revisions = @($confirmed.revisions) + @($entry)
+        }
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $confirmed.path))
+        $historyText = (ConvertTo-Json -InputObject $history -Depth 24) + "`n"
+        Write-NoticeFile $confirmed.path $historyText
+        $basis.confirmed_session_sha256 = Get-NoticeTextHash $historyText
+        $receipt = $confirmed.relative
+    } else {
+        $receipt = "$($result.dir)/내용확정_$($record.review_id).json"
+        Write-NoticeJson (Resolve-NoticePath $receipt @('결과')) $entry -CreateOnly
+    }
+    return [ordered]@{
+        result = 'content_confirmed'; dir = $result.dir; confirmed_path = $receipt
+        content_sha256 = Get-NoticeContentProof $basis
+    }
+}
+
 function New-NoticeReview {
     param($Result)
+    if ($ContentSha256 -and $ContentSha256 -cne (Get-NoticeContentProof (Get-NoticeContentBasis $Result))) {
+        Stop-Notice 'content_review_changed' '확정한 내용이나 검토 기준이 달라졌습니다. 다시 검토해 주세요.'
+    }
     $review = Get-NoticeCheckOutput $Result
     $numbers = @()
     try {
@@ -1518,6 +1659,17 @@ try {
             }
             if ($true -in $result.check.items.blocked) { $exitCode = 1 }
             Get-NoticeCheckOutput $result
+        }
+        { $_ -cin @('review-content','confirm','cancel-review') } {
+            $content = Invoke-NoticeSendLocked {
+                $draft = Read-NoticeDrafts $Dir
+                Invoke-NoticeLocked (Resolve-NoticePath $draft.relative @('결과')) {
+                    if ($Action -ceq 'review-content') { New-NoticeContentReview (Get-NoticeCheck $draft.relative) }
+                    else { Complete-NoticeContentReview $draft }
+                }
+            }
+            if ($content.content_blocked) { $exitCode = 1 }
+            $content
         }
         { $_ -cin @('make-list','review-list') } {
             $draft = Read-NoticeDrafts $Dir

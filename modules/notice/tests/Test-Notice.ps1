@@ -567,6 +567,78 @@ $tests = [ordered]@{
         Assert-NoticeEqual ((Read-NoticeText $refreshedBody).Contains('○○수련원 새 강당')) $true '현재 기준을 읽으면서 의도한 별도 값 유지'
         Assert-NoticeEqual ((Get-FileHash -LiteralPath $newManifest).Hash.ToLowerInvariant()) $listData.draft_manifest_sha256 '다시 생성해도 앞 후보 보존'
     }
+    ConfirmedSessionBasis = {
+        $privacy = '기관설정/개인정보_규칙.md'
+        New-FixtureFile $privacy '합성 공지 읽기 허용'
+        $privacyHash = (Get-FileHash -LiteralPath (Join-Path $root $privacy)).Hash.ToLowerInvariant()
+        New-FixtureJson '기관설정/카톡/방목록.json' @{ notice_send_enabled = $false; rooms = $settings.rooms }
+
+        $draft = Get-FixtureDraft
+        $sessionPath = Join-Path $root "지식/공지/회차/$sessionId.json"
+        $bodyPath = Join-Path $root "$($draft.dir)/$($draft.items[0].file)"
+        $originalHash = (Get-FileHash -LiteralPath (Join-Path $root $fixture.origin)).Hash
+        $sessionHash = (Get-FileHash -LiteralPath $sessionPath).Hash
+        $bodyHash = (Get-FileHash -LiteralPath $bodyPath).Hash
+        $reviewArgs = @{ Action = 'review-content'; Dir = $draft.dir; PrivacySha256 = $privacyHash }
+        $first = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual $first.session_values.장소 '○○수련원 별관' '첫 회차 값'
+        Assert-NoticeEqual $first.items[0].target_status 'room_not_allowed' '발송 비활성'
+        Assert-NoticeEqual $first.list_path $null '내용 검토는 발송 목록 없음'
+        $approve = @{ Action = 'confirm'; Dir = $draft.dir; PrivacySha256 = $privacyHash; ReviewSha256 = $first.review_sha256 }
+        $firstConfirmed = Invoke-NoticeTest $approve
+        Assert-NoticeEqual $firstConfirmed.result 'content_confirmed' '스위치가 꺼져도 내용 확정'
+        $null = Invoke-NoticeTest $approve 2 'content_review_changed'
+
+        $date = $baseDate.AddDays(8)
+        $edits = '결과/공지/수정_확정.json'
+        New-FixtureJson $edits @{ values = @{ 시작날짜 = $date.ToString('yyyy-MM-dd'); 장소 = '새 강당'; 차수 = '4차' } }
+        $revised = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; Edits = $edits }
+        $reviewArgs.Dir = $revised.dir
+        $review = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual ($review.items[0].text.Contains('새 강당')) $true '수정한 전체 글 검토'
+        Assert-NoticeEqual $review.session_values.차수 '4차' '전문에 없는 회차 값도 확인'
+        $approve.Dir = $revised.dir
+        $approve.ReviewSha256 = $review.review_sha256
+        $confirmed = Invoke-NoticeTest $approve
+        $confirmedPath = Join-Path $root $confirmed.confirmed_path
+        $history = Read-NoticeJson $confirmedPath
+        Assert-NoticeEqual $history.revisions.Count 2 '앞 확정도 보존'
+        Assert-NoticeEqual $history.revisions[0].values.장소 '○○수련원 별관' '이전 확정 내용 보존'
+        Assert-NoticeEqual $history.revisions[1].values.시작날짜 $date.ToString('yyyy-MM-dd') '수정한 날짜 확정'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $sessionPath).Hash $sessionHash '최초 회차 JSON 불변'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath $bodyPath).Hash $bodyHash '최초 초안 불변'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath (Join-Path $root $fixture.origin)).Hash $originalHash '등록한 원본 불변'
+
+        $newDraft = Get-FixtureDraft
+        $reviewArgs.Dir = $newDraft.dir
+        $newReview = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual $newReview.session_values.장소 '새 강당' '같은 회차 일반 draft는 확정 장소 사용'
+        Assert-NoticeEqual $newReview.session_values.차수 '4차' '같은 회차 일반 draft는 확정 차수 사용'
+        Assert-NoticeEqual ($newReview.items[0].text.Contains((Format-NoticeDate $date 'M월 d일(요일)'))) $true '확정 날짜 펼침'
+        New-FixtureJson $edits @{ values = @{ 장소 = '미확정 장소'; 차수 = '5차' } }
+        $pending = Invoke-NoticeTest @{ Action = 'revise'; Dir = $newDraft.dir; Edits = $edits }
+        $reviewArgs.Dir = $pending.dir
+        $replacedApproval = @{ Action = 'confirm'; Dir = $newDraft.dir; PrivacySha256 = $privacyHash; ReviewSha256 = $newReview.review_sha256 }
+        $null = Invoke-NoticeTest $replacedApproval 2 'draft_superseded'
+        $review = Invoke-NoticeTest $reviewArgs
+        Assert-NoticeEqual $review.session_values.장소 '미확정 장소' '후보에만 수정 반영'
+        $later = @{ Action = 'new-session'; Session = '다음_회차'; Work = $workName; BaseDate = $date.AddDays(1).ToString('yyyy-MM-dd') }
+        $next = Invoke-NoticeTest $later
+        Assert-NoticeEqual $next.previous.values.장소 '새 강당' '새 미확정 후보 제외'
+        Assert-NoticeEqual $next.previous.values.시작날짜 $date.ToString('yyyy-MM-dd') '지난 회차 확정 날짜'
+        Assert-NoticeEqual $next.previous.values.차수 '4차' '지난 회차 확정 차수'
+
+        $approve.Dir = $pending.dir
+        $approve.ReviewSha256 = $review.review_sha256
+        $cancel = $approve.Clone()
+        $cancel.Action = 'cancel-review'
+        Assert-NoticeEqual (Invoke-NoticeTest $cancel).result 'content_cancelled' '후보 검토 명시 폐기'
+        $null = Invoke-NoticeTest $approve 2 'content_review_changed'
+        $later.Session = '그다음_회차'
+        Assert-NoticeEqual (Invoke-NoticeTest $later).previous.values.장소 '새 강당' '취소 후보 제외'
+        Assert-NoticeEqual (Read-NoticeJson $confirmedPath).revisions.Count 2 '취소 뒤 이전 확정 유지'
+        Assert-NoticeEqual ([IO.File]::Exists((Join-Path $root '.상태/kakao-intake/sent.jsonl'))) $false '내용 확정과 취소는 발신 기록을 만들지 않음'
+    }
     RevisionChangeDraft = {
         $args = @{ Action = 'change-start'; Work = $workName; Change = '분반 변동'; Session = $sessionId }
         $draft = Invoke-NoticeTest $args 1
@@ -575,9 +647,22 @@ $tests = [ordered]@{
         $filled = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; Edits = $path }
         Assert-NoticeEqual (Read-NoticeText (Join-Path $root "$($draft.dir)/$($draft.items[1].file)")).Trim() '' '변동 알림의 빈 초안 보존'
         Assert-NoticeEqual (Read-NoticeText (Join-Path $root "$($filled.dir)/$($filled.items[1].file)")).Trim() '새 담당자에게 별도 안내합니다.' '새 변동 후보만 내용 채움'
+        New-FixtureFile '기관설정/개인정보_규칙.md' '합성 변동 알림 허용'
+        $privacyHash = (Get-FileHash -LiteralPath (Join-Path $root '기관설정/개인정보_규칙.md')).Hash.ToLowerInvariant()
+        $reviewArgs = @{ Action = 'review-content'; Dir = $filled.dir; PrivacySha256 = $privacyHash }
+        $review = Invoke-NoticeTest $reviewArgs
+        $confirmed = Invoke-NoticeTest @{ Action = 'confirm'; Dir = $filled.dir; PrivacySha256 = $privacyHash; ReviewSha256 = $review.review_sha256 }
+        Assert-NoticeEqual $confirmed.result 'content_confirmed' '변동 알림 내용 확정'
+        Assert-NoticeEqual ($confirmed.confirmed_path.StartsWith("$($filled.dir)/내용확정_")) $true '변동 후보에 확정 기록'
+        Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '지식/공지/회차확정'))) $false '변동만 확정하면 회차 기준은 생기지 않음'
+
         New-FixtureJson $path @{ texts = @{ '1' = '[직접 입력: 이름]' } }
         $redacted = Invoke-NoticeTest @{ Action = 'revise'; Dir = $filled.dir; Edits = $path } 1
         Assert-NoticeFinding $redacted 'manual_left' 1
+        $reviewArgs.Dir = $redacted.dir
+        $blocked = Invoke-NoticeTest $reviewArgs 1
+        Assert-NoticeEqual $blocked.content_blocked $true '내용 자체의 막음은 확정 불가'
+        Assert-NoticeEqual $blocked.review_sha256 $null '막힌 내용에 승인 지문을 발급하지 않음'
         Assert-NoticeEqual (Invoke-NoticeTest @{ Action = 'review-list'; Dir = $redacted.dir } 1).list_error 'item_blocked' '가린 후보의 자동 발신 차단'
         Assert-NoticeEqual (Invoke-NoticeTest @{ Action = 'review-list'; Dir = $filled.dir } 1).list_error 'draft_superseded' '가리기 전 변동 후보의 재검토 차단'
 

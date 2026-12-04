@@ -247,7 +247,47 @@ try {
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Cancel $ready.check_id) 2).reason 'list_cancelled' '취소 기록 보존'
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'list_cancelled' '취소 후 발신 불가'
     Assert-FlowNoSend '취소 후 발신 예약 없음'
-    $list = Invoke-Flow $draftScript $inputs
+
+    $contentArgs = @{ Action = 'review-content'; Dir = $draft.dir; PrivacySha256 = $script:privacyHash }
+    $confirmArgs = @{ Action = 'confirm'; Dir = $draft.dir; PrivacySha256 = $script:privacyHash; ReviewSha256 = ('0' * 64) }
+    $content = Invoke-Flow $draftScript $contentArgs
+    Assert-Flow (Invoke-Flow $draftScript $confirmArgs 2).error 'content_review_changed' '다른 내용 검토 지문 거부'
+    $confirmArgs.ReviewSha256 = $content.review_sha256
+    $replaced = Invoke-Flow $draftScript $inputs
+    Assert-Flow (Invoke-Flow $draftScript $confirmArgs 2).error 'content_review_changed' '다른 목록이 생기면 내용 승인 다시 확인'
+    $listCheck = Invoke-Flow $sendScript (Get-FlowCommand $replaced Check)
+
+    $content = Invoke-Flow $draftScript $contentArgs
+    $confirmArgs.ReviewSha256 = $content.review_sha256
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $replaced Send $listCheck.check_id) 2).reason 'list_superseded' '새 내용 검토는 앞 발송 승인 폐기'
+    foreach ($path in @($draftPath, $source.path, $roomSettingsPath, $privacyPath)) {
+        $content = Invoke-Flow $draftScript $contentArgs
+        $confirmArgs.ReviewSha256 = $content.review_sha256
+        $fullPath = Join-Path $root $path
+        $backup = [IO.File]::ReadAllBytes($fullPath)
+        try {
+            [IO.File]::AppendAllText($fullPath, "`n", $utf8)
+            $reason = if ($path -ceq $privacyPath) { 'privacy_changed' } else { 'content_review_changed' }
+            Assert-Flow (Invoke-Flow $draftScript $confirmArgs 2).error $reason "검토 뒤 $path 변경 차단"
+        } finally { [IO.File]::WriteAllBytes($fullPath, $backup) }
+        Assert-Flow (Invoke-Flow $draftScript $confirmArgs 2).error 'content_review_changed' '기준을 돌려도 실패한 내용 승인 재사용 불가'
+    }
+
+    $content = Invoke-IsolatedFlow $draftScript $contentArgs 0
+    $confirmArgs.ReviewSha256 = $content.review_sha256
+    $confirmed = Invoke-IsolatedFlow $draftScript $confirmArgs 0
+    Assert-Flow $confirmed.result 'content_confirmed' '별도 PowerShell에서 발송 전 내용 확정'
+    Assert-FlowNoSend '내용 확정까지 발신 예약 없음'
+    $confirmedHash = Get-FlowHash $confirmed.confirmed_path
+    $readyArgs = $inputs + @{ PrivacySha256 = $script:privacyHash; ContentSha256 = $confirmed.content_sha256 }
+    $readyManifest = Join-Path $root "$($draft.dir)/초안묶음.json"
+    $backup = [IO.File]::ReadAllBytes($readyManifest)
+    try {
+        [IO.File]::AppendAllText($readyManifest, "`n", $utf8)
+        Assert-Flow (Invoke-Flow $draftScript $readyArgs 2).error 'content_review_changed' '확정 이후 다른 후보 지문은 목록 만들기 전 차단'
+    } finally { [IO.File]::WriteAllBytes($readyManifest, $backup) }
+
+    $list = Invoke-Flow $draftScript $readyArgs
     $send = Get-FlowCommand $list Check
     $ready = Invoke-Flow $sendScript $send
     Assert-Flow $ready.result 'ready' '다시 요청받은 새 목록 점검'
@@ -259,7 +299,18 @@ try {
 
     # 목록 이후 기준 파일이 달라지면 Check와 이미 승인된 Send 모두 거부한다.
     $listData = Get-Content -LiteralPath (Join-Path $root $list.list_path) -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Flow $listData.basis_files.Count 8 '회차, 묶음, 원본, 템플릿 셋과 연쇄순서 우선순위'
+    Assert-Flow $listData.basis_files.Count 9 '회차, 확정값, 묶음, 원본, 템플릿 셋과 연쇄순서 우선순위'
+    Assert-Flow ($listData.basis_files | Where-Object path -CEQ $confirmed.confirmed_path).sha256 $confirmedHash '목록은 최신 확정 기준값에 귀속'
+    $listPath = Join-Path $root $list.list_path
+    $listBytes = [IO.File]::ReadAllBytes($listPath)
+    $legacy = Get-Content -LiteralPath $listPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $legacy.basis_files = @($legacy.basis_files | Where-Object path -CNE $confirmed.confirmed_path)
+    try {
+        Write-FlowJson $list.list_path $legacy
+        $legacyCheck = (Get-FlowCommand $list Check)
+        $legacyCheck.ListSha256 = Get-FlowHash $list.list_path
+        Assert-Flow (Invoke-Flow $sendScript $legacyCheck 2).reason 'draft_basis_changed' '회차 확정 증명이 없는 예전 목록은 확정이 생기면 차단'
+    } finally { [IO.File]::WriteAllBytes($listPath, $listBytes) }
     Assert-Flow ($listData.basis_files | Where-Object path -CEQ '기관설정/연쇄순서.md').sha256 'missing' '기관 설정이 뒤늦게 생기는 경우도 감지'
     Write-FlowFile '기관설정/연쇄순서.md' ($chain.Replace('| 조장방 | 방 |', '| 조장방 | 사람 |'))
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $ready.check_id) 2).reason 'draft_basis_changed' '기관 설정이 생겨 받는 곳 종류가 바뀌면 발신 거부'
@@ -319,6 +370,7 @@ try {
     [IO.File]::Delete($resultFile)
     $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
     Assert-Flow ($history.rows.status -join ',') 'send_unconfirmed,send_unconfirmed' '결과 파일 유실 두 방을 확인 안 됨으로 표시'
+    Assert-Flow (Get-FlowHash $confirmed.confirmed_path) $confirmedHash '모의 발신과 결과 미확인도 내용 확정 기록을 변경하지 않음'
     Assert-Flow (($history.rows.no | Sort-Object) -join ',') '2,4' '남은 목록에서 초안 번호 찾기'
     foreach ($version in 1..5) {
         $listData.format = "staff-notice-list/$version"
@@ -457,6 +509,7 @@ try {
     Assert-Flow $noSend.items[0].reason 'manual_resend_required' '새로 기록된 직접 보냄이 정확한 사유'
     $rows = Get-Content -LiteralPath (Join-Path $root '.상태/kakao-intake/sent.jsonl') -Encoding UTF8
     Assert-Flow @($rows).Count 4 '후속 검토와 차단 중 새 발신 예약이나 결과 행 없음'
+    Assert-Flow (Get-FlowHash $confirmed.confirmed_path) $confirmedHash '발송 차단, 대체 목록과 직접 보냄 기록에도 확정 내용 유지'
     Write-Output "공지 두 모듈 연결 시험 ${checks}개 확인 통과"
 } finally {
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }

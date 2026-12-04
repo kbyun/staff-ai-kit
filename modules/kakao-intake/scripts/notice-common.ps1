@@ -50,9 +50,10 @@ function Test-KakaoNoticeBasisFormat {
     foreach ($row in $Basis) {
         $path = Get-KakaoField $row 'path'
         $sha = Get-KakaoField $row 'sha256'
+        $confirmedPath = $path -cmatch '\A지식/공지/회차확정/[0-9A-Za-z가-힣][0-9A-Za-z가-힣_-]{0,39}\.json\z'
         if ($path -isnot [string] -or $sha -isnot [string] -or
-            ($sha -cnotmatch '\A[a-f0-9]{64}\z' -and -not ($sha -ceq 'missing' -and $path -ceq '기관설정/연쇄순서.md')) -or
-            $path -cnotmatch '\A(?:지식/공지/회차/[^/\\]+\.json|(?:지식|기관설정)/공지/(?:템플릿/[^/\\]+/(?:묶음\.json|[0-9]{2}\.txt)|원본/[^/\\]+/[0-9]{8}-[0-9]{6}\.txt)|(?:기관설정|내설정)/연쇄순서\.md)\z' -or
+            ($sha -cnotmatch '\A[a-f0-9]{64}\z' -and -not ($sha -ceq 'missing' -and ($confirmedPath -or $path -ceq '기관설정/연쇄순서.md'))) -or
+            (-not $confirmedPath -and $path -cnotmatch '\A(?:지식/공지/회차/[^/\\]+\.json|(?:지식|기관설정)/공지/(?:템플릿/[^/\\]+/(?:묶음\.json|[0-9]{2}\.txt)|원본/[^/\\]+/[0-9]{8}-[0-9]{6}\.txt)|(?:기관설정|내설정)/연쇄순서\.md)\z') -or
             -not $seen.Add($path)) { return $false }
     }
     return $true
@@ -62,9 +63,18 @@ function Test-KakaoNoticeBasis {
     param([string]$Root, $Basis)
     if (-not (Test-KakaoNoticeBasisFormat $Basis)) { return $false }
     try {
+        $paths = @($Basis | ForEach-Object path)
         foreach ($row in $Basis) {
             $file = Resolve-KakaoFile $Root $row.path @('지식','기관설정','내설정') -AllowMissing
             if (-not [string]::Equals((Get-KakaoOptionalHash $file), $row.sha256, [StringComparison]::Ordinal)) { return $false }
+            if ($row.path -cmatch '\A지식/공지/회차/([0-9A-Za-z가-힣][0-9A-Za-z가-힣_-]{0,39}\.json)\z') {
+                $confirmedPath = "지식/공지/회차확정/$($Matches[1])"
+                # 확정 이력이 생긴 뒤에는 그 이력을 고정하지 않은 이전 목록도 다시 검토한다.
+                if ($confirmedPath -cnotin $paths) {
+                    $confirmed = Resolve-KakaoFile $Root $confirmedPath @('지식') -AllowMissing
+                    if ([IO.File]::Exists($confirmed) -or [IO.Directory]::Exists($confirmed)) { return $false }
+                }
+            }
         }
         return $true
     } catch { return $false }

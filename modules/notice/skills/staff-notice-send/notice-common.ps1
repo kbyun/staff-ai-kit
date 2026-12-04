@@ -800,6 +800,33 @@ function Read-NoticeSession {
     return $data
 }
 
+function Read-NoticeConfirmedSession {
+    param($SessionData)
+    $relative = "지식/공지/회차확정/$($SessionData.id).json"
+    $path = Resolve-NoticePath $relative
+    $result = @{ relative = $relative; path = $path; sha256 = 'missing'; revisions = @(); latest = $null }
+    if (-not [IO.File]::Exists($path) -and -not [IO.Directory]::Exists($path)) { return $result }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $data = ConvertFrom-NoticeJson (ConvertFrom-NoticeBytes $bytes)
+        if ($data.format -cne 'staff-notice-confirmed-session/1' -or $data.session -cne $SessionData.id -or
+            $data.work -cne $SessionData.work -or $data.revisions -isnot [array] -or $data.revisions.Count -eq 0) {
+            throw '확정 기록 형식'
+        }
+        $latest = $data.revisions[-1]
+        if (-not (Test-NoticeObject $latest.values) -or $latest.manifest_sha256 -cnotmatch '\A[a-f0-9]{64}\z') {
+            throw '확정 값 형식'
+        }
+        foreach ($field in $latest.values.PSObject.Properties) {
+            if (-not (Test-NoticeValue $field.Value 'text')) { throw '확정 값 형식' }
+        }
+    } catch { Stop-Notice 'confirmed_session_invalid' '회차 확정 기록을 읽을 수 없습니다. 관리자에게 확인해 주세요.' }
+    $result.sha256 = Get-NoticeHash $bytes
+    $result.revisions = $data.revisions
+    $result.latest = $latest
+    return $result
+}
+
 function Find-NoticePrevious {
     param([string]$WorkName, [string]$DateKey, [datetime]$Before, [string]$ExcludeId)
     if (-not $DateKey) { return }
@@ -816,10 +843,12 @@ function Find-NoticePrevious {
             continue
         }
         if (-not [string]::Equals($entry.work, $WorkName, [StringComparison]::Ordinal)) { continue }
-        $date = ConvertTo-NoticeDate (Get-NoticeField $entry.values $DateKey)
+        $confirmed = Read-NoticeConfirmedSession $entry
+        $values = if ($confirmed.latest) { $confirmed.latest.values } else { $entry.values }
+        $date = ConvertTo-NoticeDate (Get-NoticeField $values $DateKey)
         if ($null -ne $date -and $date -lt $Before -and ($null -eq $best -or $date -gt $bestDate)) {
             $bestDate = $date
-            $best = @{ id = $entry.id; values = $entry.values; date = $date }
+            $best = @{ id = $entry.id; values = $values; date = $date }
         }
     }
     return $best
@@ -828,11 +857,14 @@ function Find-NoticePrevious {
 function Get-NoticeRoomSettings {
     $path = Resolve-NoticePath '기관설정/카톡/방목록.json'
     $rooms = New-NoticeMap
-    $settings = @{ enabled = $false; max_chars = 1500; max_rooms = 8; rooms = $rooms }
+    $settings = @{ enabled = $false; max_chars = 1500; max_rooms = 8; rooms = $rooms; sha256 = 'missing' }
     if (-not [IO.File]::Exists($path)) { return $settings }
 
-    try { $data = Read-NoticeJson $path }
-    catch { Stop-Notice 'room_settings_invalid' '기관의 카톡 방 목록을 읽지 못했습니다. 관리자에게 문의해 주세요.' }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $data = ConvertFrom-NoticeJson (ConvertFrom-NoticeBytes $bytes)
+        $settings.sha256 = Get-NoticeHash $bytes
+    } catch { Stop-Notice 'room_settings_invalid' '기관의 카톡 방 목록을 읽지 못했습니다. 관리자에게 문의해 주세요.' }
     $settings.enabled = Get-NoticeField $data 'notice_send_enabled' $false
     $settings.max_chars = Get-NoticeField $data 'notice_max_chars' 1500
     $settings.max_rooms = Get-NoticeField $data 'notice_max_rooms' 8
