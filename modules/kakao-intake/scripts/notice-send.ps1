@@ -35,8 +35,8 @@ function Read-KakaoNoticeList {
     $draftsId = Get-KakaoField $list 'drafts_id'
     $dirRelative = $relative.Substring(0, $relative.LastIndexOf([char]'/'))
     $items = Get-KakaoField $list 'items'
-    if ((Get-KakaoField $list 'format') -ceq 'staff-notice-list/1') { throw 'list_review_required' }
-    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/2' -or
+    if ((Get-KakaoField $list 'format') -cin @('staff-notice-list/1', 'staff-notice-list/2')) { throw 'list_review_required' }
+    if ((Get-KakaoField $list 'format') -cne 'staff-notice-list/3' -or
         $id -isnot [string] -or $id -cnotmatch '\A[a-f0-9]{32}\z' -or
         -not [string]::Equals($parts[-1], "보내기목록_${id}.json", [StringComparison]::Ordinal) -or $dir -isnot [string] -or
         -not [string]::Equals($dir.Replace('\', '/'), $dirRelative, [StringComparison]::Ordinal) -or
@@ -55,7 +55,8 @@ function Read-KakaoNoticeList {
     if ($root -isnot [string]) { throw 'list_format_invalid' }
     if (-not [string]::Equals($root, $Paths.Root, [StringComparison]::Ordinal)) { throw 'list_work_dir_mismatch' }
     $snapshot = [ordered]@{
-        review_key = $reviewKey; list_id = $id; list_sha256 = $ListSha256; basis_files = $basis
+        list_format = $list.format; dir = $dirRelative; review_key = $reviewKey
+        list_id = $id; list_sha256 = $ListSha256; basis_files = $basis
     }
     if ($Mode -ceq 'Check' -and (Test-KakaoNoticeLatest $Paths $snapshot)) {
         # 이 목록의 재점검이 시작됐으므로, 뒤 검사에서 막혀도 이전 점검은 쓸 수 없다.

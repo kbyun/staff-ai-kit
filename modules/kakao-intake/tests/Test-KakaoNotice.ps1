@@ -81,7 +81,7 @@ function New-TestList {
     Write-TestJson $manifest @{ id = $stamp; items = $items }
     $chain = '기관설정/연쇄순서.md'
     $data = [ordered]@{
-        format = 'staff-notice-list/2'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
+        format = 'staff-notice-list/3'; review_key = Get-KakaoBytesSha256 ($script:KakaoUtf8.GetBytes($id)); list_id = $id; work_dir = $Case.Work; dir = $dir; drafts_id = $stamp
         draft_manifest_sha256 = Get-KakaoFileHash $manifest
         created_at = $now.ToString('o'); expires_at = $now.AddMinutes(30).ToString('o')
         basis_files = @(@{ path = $chain; sha256 = Get-KakaoFileHash (Join-Path $Case.Work $chain) }); items = $items
@@ -101,7 +101,7 @@ function New-TestList {
 function Publish-TestList {
     param($List)
     Write-TestJson $List.Path $List.Data
-    Write-TestJson $List.Latest @{ list_id = $List.Data.list_id; list_sha256 = Get-KakaoFileHash $List.Path }
+    Write-TestJson $List.Latest @{ dir = $List.Data.dir; list_id = $List.Data.list_id; list_sha256 = Get-KakaoFileHash $List.Path }
 }
 
 function Invoke-TestNotice {
@@ -480,6 +480,7 @@ try {
             }
             if ($scenario.Name -ceq 'valid') {
                 $permit.snapshot = @{
+                    list_format = $proofList.Data.format; dir = $proofList.Data.dir
                     review_key = $proofList.Data.review_key; list_id = $proofList.Data.list_id
                     list_sha256 = Get-KakaoFileHash $proofList.Path; basis_files = $proofList.Data.basis_files
                     files = @(

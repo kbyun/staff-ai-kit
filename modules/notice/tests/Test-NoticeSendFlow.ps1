@@ -21,7 +21,7 @@ function Invoke-Flow {
     $exitCode = $LASTEXITCODE
     Assert-Flow $json.Count 1 '명령 출력 JSON 1개'
     $body = ConvertFrom-Json -InputObject $json[0]
-    Assert-Flow $exitCode $ExpectedCode "종료 코드 ($($body.error) $($body.result) $($body.reason) $($body.items.reason))"
+    Assert-Flow $exitCode $ExpectedCode "종료 코드 ($($body.error) $($body.result) $($body.reason) $($body.items.reason) $($body.message))"
     return $body
 }
 
@@ -49,6 +49,18 @@ function Write-FlowFile {
 function Write-FlowJson {
     param([string]$Relative, $Data)
     Write-FlowFile $Relative (ConvertTo-Json -InputObject $Data -Depth 16)
+}
+
+function Get-FlowHash {
+    param([string]$Relative)
+    (Get-FileHash -LiteralPath (Join-Path $root $Relative)).Hash.ToLowerInvariant()
+}
+
+function New-FlowRevisionInput {
+    param($Data)
+    $path = '결과/공지/수정_' + [guid]::NewGuid().ToString('N') + '.json'
+    Write-FlowJson $path $Data
+    return $path
 }
 
 function Get-FlowCommand {
@@ -135,24 +147,59 @@ try {
     Write-FlowJson $roomSettingsPath $settings
     $person = Invoke-Flow $draftScript ($inputs + @{ Items = '5' }) 1
     Assert-Flow $person.list_error 'item_not_sendable' '개인 전달 초안을 직접 골라도 발신 목록 없음'
-    $personDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차'; Only = '5' }
+    $null = Invoke-Flow $draftScript @{ Action = 'new-session'; Session = '직접전달_회차'; Work = '○○캠프' }
+    $personDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '직접전달_회차'; Only = '5' }
     $personOnly = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $personDraft.dir } 1
     Assert-Flow $personOnly.list_error 'review_no_rooms' '사람 대상만 있으면 자동 발신 목록 없음'
     Assert-Flow ([string]$personOnly.list_path) '' '사람만 있는 목록의 경로 없음'
 
     $originalText = $text
     $draftPath = "$($draft.dir)/$($checked.items[1].file)"
+    # 실제 바이트 보존과 목록이 보여 주는 정규화된 글을 함께 확인한다.
+    Write-FlowFile $draftPath (([string][char]0xFEFF) + "`r`n `t`r`n" + $originalText.Replace("`n", "`r`n") + "`t `r`n")
+    $initialManifest = "$($draft.dir)/초안묶음.json"
+    $initialManifestHash = Get-FlowHash $initialManifest
+    $initialTextPath = $draftPath
+    $initialTextHash = Get-FlowHash $initialTextPath
     $previous = $null
     $lastReady = $null
     $turn = 0
     foreach ($body in @($originalText, "$originalText`n주차는 별관 앞입니다.", $originalText)) {
         $turn++
         if ($previous) {
-            $cancel = Invoke-Flow $sendScript (Get-FlowCommand $previous Cancel $lastReady.check_id)
-            Assert-Flow $cancel.result 'cancelled' '수정 전에 이전 목록 폐기'
-            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Check) 2).reason 'list_cancelled' '폐기한 목록은 다시 점검할 수 없음'
+            $prior = $draft
+            $priorFile = $draftPath
+            $priorHash = Get-FlowHash $priorFile
+            $priorOther = "$($prior.dir)/$($prior.items[0].file)"
+            $priorManifest = "$($prior.dir)/초안묶음.json"
+            $priorManifestHash = Get-FlowHash $priorManifest
+            $priorCheckHash = Get-FlowHash $prior.check_path
+            $priorReportHash = Get-FlowHash $prior.report_path
+            $edits = New-FlowRevisionInput @{ texts = @{ '4' = $body } }
+            if ($turn -eq 2) {
+                $cancel = Invoke-Flow $sendScript (Get-FlowCommand $previous Cancel $lastReady.check_id)
+                Assert-Flow $cancel.result 'cancelled' '수정 전에 이전 목록 폐기'
+                Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Check) 2).reason 'list_cancelled' '폐기한 목록은 다시 점검할 수 없음'
+            }
+            $draft = Invoke-Flow $draftScript @{ Action = 'revise'; Dir = $prior.dir; Edits = $edits }
+            $inputs.Dir = $draft.dir
+            $draftPath = "$($draft.dir)/$($draft.items[1].file)"
+            Assert-Flow ($draft.dir -cne $prior.dir) $true '같은 업무의 새 후보 폴더'
+            Assert-Flow (Get-FlowHash $priorManifest) $priorManifestHash '이전 초안 묶음 지문 그대로'
+            Assert-Flow (Get-FlowHash $priorFile) $priorHash '이전 본문 바이트 그대로'
+            Assert-Flow ((Get-FlowHash $draftPath) -cne $priorHash) $true '수정 후 본문의 다른 지문'
+            Assert-Flow (Get-FlowHash "$($draft.dir)/$($draft.items[0].file)") (Get-FlowHash $priorOther) '수정하지 않은 글은 바이트 그대로 복사'
+            $noReview = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $prior.dir } 1
+            Assert-Flow $noReview.list_error 'draft_superseded' '이전 후보에서 새 승인 목록을 만들 수 없음'
+            Assert-Flow ([string]$noReview.list_path) '' '이전 후보에 새 목록 파일 없음'
+            Assert-Flow (Get-FlowHash $prior.check_path) $priorCheckHash '이전 점검 결과 보존'
+            Assert-Flow (Get-FlowHash $prior.report_path) $priorReportHash '이전 점검표 보존'
+            Assert-Flow (Invoke-Flow $draftScript @{ Action = 'revise'; Dir = $prior.dir; Edits = $edits } 2).error 'draft_superseded' '연속 수정은 최신 버전을 기준으로만 가능'
+            $invalidReason = if ($turn -eq 2) { 'list_cancelled' } else { 'list_superseded' }
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason $invalidReason '새 검토를 만들기 전부터 이전 승인으로 발신 불가'
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Check) 2).reason $invalidReason '새 검토를 만들기 전부터 이전 목록 점검 불가'
+            Assert-FlowNoSend '새 후보 공개는 발신을 예약하지 않음'
         }
-        Write-FlowFile $draftPath (([string][char]0xFEFF) + "`r`n `t`r`n" + $body.Replace("`n", "`r`n") + "`t `r`n")
         $list = Invoke-Flow $draftScript $inputs
         Assert-Flow ($list.items.no -join ',') '2,4,5' '모든 초안을 같은 검토에 반환'
         Assert-Flow (($list.items | Where-Object selected).no -join ',') '2,4' '등록 단체방만 기본 범위'
@@ -176,8 +223,9 @@ try {
         if ($previous) {
             Assert-Flow ($list.list_id -cne $previous.list_id) $true '수정 뒤 새 목록'
             Assert-Flow ($ready.check_id -cne $lastReady.check_id) $true '수정 뒤 새 영수증'
-            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason 'list_cancelled' '이전 승인으로 발신 불가'
-            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $lastReady.check_id) 2).reason 'list_cancelled' '다른 목록에 옛 영수증 사용 거부'
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason $invalidReason '이전 승인으로 발신 불가'
+            $crossReason = if ($turn -eq 2) { 'list_cancelled' } else { 'check_mismatch' }
+            Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $list Send $lastReady.check_id) 2).reason $crossReason '다른 목록에 옛 영수증 사용 거부'
         } else {
             $first = $list
             $firstReady = $ready
@@ -187,6 +235,9 @@ try {
         Assert-FlowNoSend "검토 및 수정 $turn 회차에 발신 예약 없음"
     }
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $first Send $firstReady.check_id) 2).reason 'list_cancelled' '문구를 원래대로 되돌려도 첫 점검 재사용 불가'
+
+    Assert-Flow (Get-FlowHash $initialManifest) $initialManifestHash '연속 수정 뒤 첫 초안 묶음 보존'
+    Assert-Flow (Get-FlowHash $initialTextPath) $initialTextHash '연속 수정 뒤 첫 본문 바이트 보존'
 
     # 취소 후 같은 글을 보내려면 검토를 처음부터 시작한다.
     $wrongCancel = Get-FlowCommand $list Cancel $ready.check_id
@@ -269,13 +320,15 @@ try {
     $history = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
     Assert-Flow ($history.rows.status -join ',') 'send_unconfirmed,send_unconfirmed' '결과 파일 유실 두 방을 확인 안 됨으로 표시'
     Assert-Flow (($history.rows.no | Sort-Object) -join ',') '2,4' '남은 목록에서 초안 번호 찾기'
-        $listData.format = 'staff-notice-list/1'
-    Write-FlowJson $list.list_path $listData
-    $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
-    Assert-Flow (($legacyHistory.rows.no | Sort-Object) -join ',') '2,4' '옛 목록도 보낸 기록 조회에서 초안 번호를 찾음'
-    $legacyList = Get-FlowCommand $list Check
-    $legacyList.ListSha256 = (Get-FileHash -LiteralPath (Join-Path $root $list.list_path)).Hash.ToLowerInvariant()
-    Assert-Flow (Invoke-Flow $sendScript $legacyList 2).reason 'list_review_required' '옛 목록은 새 검토가 필요함'
+    foreach ($version in 1..2) {
+        $listData.format = "staff-notice-list/$version"
+        Write-FlowJson $list.list_path $listData
+        $legacyHistory = Invoke-Flow $draftScript @{ Action = 'history'; Days = 1 }
+        Assert-Flow (($legacyHistory.rows.no | Sort-Object) -join ',') '2,4' '옛 목록도 보낸 기록 조회에서 초안 번호를 찾음'
+        $legacyList = Get-FlowCommand $list Check
+        $legacyList.ListSha256 = Get-FlowHash $list.list_path
+        Assert-Flow (Invoke-Flow $sendScript $legacyList 2).reason 'list_review_required' '옛 목록은 새 검토가 필요함'
+    }
 
     # 같은 작업의 새 범위와 재생성한 초안은 대화가 달라도 이전 검토를 대체한다.
     Write-FlowFile $draftPath '합성 새 검토 범위의 안내'
@@ -286,6 +339,8 @@ try {
     try {
         Assert-Flow (Invoke-IsolatedFlow $draftScript ($inputs + @{ Items = '2' }) 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 새 목록을 공개하지 못함'
         Assert-Flow (Invoke-IsolatedFlow $draftScript @{ Action = 'mark-sent'; Dir = $draft.dir; Items = '4' } 2).error 'notice_busy' '발신 잠금 중 다른 프로세스가 직접 보냄 기록을 확정하지 못함'
+        $edits = New-FlowRevisionInput @{ texts = @{ '4' = '잠금 중 수정 시도' } }
+        Assert-Flow (Invoke-IsolatedFlow $draftScript @{ Action = 'revise'; Dir = $draft.dir; Edits = $edits } 2).error 'notice_busy' '발신 잠금 중 새 후보 확정 불가'
         Assert-Flow (Invoke-IsolatedFlow $sendScript (Get-FlowCommand $previous Send $lastReady.check_id) 2).reason 'lock_busy' '발신 프로세스의 경합 차단'
     } finally { $lock.Dispose() }
     $narrow = Invoke-IsolatedFlow $draftScript ($inputs + @{ Items = '2' }) 0
@@ -306,8 +361,12 @@ try {
     Write-FlowFile "$($orgDraft.dir)/$($orgDraft.items[0].file)" '합성 새 검토 범위의 안내'
     $orgList = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $orgDraft.dir }
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $updated Check) 2).reason 'list_superseded' '기관과 내 지식의 같은 이름 묶음도 한 발송 작업'
+    $previousLocal = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $draftAgain.dir } 1
+    Assert-Flow $previousLocal.list_error 'draft_superseded' '기관 묶음으로 새 후보가 생기면 내 지식의 이전 후보도 승인 불가'
+    $draftAgain = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '연결_회차'; Only = '4' }
+    Write-FlowFile "$($draftAgain.dir)/$($draftAgain.items[0].file)" '합성 새 검토 범위의 안내'
+    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $orgList Check) 2).reason 'list_superseded' '내 지식의 새 후보만으로 기관 묶음의 검토 무효'
     $updated = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $draftAgain.dir }
-    Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $orgList Check) 2).reason 'list_superseded' '다시 내 지식의 묶음으로 검토해도 같은 발송 작업'
     $null = Invoke-Flow $draftScript @{ Action = 'new-session'; Session = '다른_회차'; Work = '○○캠프' }
     $otherDraft = Invoke-Flow $draftScript @{ Action = 'draft'; Bundle = '연결_시험'; Session = '다른_회차'; Only = '4' }
     $null = Invoke-Flow $draftScript @{ Action = 'review-list'; Dir = $otherDraft.dir }

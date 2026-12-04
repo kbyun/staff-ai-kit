@@ -877,48 +877,114 @@ function Get-NoticeTargetState {
 function Get-NoticeMarkdownBody {
     param([string]$Text)
     $fenceEnd = $null
-    $inComment = $false
+    $htmlEnd = $null
+    $rawGuard = $null
+    $ambiguous = [regex]'(?!)'
+    $rawTag = '(?i:pre|script|style|textarea|code|xmp|listing|iframe|template|noscript|plaintext)'
+    $htmlStart = '<(?<tag>' + $rawTag + ')(?=[\s/>]|\z)'
+    $tokens = [regex]('(?<![\\`])(?<ticks>`+)(?!`)|<!--|<!\[CDATA\[|<\?|<![A-Z]|' + $htmlStart)
+    $structure = '^(?:#{2,3} | {0,3}\|)'
     foreach ($line in $Text.Split([char]10)) {
         if ($fenceEnd) {
             if ($line -cmatch $fenceEnd) { $fenceEnd = $null }
             ''
             continue
         }
-        if ($inComment) {
-            if ($line.Contains('-->')) { $inComment = $false }
-            ''
-            continue
-        }
-        # 인용·들여쓴 코드는 내부의 울타리나 주석도 본문에 영향을 주지 않는다.
-        if ($line -cmatch '^(?: {0,3}>| {4}| {0,3}\t)') {
-            ''
-            continue
-        }
-        if ($line -cmatch '^ {0,3}(?<fence>`{3,}|~{3,})(?<info>.*)\z') {
-            $fence = $Matches.fence
-            if ($fence[0] -eq '~' -or -not $Matches.info.Contains('`')) {
-                $char = [regex]::Escape([string]$fence[0])
-                $fenceEnd = '^ {0,3}' + $char + '{' + $fence.Length + ',}[ \t]*\z'
+        $hidden = $null -ne $htmlEnd
+        if (-not $hidden) {
+            # 인용·들여쓴 코드의 표와 내부 표시는 본문에 영향을 주지 않는다.
+            if ($line -cmatch '^(?: {0,3}>| {4}| {0,3}\t)') {
                 ''
                 continue
             }
+            if ($line -cmatch '^ {0,3}(?<fence>`{3,}|~{3,})(?<info>.*)\z') {
+                $fence = $Matches.fence
+                if ($fence[0] -eq '~' -or -not $Matches.info.Contains('`')) {
+                    $char = [regex]::Escape([string]$fence[0])
+                    $fenceEnd = '^ {0,3}' + $char + '{' + $fence.Length + ',}[ \t]*\z'
+                    ''
+                    continue
+                }
+            }
         }
-        if ($line -cmatch '^ {0,3}<!--') {
-            # HTML 주석 블록의 닫는 줄도 Markdown 본문이 아니다.
-            $inComment = -not $line.Contains('-->')
-            ''
-            continue
+
+        $body = [Text.StringBuilder]::new()
+        $index = 0
+        while ($index -lt $line.Length) {
+            if ($htmlEnd) {
+                $end = $htmlEnd.Match($line, $index)
+                if ($rawGuard) {
+                    $nested = $rawGuard.Match($line, $index)
+                    if ($nested.Success -and (-not $end.Success -or $nested.Index -lt $end.Index)) {
+                        # 중첩·주석 안에서 보이는 닫는 태그는 예시를 끝냈다는 증거가 아니다.
+                        $htmlEnd = $ambiguous
+                        $rawGuard = $null
+                        break
+                    }
+                }
+                if (-not $end.Success) { break }
+                $index = $end.Index + $end.Length
+                $htmlEnd = $null
+                $rawGuard = $null
+                continue
+            }
+
+            $token = $tokens.Match($line, $index)
+            if (-not $token.Success) {
+                $null = $body.Append($line.Substring($index))
+                break
+            }
+            $null = $body.Append($line, $index, $token.Index - $index)
+            $index = $token.Index + $token.Length
+            if ($token.Groups['ticks'].Success) {
+                $closing = [regex]('(?<!`)' + $token.Value + '(?!`)')
+                $end = $closing.Match($line, $index)
+                if ($end.Success) { $index = $end.Index + $end.Length }
+                $null = $body.Append($line, $token.Index, $index - $token.Index)
+                continue
+            }
+            if ($token.Groups['tag'].Success) {
+                $tagOffset = $token.Index
+                # 인용된 속성 안의 > 또는 닫는 태그는 HTML 경계가 아니다.
+                $opening = [regex]('\G(?:[^<>"'']|"[^"]*"|''[^'']*'')*>')
+                $end = $opening.Match($line, $index)
+                $tag = $token.Groups['tag'].Value
+                if (-not $end.Success -or $tag -ieq 'plaintext') {
+                    # 여러 줄 속성처럼 경계가 불명확하면 뒤의 표를 자동 근거로 읽지 않는다.
+                    $htmlEnd = $ambiguous
+                    break
+                }
+                $index = $end.Index + $end.Length
+                $htmlEnd = [regex]('(?i:</' + $tag + '\s*>)')
+                if ($tag -ieq 'code' -and $line.Substring(0, $tagOffset) -cmatch '\S') {
+                    $inlineEnd = $htmlEnd.Match($line, $index)
+                    if ($inlineEnd.Success -and -not $line.Substring($index, $inlineEnd.Index - $index).Contains('<')) {
+                        $index = $inlineEnd.Index + $inlineEnd.Length
+                        $null = $body.Append($line, $tagOffset, $index - $tagOffset)
+                        $htmlEnd = $null
+                        continue
+                    }
+                }
+                $hidden = $true
+                $rawGuard = switch ($tag) {
+                    'pre' { [regex]'(?i:<(?!code(?:[ \t]+class=(?:"[a-z0-9_ -]+"|''[a-z0-9_ -]+''))?[ \t]*>)[a-z!?])' }
+                    { $_ -in @('code','listing','template','noscript') } { [regex]'(?i:<[a-z!?])' }
+                    'script' { [regex]'(?i:<!--|<script(?=[\s/>]|\z))' }
+                }
+            } else {
+                if ($line.Substring(0, $token.Index) -cmatch '^ {0,3}\z') { $hidden = $true }
+                $htmlEnd = switch -CaseSensitive ($token.Value) {
+                    '<!--' { [regex]'-->' }
+                    '<![CDATA[' { [regex]'\]\]>' }
+                    '<?' { [regex]'\?>' }
+                    default { [regex]'>' }
+                }
+            }
         }
-        $body = [regex]::Replace($line, '<!--.*?-->', '')
-        if ($body.Contains('<!--')) {
-            $inComment = $true
-            ''
-            continue
-        }
-        # 주석을 빼면서 제목·표의 시작 기호를 새로 만들지 않는다.
-        $structure = '^(?:#{2,3} | {0,3}\|)'
-        if ($body -cmatch $structure -and $line -cnotmatch $structure) { '' }
-        else { $body }
+        # HTML 블록의 경계 줄과 숨겨진 글로 합성된 제목·표는 근거에서 뺀다.
+        $visible = $body.ToString()
+        if ($hidden -or $htmlEnd -or ($visible -cmatch $structure -and $line -cnotmatch $structure)) { '' }
+        else { $visible }
     }
 }
 
