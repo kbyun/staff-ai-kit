@@ -967,7 +967,7 @@ try {
         if (@('2', '3') -ccontains $parts[0] -and $parts.Count -ge 2 -and @('unknown', 'course') -cnotcontains $parts[1]) {
             $isGender = $parts[0] -ceq '3'
             $g = $LocalOfNo[[int]$parts[$parts.Count - 1]]
-            if ($parts[1] -ceq 'share') {
+            if ($parts[1] -ceq 'share' -and $kind -cne 'not_found') {
                 if ($kind -cne 'unavoidable' -or $basis -cne 'share_bound') { return '비율 몫 줄의 분류가 다름' }
                 $kn = $Sample.knG[$g]; $part = $Sample.men[$g]; $mt = $St.MT; $kt = $St.KT; $state = $Sample.gS[$g]
                 if (-not $isGender) { $kn = $Sample.knA[$g]; $part = $Sample.young[$g]; $mt = $St.YT; $kt = $St.AT; $state = $Sample.aS[$g] }
@@ -1188,8 +1188,8 @@ try {
     # M. 무작위 사례(결정적 생성): 6~10명, 2~3개 조, 따로둘사람.csv 0~5줄, 조장 0~조 수. 세 번에 한 번은 전수 탐색을 끄고(지역 탐색만) 같은 원칙을 확인.
     $script:rng = [long]20261204
     function Get-Rand([int]$Max) { $script:rng = ($script:rng * 1103515245L + 12345L) % 2147483648L; return [int][Math]::Floor(($script:rng / 65536) % $Max) }
-    $randomTotals = @{ cases = 0; rows = 0; unavoidable = 0; not_found = 0; unconfirmed = 0; local = 0; apart = 0 }
-    # 기본 150개: Windows PowerShell 5.1(맥 pwsh 의 약 4.5배)에서도 시험 묶음 전체가 10분 안(check_kit 한도 600초)에 끝나게.
+    $randomTotals = @{ cases = 0; rows = 0; unavoidable = 0; not_found = 0; unconfirmed = 0; local = 0; apart = 0; draft_unavoidable = 0 }
+    # 기본 150개: Windows PowerShell 5.1에서 직접 실행할 때 전체 시험 한도 30분을 고려한 수입니다.
     # 더 많이 돌리려면 환경 변수 STAFF_GROUP_ASSIGN_RANDOM_CASES(예: 400).
     $randomCount = 150
     if ($env:STAFF_GROUP_ASSIGN_RANDOM_CASES) { $randomCount = [int]$env:STAFF_GROUP_ASSIGN_RANDOM_CASES }
@@ -1225,9 +1225,11 @@ try {
         if ($lines.Count -gt 0) { $randomTotals.apart++ }
         $result = Invoke-InvariantCase ('M{0:D3}' -f $case) $people $leaders $groupCount ([string[]]$lines) $true $limit 3
         $randomTotals.cases++
+        $randomTotals.draft_unavoidable += @($result.program.rows | Where-Object { $_.kind -ceq 'unavoidable' }).Count
         foreach ($name in @('rows', 'unavoidable', 'not_found', 'unconfirmed')) { $randomTotals[$name] += $result[$name] }
     }
     $randomWatch.Stop()
+    $script:timings['불변식 무작위 초안에서 피할 수 없음'] = $randomTotals.draft_unavoidable
     $script:timings['불변식 무작위 초'] = [Math]::Round($randomWatch.Elapsed.TotalSeconds, 1)
     $script:timings['불변식 무작위'] =('{0}개(따로둘사람.csv 있음 {1}, 지역 탐색만 {2}), {3}초, 줄 {4}(피할 수 없음 {5}·못 찾음 {6}·추정 {7})' -f $randomTotals.cases, $randomTotals.apart, $randomTotals.local, [Math]::Round($randomWatch.Elapsed.TotalSeconds, 1), $randomTotals.rows, $randomTotals.unavoidable, $randomTotals.not_found, $randomTotals.unconfirmed)
 
@@ -1408,12 +1410,15 @@ try {
             foreach ($c in $courses) { $t = Add-Vec $t $entry[$c].min }
             if ($null -eq $bestTotal -or (Get-LexLess $t $bestTotal 5)) { $bestTotal = $t }
         }
-        $counts = @{ rows = 0; unavoidable = 0; unconfirmed = 0; edited = 0; edited_unavoidable = 0; optimal = [int](-not (Get-LexLess $bestTotal $programTotal 5)) }
+        $counts = @{ rows = 0; unavoidable = 0; unconfirmed = 0; edited = 0; edited_unavoidable = 0; bound_all = 0; optimal = [int](-not (Get-LexLess $bestTotal $programTotal 5)) }
         $curInfo = @{}
         foreach ($c in $courses) { $curInfo[$c] = @{ St = $info[$c].St; program = $info[$c].program; local = $info[$c].local } }
         foreach ($row in $check.rows) {
             $counts.rows++
-            if ($row.kind -ceq 'unavoidable') { $counts.unavoidable++ }
+            if ($row.kind -ceq 'unavoidable') {
+                $counts.unavoidable++
+                if ($row.basis -ceq 'bound_all') { $counts.bound_all++ }
+            }
             if ($row.kind -ceq 'unconfirmed') { $counts.unconfirmed++ }
         }
         Test-LinvRows $Label $model $check.rows $courses $curInfo $perConfig
@@ -1523,6 +1528,10 @@ try {
         $result = Invoke-LeaderInvariantCase $item[0] $item[1] $item[2] $item[3] $editSeed
         $linvTotals.cases++
         foreach ($name in @('rows', 'unavoidable', 'unconfirmed', 'optimal', 'edited', 'edited_unavoidable')) { $linvTotals[$name] += $result[$name] }
+        if ($item[0] -ceq 'AB') {
+            Assert-True ($result.bound_all -gt 0) 'AB: 조장 목록대로 충원한 배치의 과정 합 하한이 유지되어야 함'
+            $script:timings['불변식 AB 과정 합 하한 줄'] = $result.bound_all
+        }
         if (@('R1', 'R2', 'R3', 'AB', 'M4') -ccontains $item[0]) {
             Assert-True ($result.optimal -eq 1) ("조장 불변식 {0}: 프로그램이 조장 배치까지 따진 전체 최소가 아님" -f $item[0])
             Assert-True ($result.unconfirmed -eq 0) ("조장 불변식 {0}: 「더 고르게 하지 못함(추정)」이 남음" -f $item[0])
@@ -1670,6 +1679,169 @@ try {
     Assert-True (@($d200.violations | Where-Object { $_.kind -ceq 'not_found' }).Count -eq 0) 'e9(과정 칸 없는 조장)에서 「프로그램이 못 찾음」이 나옴'
     Pass ('16 128명 과정 칸 없는 조장 5벌: 기준 5 줄이 과정 칸을 채운 경우보다 많지 않음, 거짓 「피할 수 없음」 0, 200명 과정 칸 없는 조장 {0}초' -f $script:timings['e9 과정 칸 없는 조장 30명 Draft 초'])
 
+    # 17·22의 독립 계산. 검사 상태, 증거 찾기, 하한을 쓰지 않고 실제 자리 배열에서 다시 셉니다.
+    function Get-EditCourseRecord($Model, [int]$Course, [int[]]$Assign, [int[]]$Leaders) {
+        $groups = @{}
+        foreach ($g in $Model.Groups) {
+            if ($g.Course -eq $Course) { $groups[$g.No] = @{ members = @{}; leaders = @{}; shares = [int[]]@(0, 0, 0, 0) } }
+        }
+        $totals = [int[]]@(0, 0, 0, 0)
+        for ($i = 0; $i -lt $Assign.Length; $i++) {
+            if (-not $groups.ContainsKey($Assign[$i])) { continue }
+            $g = $groups[$Assign[$i]]
+            $person = $Model.People[$i]
+            foreach ($k in @($person.Center) + @($person.Apart)) {
+                if ($k -ge 0) { $g.members[[int]$k]++ }
+            }
+            if ($person.Gender -lt 2) { $g.shares[$person.Gender]++; $totals[$person.Gender]++ }
+            if ($person.AgeGroup -lt 2) { $g.shares[2 + $person.AgeGroup]++; $totals[2 + $person.AgeGroup]++ }
+        }
+        for ($i = 0; $i -lt $Leaders.Length; $i++) {
+            if (-not $groups.ContainsKey($Leaders[$i])) { continue }
+            $g = $groups[$Leaders[$i]]
+            $leader = $Model.Leaders[$i]
+            foreach ($k in @($leader.Center) + @($leader.Apart)) {
+                if ($k -ge 0) { $g.leaders[[int]$k]++ }
+            }
+        }
+        $vec = [long[]]@(0, 0, 0, 0, 0, 0); $keys = @{}; $gender = @{}; $age = @{}
+        foreach ($no in $groups.Keys) {
+            $g = $groups[$no]
+            foreach ($k in $g.members.Keys) {
+                $n = $g.members[$k]; $l = [int]$g.leaders[$k]
+                $overlap = $n - [int]($l -eq 0)
+                $concentration = [long]($n + $l) * ($n + $l) - [long]$l * $l
+                if (-not $keys.ContainsKey($k)) { $keys[$k] = [long[]]@(0, 0) }
+                $keys[$k][0] += $overlap; $keys[$k][1] += $concentration
+                $vec[0] += $overlap; $vec[1] += $concentration
+            }
+            for ($d = 0; $d -le 2; $d += 2) {
+                $a = $g.shares[$d]; $b = $g.shares[$d + 1]
+                $known = $a + $b; $total = $totals[$d] + $totals[$d + 1]
+                $gap = [long]$a * $total - $totals[$d] * $known
+                if ($d -eq 0) { $gender[$no] = $gap * $gap } else { $age[$no] = $gap * $gap }
+                $vec[$d + 3] += $gap * $gap
+                if ($totals[$d] -gt 0 -and $totals[$d + 1] -gt 0 -and
+                    [Math]::Abs($a - $b) -gt ($known % 2) -and [Math]::Abs($gap) -ge $total) { $vec[$d + 2]++ }
+            }
+        }
+        return @{ vec = $vec; keys = $keys; gender = $gender; age = $age }
+    }
+
+    function Test-EditLineImproved($Row, $Before, $After, $Model) {
+        $parts = $Row.signature.Split('|')
+        if ($parts[0] -cin @('4', '5')) {
+            $key = [int]$Model.KeyIds[$parts[2]]
+            $a = $After.keys[$key]; $b = $Before.keys[$key]
+            if ($null -eq $a) { $a = [long[]]@(0, 0) }
+            if ($null -eq $b) { $b = [long[]]@(0, 0) }
+            return (Get-PairLess $a[0] $a[1] $b[0] $b[1])
+        }
+        $no = [int]$Row.group_no
+        if ($parts[0] -ceq '3') { return ($After.gender[$no] -lt $Before.gender[$no]) }
+        return ($After.age[$no] -lt $Before.age[$no])
+    }
+
+    function Test-DirectImprovementAbsent($Model, $Rows, [string]$Label, $Stats) {
+        $fits = Get-DirectLeaderFits $Model
+        Test-VacancyUnavoidable $fits $Rows $Label
+        $proofs = @($Rows | Where-Object { $_.kind -ceq 'unavoidable' })
+        $Stats.proofs += $proofs.Count
+        foreach ($course in 0..($Model.Courses.Count - 1)) {
+            $checked = @($proofs | Where-Object { $_.course_index -eq $course -and $_.group_no -gt 0 -and $_.signature -notlike '5|none|*' })
+            if (-not $checked.Count) { continue }
+            $sizes = @{}
+            foreach ($g in $Model.Groups) { if ($g.Course -eq $course) { $sizes[$g.No] = 0 } }
+            $people = @()
+            for ($p = 0; $p -lt $Model.People.Count; $p++) {
+                if ($sizes.ContainsKey($Model.Assign[$p])) { $people += $p; $sizes[$Model.Assign[$p]]++ }
+            }
+            $old = Get-EditCourseRecord $Model $course $Model.Assign $Model.LeaderGroup
+            $trial = [int[]]$Model.Assign.Clone()
+            foreach ($a in $people) {
+                $from = $Model.Assign[$a]
+                foreach ($to in $sizes.Keys) {
+                    if ($sizes[$from] -ne $sizes[$to] + 1) { continue }
+                    $trial[$a] = $to
+                    $new = Get-EditCourseRecord $Model $course $trial $Model.LeaderGroup
+                    $trial[$a] = $from
+                    if (-not (Get-LexLess $new.vec $old.vec 5)) { continue }
+                    foreach ($row in $checked) {
+                        Assert-True (-not (Test-EditLineImproved $row $old $new $Model)) "$Label $($row.signature): 참가자 $a 옮기기로 나아짐"
+                    }
+                }
+                foreach ($b in $people) {
+                    $to = $Model.Assign[$b]
+                    if ($b -le $a -or $to -eq $from) { continue }
+                    $trial[$a] = $to; $trial[$b] = $from
+                    $new = Get-EditCourseRecord $Model $course $trial $Model.LeaderGroup
+                    $trial[$a] = $from; $trial[$b] = $to
+                    if (-not (Get-LexLess $new.vec $old.vec 5)) { continue }
+                    foreach ($row in $checked) {
+                        Assert-True (-not (Test-EditLineImproved $row $old $new $Model)) "$Label $($row.signature): 참가자 $a, $b 맞바꾸기로 나아짐"
+                    }
+                }
+            }
+        }
+    }
+
+    function Test-EditWitnessImprovement($Model, $Row, $Example, [int[]]$Assign, [int[]]$Leaders) {
+        if ($Example.kind -ceq 'fill') {
+            $g = @($Model.Groups | Where-Object { $_.No -eq $Example.to })[0]
+            $l = $Model.Leaders[$Example.a]
+            return ($Leaders[$Example.a] -eq 0 -and $Leaders -notcontains $Example.to -and
+                $l.Fixed -in @(0, $g.No) -and $l.Course -in @(-1, $g.Course))
+        }
+        $newLeaders = $Leaders
+        $courses = @($Row.course_index)
+        if ($Example.kind -ceq 'participant') {
+            if ($Assign[$Example.a] -ne $Example.from) { return $false }
+            $trial = [int[]]$Assign.Clone()
+            if ($Example.b -ge 0) {
+                if ($Assign[$Example.b] -ne $Example.to) { return $false }
+                $trial[$Example.b] = $Example.from
+            }
+            else {
+                $fromCount = 0; $toCount = 0
+                foreach ($no in $Assign) {
+                    if ($no -eq $Example.from) { $fromCount++ }
+                    if ($no -eq $Example.to) { $toCount++ }
+                }
+                if ($fromCount -ne $toCount + 1) { return $false }
+            }
+            $trial[$Example.a] = $Example.to
+        }
+        else {
+            Assert-True ($Example.kind -ceq 'leader') '배정 예 종류'
+            $change = $Example.move
+            if ($Leaders[$change.a] -ne $change.groupA) { return $false }
+            if ($change.b -ge 0) {
+                if ($Leaders[$change.b] -ne $change.groupB) { return $false }
+            }
+            elseif ($Leaders -contains $change.groupB) { return $false }
+            $courseOf = @{}; foreach ($g in $Model.Groups) { $courseOf[$g.No] = $g.Course }
+            for ($i = 0; $i -lt $Assign.Length; $i++) {
+                $fromCourse = $courseOf[$Assign[$i]]
+                $toCourse = $courseOf[$Example.assignment[$i]]
+                if ($fromCourse -ne $toCourse -and ($fromCourse -in $change.courses -or $toCourse -in $change.courses)) { return $false }
+            }
+            $newLeaders = [int[]]$Leaders.Clone()
+            $newLeaders[$change.a] = $change.groupB
+            if ($change.b -ge 0) { $newLeaders[$change.b] = $change.groupA }
+            $trial = $Example.assignment
+            $courses = $change.courses
+        }
+        $oldTotal = [long[]]@(0, 0, 0, 0, 0, 0); $newTotal = [long[]]@(0, 0, 0, 0, 0, 0)
+        $lineBetter = $false
+        foreach ($course in $courses) {
+            $old = Get-EditCourseRecord $Model $course $Assign $Leaders
+            $new = Get-EditCourseRecord $Model $course $trial $newLeaders
+            if ($course -eq $Row.course_index) { $lineBetter = Test-EditLineImproved $Row $old $new $Model }
+            for ($j = 0; $j -lt 6; $j++) { $oldTotal[$j] += $old.vec[$j]; $newTotal[$j] += $new.vec[$j] }
+        }
+        return ($lineBetter -and (Get-LexLess $newTotal $oldTotal 5))
+    }
+
     # ---------- 17. 직원이 조장을 다른 과정 조에 넣은 뒤의 분류(검수 r4 H4-1), 조장이 비는 조(M4-1), 조장 목록의 조·과정 칸 모순(L4-a) ----------
     $w17 = New-Work 'leader-edit'
     function New-GroupLeader([int]$Index, [string]$Center, [string]$Course, [string]$Group) { return [ordered]@{ '이름' = (Get-FakeName $Index); '센터' = $Center; '과정' = $Course; '조' = $Group } }
@@ -1733,31 +1905,46 @@ try {
         $old = @{}; foreach ($row in $Previous) { $old[[string]$row.signature] = [string]$row.what }
         return @($Rows | Where-Object { -not $old.ContainsKey([string]$_.signature) -or $old[[string]$_.signature] -cne $_.what })
     }
-    function Get-NewlyPossibleRows($Rows, $Previous, $PreviousFits, $Fits) {
-        $proven = @{}
-        foreach ($row in $Previous) {
-            if ($row.kind -ceq 'unavoidable') { $proven[[string]$row.signature] = [string]$row.what }
+    function Test-NewlyPossibleRows($Model, $Check, $Previous, [string]$Label, $Stats) {
+        $old = @{}
+        foreach ($row in $Previous.review.violations) {
+            if ($row.kind -ceq 'unavoidable') { $old[$row.signature] = $row.what }
         }
-        foreach ($row in $Rows) {
-            $sig = [string]$row.signature
-            if (-not $proven.ContainsKey($sig) -or $proven[$sig] -cne $row.what) { continue }
-            if ($sig -cmatch '^5\|(none|spare)\|') {
-                if (-not $PreviousFits.ContainsKey($sig) -and $Fits.ContainsKey($sig)) { $row }
+        $cases = @()
+        foreach ($row in $Check.rows) {
+            $sig = $row.signature
+            if ($row.kind -cne 'not_found' -or -not $old.ContainsKey($sig) -or $old[$sig] -cne $row.what) { continue }
+            $example = $Check.witnesses[$sig]
+            Assert-True ($null -ne $example) "$Label ${sig}: 다시 해 볼 배정 예가 필요함"
+            Assert-True (Test-EditWitnessImprovement $Model $row $example $Model.Assign $Model.LeaderGroup) "$Label ${sig}: 지금 배정에서도 예가 나아지지 않음"
+            $wasPossible = Test-EditWitnessImprovement $Model $row $example $Previous.assign $Previous.leaders
+            $cases += @{ row = $row; wasPossible = $wasPossible }
+            if ($example.kind -ceq 'fill') { $Stats.opened_vacancy++ }
+            if ($example.kind -ceq 'leader') { $Stats.opened_leader++ }
+            if ($wasPossible) { $Stats.already_possible++ } else { $Stats.opened++ }
+        }
+        return $cases
+    }
+
+    function Assert-TransitionLabels($Cases, [string]$Label) {
+        foreach ($case in $Cases) {
+            $row = $case.row
+            if ($case.wasPossible) {
+                Assert-True ($row.kind -ceq 'not_found' -and -not $row.edit) "$Label $($row.signature): 앞 버전에서도 가능한 예에 이번 수정 번호를 붙임"
             }
-            elseif ($row.kind -ceq 'not_found') { $row }
+            else {
+                Assert-True ($row.kind -ceq 'staff_edit' -and $row.edit -ceq $Label -and $row.why.Contains('예:')) "$Label $($row.signature): 처음 가능한 예에 이번 수정 번호가 없음"
+            }
         }
     }
-    function Test-NewlyPossibleRows($Rows, [string]$Label, [int]$Case, $Stats) {
-        foreach ($row in $Rows) {
-            $Stats.opened++
-            if ($row.signature -cmatch '^5\|(none|spare)\|') { $Stats.opened_vacancy++ }
-            Assert-True ($row.kind -ceq 'staff_edit' -and $row.edit -ceq $Label -and $row.why.Contains('예:')) (
-                '무작위 {0} {1}: 피할 수 없던 줄 {2}에 새 배정 예와 이번 수정 번호가 필요함' -f $Case, $Label, $row.signature)
-        }
+
+    function Get-EditSnapshot($Model, $Rows) {
+        return @{ review = @{ violations = $Rows; assignment = (Get-AssignmentRecord $Model) }
+            assign = [int[]]$Model.Assign.Clone(); leaders = [int[]]$Model.LeaderGroup.Clone() }
     }
     $editCount = 60
     if ($env:STAFF_GROUP_ASSIGN_EDIT_CASES) { $editCount = [int]$env:STAFF_GROUP_ASSIGN_EDIT_CASES }
-    $editStats = [ordered]@{ cases = 0; leader = 0; cross = 0; participant = 0; created = 0; raw_false = 0; opened = 0; opened_vacancy = 0; bad = 0 }
+    $editStats = [ordered]@{ cases = 0; leader = 0; cross = 0; participant = 0; created = 0; raw_false = 0; opened = 0; opened_vacancy = 0; opened_leader = 0; already_possible = 0; bad = 0; proofs = 0; off_course = 0; off_fixed = 0 }
     $watch17 = [Diagnostics.Stopwatch]::StartNew()
     $courseList17 = @('과정생', '희망반', '행복반')
     for ($case = 0; $case -lt $editCount; $case++) {
@@ -1783,35 +1970,49 @@ try {
         Set-GroupLayout $model (Get-GroupDecision $model ($spec -join ',') 0).groups
         Invoke-Assignment $model
         $rows0 = Get-Items (Test-GroupCriteria $model).rows
-        $fits0 = Get-DirectLeaderFits $model
-        Test-VacancyUnavoidable $fits0 $rows0 "직원 수정 무작위 ${case} 초안"
+        Test-DirectImprovementAbsent $model $rows0 "무작위 $case 초안" $editStats
+        $previous = Get-EditSnapshot $model $rows0
         $history = New-Object System.Collections.Generic.List[object]
         # v002: 무작위 조장 하나를 지금과 다른 조로
         $l = Get-ERand $model.Leaders.Count
         $targets = @($model.Groups | Where-Object { $_.No -ne $model.LeaderGroup[$l] } | ForEach-Object { [int]$_.No })
         if ($targets.Count -eq 0) { continue }
         $to = $targets[(Get-ERand $targets.Count)]
+        # 무작위 표본을 유지하고, 일부에서는 조 칸 또는 과정 칸을 어기는 자리를 우선 고릅니다.
         $courseOf17 = Get-CourseOfNo $model
+        if ($case % 3 -lt 2) {
+            for ($j = 0; $j -lt $model.Leaders.Count; $j++) {
+                $pick = ($l + $j) % $model.Leaders.Count
+                $leader = $model.Leaders[$pick]
+                $outside = @($model.Groups | Where-Object { $_.No -ne $model.LeaderGroup[$pick] -and (
+                    ($case % 3 -eq 0 -and $leader.Fixed -gt 0 -and $_.No -ne $leader.Fixed) -or
+                    ($case % 3 -eq 1 -and $leader.Course -ge 0 -and $_.Course -ne $leader.Course)) })
+                if (-not $outside.Count) { continue }
+                $l = $pick; $to = $outside[0].No
+                break
+            }
+        }
         $fromNo = $model.LeaderGroup[$l]
         if ($fromNo -le 0 -or $courseOf17[[int]$fromNo] -ne $courseOf17[[int]$to]) { $editStats.cross++ }
         $history.Add((Invoke-EditChange $model @{ op = 'leader'; group = $to; name = $model.Leaders[$l].Display; row = $model.Leaders[$l].Row } 'v002 수정 1'))
         Update-GroupCaps $model
         $editStats.leader++
-        $previous = @{ review = @{ violations = $rows0 } }
+        if ($model.Leaders[$l].Fixed -gt 0 -and $model.Leaders[$l].Fixed -ne $to) { $editStats.off_fixed++ }
+        if ($model.Leaders[$l].Course -ge 0 -and $model.Leaders[$l].Course -ne $courseOf17[$to]) { $editStats.off_course++ }
         $check1 = Test-GroupCriteria $model
-        $fits1 = Get-DirectLeaderFits $model
-        $opened1 = @(Get-NewlyPossibleRows $check1.rows $rows0 $fits0 $fits1)
+        $opened1 = @(Test-NewlyPossibleRows $model $check1 $previous "무작위 $case v002" $editStats)
         $new1 = Get-NewRows $check1.rows $rows0
         $editStats.raw_false += @($new1 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
         Set-EditClassification $model $check1 $previous $history.ToArray() 'v002'
-        Test-VacancyUnavoidable $fits1 $check1.rows "직원 수정 무작위 ${case} 조장 수정"
-        Test-NewlyPossibleRows $opened1 'v002 수정 1' $case $editStats
+        Test-DirectImprovementAbsent $model $check1.rows "무작위 $case v002" $editStats
+        Assert-TransitionLabels $opened1 'v002 수정 1'
         foreach ($row in $new1) {
             $editStats.created++
             if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 조장 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
         }
         # v003: 무작위 참가자 맞바꾸기 또는 옮기기(조장 수정은 앞 수정으로 남아 있음)
         $rows1 = Get-Items $check1.rows
+        $previous = Get-EditSnapshot $model $rows1
         $a = Get-ERand $model.People.Count
         $ga = $model.Assign[$a]
         if ((Get-ERand 2) -eq 0) {
@@ -1829,13 +2030,12 @@ try {
         Update-GroupCaps $model
         $editStats.participant++
         $check2 = Test-GroupCriteria $model
-        $fits2 = Get-DirectLeaderFits $model
-        $opened2 = @(Get-NewlyPossibleRows $check2.rows $rows1 $fits1 $fits2)
+        $opened2 = @(Test-NewlyPossibleRows $model $check2 $previous "무작위 $case v003" $editStats)
         $new2 = Get-NewRows $check2.rows $rows1
         $editStats.raw_false += @($new2 | Where-Object { $_.kind -ceq 'unavoidable' -or $_.kind -ceq 'not_found' }).Count
-        Set-EditClassification $model $check2 @{ review = @{ violations = $rows1 } } $history.ToArray() 'v003'
-        Test-VacancyUnavoidable $fits2 $check2.rows "직원 수정 무작위 ${case} 참가자 수정"
-        Test-NewlyPossibleRows $opened2 'v003 수정 1' $case $editStats
+        Set-EditClassification $model $check2 $previous $history.ToArray() 'v003'
+        Test-DirectImprovementAbsent $model $check2.rows "무작위 $case v003" $editStats
+        Assert-TransitionLabels $opened2 'v003 수정 1'
         foreach ($row in $new2) {
             $editStats.created++
             if ($row.kind -ceq 'unavoidable' -or $row.kind -ceq 'not_found') { $editStats.bad++; throw ('H4-1 무작위 {0} 참가자 수정: 새 줄 {1} {2} 이 {3}' -f $case, $row.group, $row.what, $row.kind_text) }
@@ -1851,7 +2051,7 @@ try {
     }
     $watch17.Stop()
     $script:timings['직원 수정 뒤 분류 무작위'] = ('{0}개, 조장 수정 {1}(다른 과정·남는 조장에서 {2})·참가자 수정 {3}, 새로 생긴 줄 {4}(분류 전 검사로는 피할 수 없음·못 찾음 {5}), 거짓 0, {6}초' -f $editStats.cases, $editStats.leader, $editStats.cross, $editStats.participant, $editStats.created, $editStats.raw_false, [Math]::Round($watch17.Elapsed.TotalSeconds, 1))
-    $script:timings['수정으로 새 배정 근거가 생긴 줄'] = ('{0}줄(빈 조·남는 조장 {1}줄), 모두 이번 수정 번호와 예 확인' -f $editStats.opened, $editStats.opened_vacancy)
+    $script:timings['배정 예와 불가 독립 대조'] = ('불가 {0}줄, 이번에 가능 {1}줄, 앞에서도 가능 {2}줄(전환 중 직접 충원 {3}줄·조장 교체 {4}줄), 조 칸 위반 {5}건·과정 칸 위반 {6}건' -f $editStats.proofs, $editStats.opened, $editStats.already_possible, $editStats.opened_vacancy, $editStats.opened_leader, $editStats.off_fixed, $editStats.off_course)
     Pass ('17 직원 조장 수정 뒤 분류(검수 r4 재현 A·B, 검사가 옮긴 조장을 고정으로 세지 않음), 조장이 비는 조(M4-1 재현·빈 조로 옮기기), 조·과정 칸 모순(L4-a), 무작위 {0}개 조장·참가자 수정의 새 줄이 모두 직원 수정 때문' -f $editStats.cases)
 
     # ---------- 18. 직원이 고쳤다가 초안 배치로 되돌린 과정의 분류(검수 r5 권장 1) ----------
@@ -2194,7 +2394,221 @@ try {
     Set-EditClassification $m21 $check21 $missed21 @($edit21) 'v002' $missed21
     $stillMissed21 = @($check21.rows | Where-Object { $_.signature -cin $pair21 })
     Assert-True ($stillMissed21.Count -eq 2 -and @($stillMissed21 | Where-Object { $_.kind -ceq 'not_found' -and -not $_.edit -and $_.why.Contains('예:') }).Count -eq 2) '반대: 다른 과정의 조장을 바꿔도 기존 두 줄은 프로그램이 못 찾음'
+    # 저장된 앞 버전의 잘못된 판정이 있어도 이미 맞았던 직접 충원 짝은 새 수정 탓으로 돌리지 않습니다.
+    foreach ($row in $original21) { Set-ViolationKind $row 'unavoidable' '' }
+    $check21 = Test-GroupCriteria $m21
+    Set-EditClassification $m21 $check21 $missed21 @($edit21) 'v002'
+    $replayed21 = @($check21.rows | Where-Object { $_.signature -cin $pair21 })
+    Assert-True ($replayed21.Count -eq 2 -and @($replayed21 | Where-Object { $_.kind -ceq 'not_found' -and -not $_.edit }).Count -eq 2) '직접 충원 재검사: 앞 버전에서도 맞았던 두 줄에 이번 수정 번호를 붙이지 않음'
     Pass '21 다른 과정 빈 조: 두 줄 모두 같은 수정 번호와 배정 예, 3조 충원으로 해소, 초안부터 가능했던 짝은 못 찾음 유지'
+
+    # ---------- 22. 목록 밖 조장 배치에서의 불가 증명과 수정 원인(독립 재검수 r3) ----------
+    $w22 = New-Work 'off-list-proof'
+    Write-FakeText (Join-Path $w22 '기관설정/조배정_기준.json') '{"courses":[{"name":"과정생","match":["과정생"]},{"name":"희망반","match":["희망반"]},{"name":"행복반","match":["행복반"]}],"age_split":50}' 'utf8'
+
+    function Invoke-R3Edit([string]$Round, $Version, [string]$Id, $Edit) {
+        $json = @{ changes = @($Edit) } | ConvertTo-Json -Depth 8 -Compress
+        Write-Request $w22 $Round $Id $json
+        return (Invoke-Tool $w22 'Revise' 0 @('-Round', $Round, '-Version', $Version.version, '-Digest', $Version.digest, '-Request', $Id))
+    }
+
+    function New-R3Swap([int]$GroupA, [int]$PersonA, [int]$GroupB, [int]$PersonB) {
+        return @{ op = 'swap'; a = @{ group = $GroupA; name = ('합성참가{0:000}' -f $PersonA) }
+            b = @{ group = $GroupB; name = ('합성참가{0:000}' -f $PersonB) } }
+    }
+
+    $roster291 = Join-Path $inputs 'r3-roster-291.csv'
+    Write-FakeText $roster291 @'
+이름,과정,성별,생년월일,센터,따로둘묶음
+합성참가000,과정생,남,1961-04-09,다솜센터,
+합성참가001,과정생,여,1961-04-09,다솜센터,
+합성참가002,과정생,남,1988-03-07,다솜센터,
+합성참가003,과정생,여,1988-03-07,가람센터,가족을
+합성참가004,과정생,남,1988-03-07,가람센터,
+합성참가005,희망반,여,1961-04-09,가람센터,가족을
+합성참가006,희망반,여,1961-04-09,가람센터,
+합성참가007,희망반,여,,다솜센터,
+합성참가008,희망반,남,1961-04-09,하늘센터,
+합성참가009,희망반,,1961-04-09,가람센터,
+합성참가010,희망반,남,1961-04-09,가람센터,가족을
+합성참가011,희망반,남,1988-03-07,가람센터,가족을
+합성참가012,행복반,여,1961-04-09,가람센터,가족갑
+합성참가013,행복반,여,1961-04-09,다솜센터,가족을
+합성참가014,행복반,여,1961-04-09,다솜센터,
+합성참가015,행복반,,1961-04-09,가람센터,가족을
+합성참가016,행복반,남,,다솜센터,
+합성참가017,행복반,여,1988-03-07,가람센터,
+합성참가018,행복반,여,1988-03-07,다솜센터,가족을
+'@ 'utf8'
+    $leaders291 = Join-Path $inputs 'r3-leaders-291.csv'
+    Write-FakeText $leaders291 @'
+이름,과정,센터,따로둘묶음,조
+합성조장000,,다솜센터,,
+합성조장001,과정생,다솜센터,,1
+합성조장002,희망반,가람센터,,3
+합성조장003,희망반,가람센터,,
+합성조장004,,다솜센터,,
+합성조장005,희망반,가람센터,,2
+합성조장006,,가람센터,,
+'@ 'utf8'
+    $roster1011 = Join-Path $inputs 'r3-roster-1011.csv'
+    Write-FakeText $roster1011 @'
+이름,과정,성별,생년월일,센터,따로둘묶음
+합성참가000,과정생,여,1988-03-07,다솜센터,가족을
+합성참가001,과정생,남,1988-03-07,다솜센터,
+합성참가002,과정생,여,1961-04-09,,
+합성참가003,과정생,남,1961-04-09,가람센터,가족을
+합성참가004,희망반,남,1961-04-09,가람센터,
+합성참가005,희망반,남,1961-04-09,하늘센터,
+'@ 'utf8'
+    $leaders1011 = Join-Path $inputs 'r3-leaders-1011.csv'
+    Write-FakeText $leaders1011 @'
+이름,과정,센터,따로둘묶음,조
+합성조장000,희망반,가람센터,,
+합성조장001,,다솜센터,,
+'@ 'utf8'
+    $roster119 = Join-Path $inputs 'r3-roster-119.csv'
+    Write-FakeText $roster119 @'
+이름,과정,성별,생년월일,센터,따로둘묶음
+합성참가000,과정생,,1961-04-09,가람센터,
+합성참가001,과정생,남,,,
+합성참가002,과정생,여,1988-03-07,다솜센터,
+합성참가003,희망반,남,1988-03-07,다솜센터,
+합성참가004,희망반,남,1988-03-07,가람센터,가족갑
+합성참가005,희망반,여,1961-04-09,가람센터,
+합성참가006,희망반,남,,가람센터,
+합성참가007,희망반,여,1961-04-09,가람센터,
+합성참가008,희망반,남,1988-03-07,가람센터,
+합성참가009,희망반,남,1988-03-07,가람센터,
+'@ 'utf8'
+    $leaders119 = Join-Path $inputs 'r3-leaders-119.csv'
+    Write-FakeText $leaders119 @'
+이름,과정,센터,따로둘묶음,조
+합성조장000,희망반,가람센터,,
+합성조장001,과정생,가람센터,,
+합성조장002,과정생,가람센터,가족갑,
+합성조장003,,하늘센터,,
+합성조장004,,가람센터,,
+합성조장005,,하늘센터,,
+합성조장006,과정생,하늘센터,,
+합성조장007,,가람센터,,
+'@ 'utf8'
+
+    # 씨앗 291은 검수 스크립트의 unrelated, direct 두 실행과 같은 자료와 요청입니다.
+    foreach ($r3Mode in @('unrelated', 'direct')) {
+        $v = Invoke-Tool $w22 'Draft' 0 @('-Round', $r3Mode, '-Roster', $roster291, '-Leaders', $leaders291, '-Groups', '과정생=1,희망반=2,행복반=2', '-EventDate', '2027-03-06')
+        $v1 = (Read-Version $w22 $r3Mode 'v001' $v.digest).review
+        $sig291 = '4|4|c:다솜'
+        $row1 = @($v1.violations | Where-Object { $_.signature -ceq $sig291 })
+        Assert-True ($row1.Count -eq 1 -and $row1[0].kind -ceq 'unavoidable' -and $row1[0].basis -ceq 'bound') '291 v001: 조건에 맞춘 조장 배치에서 진짜 하한은 유지'
+        $v = Invoke-R3Edit $r3Mode $v 'e1' @{ op = 'leader'; group = 3; name = '합성조장000' }
+        $v2 = (Read-Version $w22 $r3Mode 'v002' $v.digest).review
+        $row2 = @($v2.violations | Where-Object { $_.signature -ceq $sig291 })
+        Assert-True ($row2.Count -eq 1 -and $row2[0].kind -cne 'unavoidable' -and $row2[0].basis -ceq 'witness') '291 v002: 4·5조의 직접 맞바꾸기가 가능'
+        $m = (Get-Inputs $w22 $r3Mode @{ roster = $roster291; leaders = $leaders291 } '2027-03-06').model
+        Restore-Layout $m $v2
+        Read-VersionAssignment $m $v2
+        $prev = Get-EditSnapshot $m $v2.violations
+        if ($r3Mode -ceq 'unrelated') {
+            $v = Invoke-R3Edit $r3Mode $v 'e2' (New-R3Swap 1 4 3 7)
+            $v3 = (Read-Version $w22 $r3Mode 'v003' $v.digest).review
+            $row3 = @($v3.violations | Where-Object { $_.signature -ceq $sig291 })
+            Assert-True ($row3.Count -eq 1 -and $row3[0].edit -notlike '*v003*' -and $row3[0].reason.Contains('예:')) '291 v003: 무관한 수정에 기존 배정 예의 원인을 붙이지 않음'
+
+            # 수정 전 프로그램이 남긴 거짓 불가 분류를 읽는 경우에도 앞 배치에서 같은 예를 다시 확인합니다.
+            Set-ViolationKind $row2[0] 'unavoidable' ''
+            Read-VersionAssignment $m $v3
+            $check = Test-GroupCriteria $m
+            $example = $check.witnesses[$sig291]
+            Assert-True (Test-EditWitnessImprovement $m $row3[0] $example $prev.assign $prev.leaders) '291 재검사: v003의 예가 앞 배치에서도 실제로 나아짐'
+            Set-EditClassification $m $check $prev $v3.edit_history 'v003'
+            $rechecked = @($check.rows | Where-Object { $_.signature -ceq $sig291 })[0]
+            Assert-True ($rechecked.kind -ceq 'not_found' -and -not $rechecked.edit) '291 재검사: 앞 버전의 거짓 불가를 읽어도 이번 수정 번호를 붙이지 않음'
+        }
+        else {
+            $before = Get-EditCourseRecord $m 2 $m.Assign $m.LeaderGroup
+            $v = Invoke-R3Edit $r3Mode $v 'e2' (New-R3Swap 4 13 5 15)
+            $v3 = (Read-Version $w22 $r3Mode 'v003' $v.digest).review
+            Read-VersionAssignment $m $v3
+            $after = Get-EditCourseRecord $m 2 $m.Assign $m.LeaderGroup
+            $key = $m.KeyIds['c:다솜']
+            Assert-True (($m.LeaderGroup -join ',') -ceq ($prev.leaders -join ',') -and
+                ($before.keys[$key] -join ',') -ceq '2,10' -and ($after.keys[$key] -join ',') -ceq '2,8' -and
+                (Get-LexLess $after.vec $before.vec 5)) '291 직접 수정: 조장은 그대로이고 다솜 몰림 10에서 8, 과정 목표도 개선'
+        }
+    }
+
+    $seedCases = @(
+        @{ seed = '1011'; roster = $roster1011; leaders = $leaders1011; groups = '과정생=2,희망반=1'; course = 0
+            sig = '4|2|c:다솜'; key = 'c:다솜'; before = '1,4'; after = '0,2'; example = (New-R3Swap 2 0 1 3)
+            edits = @(@{ op = 'leader'; group = 2; name = '합성조장000' }, (New-R3Swap 1 2 3 5),
+                @{ op = 'leader'; group = 3; name = '합성조장000' }, @{ op = 'leader'; group = 3; name = '합성조장001' }) },
+        @{ seed = '119'; roster = $roster119; leaders = $leaders119; groups = '과정생=3,희망반=3'; course = 1
+            sig = '4|6|c:가람'; key = 'c:가람'; before = '3,14'; after = '3,12'; example = (New-R3Swap 4 3 5 4)
+            edits = @(@{ op = 'leader'; group = 1; name = '합성조장001' },
+                @{ op = 'move'; person = @{ group = 4; name = '합성참가009' }; to = 5 },
+                @{ op = 'leader'; group = 2; name = '합성조장001' }, @{ op = 'leader'; group = 1; name = '합성조장000' }) })
+    foreach ($seedCase in $seedCases) {
+        $round = 'seed' + $seedCase.seed
+        $v = Invoke-Tool $w22 'Draft' 0 @('-Round', $round, '-Roster', $seedCase.roster, '-Leaders', $seedCase.leaders, '-Groups', $seedCase.groups, '-EventDate', '2027-03-06')
+        $step = 0
+        foreach ($edit in $seedCase.edits) { $step++; $v = Invoke-R3Edit $round $v "e$step" $edit }
+        $v5 = (Read-Version $w22 $round 'v005' $v.digest).review
+        $r5 = @($v5.violations | Where-Object { $_.signature -ceq $seedCase.sig })
+        Assert-True ($r5.Count -eq 1 -and $r5[0].kind -cne 'unavoidable' -and $r5[0].basis -ceq 'witness') "$round v005: 과정 합 하한 밖에서 직접 개선 가능한 줄"
+        $m = (Get-Inputs $w22 $round @{ roster = $seedCase.roster; leaders = $seedCase.leaders } '2027-03-06').model
+        Restore-Layout $m $v5
+        Read-VersionAssignment $m $v5
+        $leadersBefore = $m.LeaderGroup -join ','
+        $before = Get-EditCourseRecord $m $seedCase.course $m.Assign $m.LeaderGroup
+        $v = Invoke-R3Edit $round $v 'e5' $seedCase.example
+        Read-VersionAssignment $m (Read-Version $w22 $round 'v006' $v.digest).review
+        $after = Get-EditCourseRecord $m $seedCase.course $m.Assign $m.LeaderGroup
+        $key = $m.KeyIds[$seedCase.key]
+        Assert-True (($m.LeaderGroup -join ',') -ceq $leadersBefore -and ($before.keys[$key] -join ',') -ceq $seedCase.before -and
+            ($after.keys[$key] -join ',') -ceq $seedCase.after -and (Get-LexLess $after.vec $before.vec 5)) "$round v006: 실제 맞바꿈의 묶음·과정 개선"
+    }
+    # 조장 교체 예의 한 과정만 같으면, 앞 버전의 다른 두 과정에 참가자가 섞여 있어도 같은 수가 통합니다.
+    $leaderReplayPeople = @(
+        (New-LinvPerson 29301 '남' 1961 '과정생' '가람센터'), (New-LinvPerson 29302 '여' 1988 '과정생' '가람센터'),
+        (New-LinvPerson 29303 '남' 1961 '희망반' '누리센터'), (New-LinvPerson 29304 '여' 1988 '행복반' '별빛센터'))
+    $leaderReplayRoster = Join-Path $inputs 'r3-replay-roster.csv'
+    Write-FakeCsv $leaderReplayRoster $leaderReplayPeople @('이름', '성별', '생년월일', '과정', '센터')
+    $leaderReplayRows = @(
+        (New-LinvLeader 29311 '가람센터' '과정생'), (New-LinvLeader 29312 '다솜센터' '과정생'),
+        (New-LinvLeader 29313 '다솜센터' '희망반'), (New-LinvLeader 29314 '다솜센터' '행복반'))
+    $leaderReplayPath = Join-Path $inputs 'r3-replay-leaders.csv'
+    Write-FakeCsv $leaderReplayPath $leaderReplayRows @('이름', '센터', '과정')
+    $m = (Get-Inputs $w22 'leader-replay' @{ roster = $leaderReplayRoster; leaders = $leaderReplayPath } '2027-03-06').model
+    Set-GroupLayout $m (Get-GroupDecision $m '과정생=1,희망반=1,행복반=1' 0).groups
+    Invoke-Assignment $m
+    $g1Leader = [int]@((0..($m.Leaders.Count - 1)) | Where-Object { $m.Leaders[$_].Display -ceq (Get-FakeName 29311) })[0]
+    $null = Invoke-EditChange $m @{ op = 'leader'; group = 1; name = $m.Leaders[$g1Leader].Display } 'v002 수정 1'
+    $checked = Test-GroupCriteria $m
+    $sig = '4|1|c:가람'
+    $leaderReplayRow = @($checked.rows | Where-Object { $_.signature -ceq $sig })[0]
+    Assert-True ($leaderReplayRow.basis -ceq 'leader_witness') '조장 교체 재검사: 1조의 남는 조장 교체 예가 필요함'
+    foreach ($otherCourse in @(3, 1)) {
+        $beforeModel = $m.Clone()
+        $beforeModel.Assign = [int[]]$m.Assign.Clone()
+        $a = [Array]::IndexOf($m.Assign, 2)
+        $b = [Array]::IndexOf($m.Assign, $otherCourse)
+        $beforeModel.Assign[$a] = $otherCourse; $beforeModel.Assign[$b] = 2
+        $oldLine = @{ signature = $sig; what = $leaderReplayRow.what; kind = 'unavoidable' }
+        $snapshot = Get-EditSnapshot $beforeModel @($oldLine)
+        $sameImprovement = ($otherCourse -eq 3)
+        Assert-True ((Test-EditWitnessImprovement $m $leaderReplayRow $checked.witnesses[$sig] $snapshot.assign $snapshot.leaders) -eq $sameImprovement) '조장 교체 재검사: 교체에 닿는 과정의 참가자가 같아야 함'
+        $current = Test-GroupCriteria $m
+        Set-EditClassification $m $current $snapshot @(@{ label = 'v003 수정 1'; groups = @(2, $otherCourse) }) 'v003'
+        $leaderReplayClassified = @($current.rows | Where-Object { $_.signature -ceq $sig })[0]
+        if ($sameImprovement) {
+            Assert-True ($leaderReplayClassified.kind -ceq 'not_found' -and -not $leaderReplayClassified.edit) '조장 교체 재검사: 다른 두 과정만 바로잡은 수정 번호를 붙이지 않음'
+        }
+        else {
+            Assert-True ($leaderReplayClassified.kind -ceq 'staff_edit' -and $leaderReplayClassified.edit -ceq 'v003 수정 1') '조장 교체 재검사: 실제로 새로 가능해진 경우 수정 번호를 붙임'
+        }
+    }
+    Pass '22 재검수 r3: 씨앗 291 두 모드, 앞 버전의 잘못된 불가를 다시 읽는 경우, 씨앗 1011·119의 직접 개선, 조장 교체 예를 앞 배치에서 확인'
 
     # ---------- 10. 개인정보: 출력과 결과 폴더 전체 ----------
     $texts = New-Object System.Collections.Generic.List[string]

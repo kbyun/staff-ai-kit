@@ -1603,64 +1603,86 @@ function Test-MoveBetter($S, [int]$a, [int]$b, [int]$to) {
     return ((Compare-Vector $after $before) -lt 0)
 }
 
+function Test-ShareMoveBetter($S, [int]$Group, [string]$Kind, [int]$a, [int]$b, [int]$to) {
+    if ($Kind -ceq 'gender') { $values = $S.pgen; $known = $S.knG; $part = $S.men; $dev = $S.dvG }
+    else { $values = $S.page; $known = $S.knA; $part = $S.young; $dev = $S.dvA }
+    $out = 2; $in = 2
+    if ($S.pg[$a] -eq $Group) {
+        $out = $values[$a]
+        if ($b -ge 0) { $in = $values[$b] }
+    }
+    elseif ($to -eq $Group) { $in = $values[$a] }
+    if ($out -eq $in) { return $false }
+    $kn = $known[$Group]; $m = $part[$Group]
+    $newKnown = $kn + [int]($in -lt 2) - [int]($out -lt 2)
+    $newPart = $m + [int]($in -eq 0) - [int]($out -eq 0)
+    return ($dev[$newKnown][$newPart] -lt $dev[$kn][$m] -and (Test-MoveBetter $S $a $b $to))
+}
+
 function Find-ShareWitness($S, [int]$Group, [string]$Kind) {
-    if ($Kind -eq 'gender') { $devBefore = $S.dvG[$S.knG[$Group]][$S.men[$Group]] }
-    else { $devBefore = $S.dvA[$S.knA[$Group]][$S.young[$Group]] }
+    $values = $S.page
+    if ($Kind -ceq 'gender') { $values = $S.pgen }
     for ($a = 0; $a -lt $S.n; $a++) {
         if ($S.pg[$a] -ne $Group) { continue }
-        for ($b = -1; $b -lt $S.n; $b++) {
-            $targets = @()
-            if ($b -ge 0) {
-                if ($S.pg[$b] -eq $Group) { continue }
-                if ($Kind -eq 'gender' -and $S.pgen[$a] -eq $S.pgen[$b]) { continue }
-                if ($Kind -ne 'gender' -and $S.page[$a] -eq $S.page[$b]) { continue }
-                $targets = @($S.pg[$b])
+        for ($h = 0; $h -lt $S.G; $h++) {
+            if ($S.size[$Group] -eq $S.size[$h] + 1 -and (Test-ShareMoveBetter $S $Group $Kind $a -1 $h)) {
+                return @{ a = $a; b = -1; to = $h }
             }
-            else {
-                for ($h = 0; $h -lt $S.G; $h++) { if ($h -ne $Group -and $S.size[$Group] -eq $S.size[$h] + 1) { $targets += $h } }
-            }
-            foreach ($other in $targets) {
-                Move-StatePerson $S $a $other
-                if ($b -ge 0) { Move-StatePerson $S $b $Group }
-                if ($Kind -eq 'gender') { $devAfter = $S.dvG[$S.knG[$Group]][$S.men[$Group]] }
-                else { $devAfter = $S.dvA[$S.knA[$Group]][$S.young[$Group]] }
-                if ($b -ge 0) { Move-StatePerson $S $b $other }
-                Move-StatePerson $S $a $Group
-                if ($devAfter -ge $devBefore) { continue }
-                if (Test-MoveBetter $S $a $b $other) { return @{ a = $a; b = $b; to = $other } }
-            }
+        }
+        for ($b = 0; $b -lt $S.n; $b++) {
+            $to = $S.pg[$b]
+            if ($to -eq $Group -or $values[$a] -eq $values[$b]) { continue }
+            if (Test-ShareMoveBetter $S $Group $Kind $a $b $to) { return @{ a = $a; b = $b; to = $to } }
+        }
+    }
+    # 이 조가 한 명 적으면 다른 조에서 한 명 들어오는 수도 그 조의 치우침을 줄입니다.
+    for ($a = 0; $a -lt $S.n; $a++) {
+        if ($S.size[$S.pg[$a]] -eq $S.size[$Group] + 1 -and (Test-ShareMoveBetter $S $Group $Kind $a -1 $Group)) {
+            return @{ a = $a; b = -1; to = $Group }
         }
     }
     return $null
 }
 
-# 묶음 k 의 (겹침, 몰림)을 줄이면서 과정 전체 값도 줄이는 맞바꾸기·옮기기. 묶음 k 의 변화만 먼저 셈해 거르고, 줄어드는 것만 전체를 봅니다.
+# 묶음의 겹침과 몰림부터 확인해, 그 묶음이 줄어드는 수에만 과정 전체 값을 셉니다.
+function Test-KeyMoveBetter($S, [int]$Key, [int]$a, [int]$b, [int]$to) {
+    if ($S.pk[$a] -notcontains $Key -or ($b -ge 0 -and $S.pk[$b] -contains $Key)) { return $false }
+    $from = $S.pg[$a]
+    $x = $S.cnt[$from][$Key]; $l = $S.lead[$from][$Key]
+    $dC = -[int]($l -gt 0 -or $x -ge 2)
+    $dQ = -(2 * $x - 1 + 2 * $l)
+    $x = $S.cnt[$to][$Key]; $l = $S.lead[$to][$Key]
+    $dC += [int]($l -gt 0 -or $x -ge 1)
+    $dQ += 2 * $x + 1 + 2 * $l
+    return (($dC -lt 0 -or ($dC -eq 0 -and $dQ -lt 0)) -and (Test-MoveBetter $S $a $b $to))
+}
+
 function Find-KeyWitness($S, [int]$Key) {
-    for ($pa = 0; $pa -lt $S.n; $pa++) {
-        if ($S.pk[$pa] -notcontains $Key) { continue }
-        $ga = $S.pg[$pa]
-        for ($pb = -1; $pb -lt $S.n; $pb++) {
-            $targets = @()
-            if ($pb -ge 0) {
-                if ($S.pg[$pb] -eq $ga -or $S.pk[$pb] -contains $Key) { continue }
-                $targets = @($S.pg[$pb])
+    for ($a = 0; $a -lt $S.n; $a++) {
+        if ($S.pk[$a] -notcontains $Key) { continue }
+        $from = $S.pg[$a]
+        for ($h = 0; $h -lt $S.G; $h++) {
+            if ($S.size[$from] -eq $S.size[$h] + 1 -and (Test-KeyMoveBetter $S $Key $a -1 $h)) {
+                return @{ a = $a; b = -1; to = $h }
             }
-            else {
-                for ($h = 0; $h -lt $S.G; $h++) { if ($h -ne $ga -and $S.size[$ga] -eq $S.size[$h] + 1) { $targets += $h } }
-            }
-            foreach ($gb in $targets) {
-                $x = $S.cnt[$ga][$Key]; $l = $S.lead[$ga][$Key]
-                $dC = 0; if ($l -gt 0 -or $x -ge 2) { $dC = -1 }
-                $dQ = -(2 * $x - 1 + 2 * $l)
-                $x = $S.cnt[$gb][$Key]; $l = $S.lead[$gb][$Key]
-                if ($l -gt 0 -or $x -ge 1) { $dC++ }
-                $dQ += 2 * $x + 1 + 2 * $l
-                if ($dC -gt 0 -or ($dC -eq 0 -and $dQ -ge 0)) { continue }
-                if (Test-MoveBetter $S $pa $pb $gb) { return @{ a = $pa; b = $pb; to = $gb } }
-            }
+        }
+        for ($b = 0; $b -lt $S.n; $b++) {
+            $to = $S.pg[$b]
+            if ($to -eq $from -or $S.pk[$b] -contains $Key) { continue }
+            if (Test-KeyMoveBetter $S $Key $a $b $to) { return @{ a = $a; b = $b; to = $to } }
         }
     }
     return $null
+}
+
+# 표시 문구와 별도로 같은 수를 다시 검증할 수 있게 모델 안 번호를 보관합니다.
+function Get-ParticipantWitness($Model, $S, $Move, [int]$Course) {
+    $b = -1
+    if ($Move.b -ge 0) { $b = $S.members[$Move.b] }
+    return @{
+        kind = 'participant'; course = $Course; a = $S.members[$Move.a]; b = $b
+        from = $Model.Groups[$S.groupIdx[$S.pg[$Move.a]]].No; to = $Model.Groups[$S.groupIdx[$Move.to]].No
+    }
 }
 
 function Get-WitnessText($Model, $S, $Move) {
@@ -2482,12 +2504,14 @@ function Invoke-LeaderMove($Model, $Move, [bool]$Keep, [int]$WatchCourse = -1) {
         if ($c -eq $WatchCourse) { $keyAfter = Get-KeyTable $S }
     }
     $better = ((Compare-Vector $after $before) -lt 0)
+    $assignment = $null
+    if ($better -and $WatchCourse -ge 0) { $assignment = $Model.Assign }
     if (-not ($Keep -and $better)) {
         $Model.Assign = $savedAssign
         $Model.LeaderGroup = $savedLeaders
         for ($g = 0; $g -lt $Model.Groups.Count; $g++) { $Model.Groups[$g].Cap = $savedCaps[$g] }
     }
-    return @{ better = $better; before = $before; after = $after; keyBefore = $keyBefore; keyAfter = $keyAfter; leaders = $finalLeaders }
+    return @{ better = $better; before = $before; after = $after; keyBefore = $keyBefore; keyAfter = $keyAfter; leaders = $finalLeaders; assignment = $assignment }
 }
 
 function Invoke-LeaderRefinement($Model) {
@@ -2682,7 +2706,7 @@ function Get-LeaderWitnesses($Model, [int]$Course, $Cache) {
         if ($tried -ge $script:LeaderWitnessLimit) { break }
         $tried++
         $result = Invoke-LeaderMove $Model $move $false $Course
-        if ($result.better) { $found.Add(@{ move = $move; keyBefore = $result.keyBefore; keyAfter = $result.keyAfter }) }
+        if ($result.better) { $found.Add(@{ move = $move; keyBefore = $result.keyBefore; keyAfter = $result.keyAfter; assignment = $result.assignment }) }
     }
     $Cache[$Course] = $found
     return $found
@@ -2719,7 +2743,8 @@ function Get-LeaderLimits($Model) {
         $m[$c] = [Math]::Min($slots[$c], $own[$c].Count)
         if ($free.Count -ge $needAll) { $m[$c] += $need[$c] } else { $m[$c] += [Math]::Max(0, $free.Count - ($needAll - $need[$c])) }
     }
-    return @{ slots = $slots; own = $own; free = $free; m = $m }
+    $maxPlaced = $Model.Groups.Count - [Math]::Max(0, $needAll - $free.Count)
+    return @{ slots = $slots; own = $own; free = $free; m = $m; maxPlaced = $maxPlaced }
 }
 
 # 묶음 k(전체 번호)의 조장 중 과정 c 에 반드시 와야 하는 조장 수(조가 정해진 조장은 빼고 셈):
@@ -2738,7 +2763,6 @@ function Get-ForcedLeaders($Model, $Limits, [int]$Course, [int]$Key) {
 # 하한이므로, 지금 과정들의 합이 이것과 같으면 이 묶음은 더 줄일 수 없습니다(tight).
 function Get-KeyGlobalBound($Model, $Limits, $Pre, [int]$Key, $Cache) {
     if ($Cache.ContainsKey($Key)) { return $Cache[$Key] }
-    $courseOf = Get-CourseOfNo $Model
     $placedCount = 0
     $needAll = 0
     for ($c = 0; $c -lt $Model.Courses.Count; $c++) {
@@ -2766,8 +2790,8 @@ function Get-KeyGlobalBound($Model, $Limits, $Pre, [int]$Key, $Cache) {
         for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
             $leader = $Model.Leaders[$l]
             $no = $Model.LeaderGroup[$l]
-            # 조 칸 값이 지금 조와 같을 때만 고정으로 셉니다(직원이 옮긴 조장은 고정이 아님).
-            if ($leader.Fixed -le 0 -or $no -ne $leader.Fixed -or -not $S.localOf.ContainsKey($no)) { continue }
+            # 목록 조건과 최대 충원을 만족하는 배치에서만 이 함수를 부릅니다.
+            if ($leader.Fixed -le 0 -or -not $S.localOf.ContainsKey($no)) { continue }
             $fixedTaken[$S.localOf[$no]] = $true
             if ((Get-PersonKeys $leader) -contains $Key) { $column[$S.localOf[$no]]++ }
         }
@@ -2801,29 +2825,16 @@ function Get-KeyGlobalBound($Model, $Limits, $Pre, [int]$Key, $Cache) {
     return $result
 }
 
-# 조장 목록(조 칸·과정 칸)과 다르게 놓인 조장이 닿는 과정들. 직원이 「○조 조장을 ○○ 님으로」 고쳐 조장을 목록과 다른 조·과정에
-# 두었거나(조 칸이 있는데 그 조가 아님, 과정 칸이 있는데 다른 과정 조), 조장 목록의 조 칸과 과정 칸이 서로 맞지 않을 때입니다.
-# 그 조장이 지금 있는 과정, 조 칸의 과정, 과정 칸의 과정을 모두 돌려줍니다. 이 과정들은 「잠김」으로 보지 않습니다
-# (조장 목록대로의 배치가 아니므로 지금 조장 자리를 고정으로 세면 하한이 거짓이 됩니다).
-function Get-OffListCourses($Model) {
+# 목록대로 놓인 배치만 조장 목록을 전제로 한 증명에 쓸 수 있습니다.
+function Test-ListLeaderPlacement($Model) {
     $courseOf = Get-CourseOfNo $Model
-    $courses = @{}
     for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
         $leader = $Model.Leaders[$l]
-        $no = [int]$Model.LeaderGroup[$l]
-        $here = -1
-        if ($no -gt 0 -and $courseOf.ContainsKey($no)) { $here = [int]$courseOf[$no] }
-        $off = $false
-        if ($leader.Fixed -gt 0 -and $courseOf.ContainsKey([int]$leader.Fixed)) {
-            if ($no -ne $leader.Fixed) { $off = $true; $courses[[int]$courseOf[[int]$leader.Fixed]] = $true }
-            if ($leader.Course -ge 0 -and $leader.Course -ne $courseOf[[int]$leader.Fixed]) { $off = $true; $courses[[int]$courseOf[[int]$leader.Fixed]] = $true }
-        }
-        elseif ($leader.Course -ge 0 -and $here -ge 0 -and $here -ne $leader.Course) { $off = $true }
-        if (-not $off) { continue }
-        if ($here -ge 0) { $courses[$here] = $true }
-        if ($leader.Course -ge 0) { $courses[[int]$leader.Course] = $true }
+        $no = $Model.LeaderGroup[$l]
+        if ($leader.Fixed -gt 0 -and $no -ne $leader.Fixed) { return $false }
+        if ($no -gt 0 -and $leader.Course -ge 0 -and $courseOf[$no] -ne $leader.Course) { return $false }
     }
-    return $courses
+    return $true
 }
 
 # 조장 배치가 이 과정의 목표에 영향을 줄 수 없는지(바뀔 수 없음): 이 과정에 둘 수 있는 조장(그 과정 조장, 과정 칸 없는 조장)이
@@ -2918,13 +2929,18 @@ function New-Violation($Model, [int]$No, [int]$Course, [string]$Criterion, [stri
     return $row
 }
 
+function Test-LeaderFitsGroup($Leader, $Group) {
+    return (($Leader.Fixed -le 0 -or $Leader.Fixed -eq $Group.No) -and
+        ($Leader.Course -lt 0 -or $Leader.Course -eq $Group.Course))
+}
+
 function Test-GroupCriteria($Model) {
+    $witnesses = @{}
     $rows = New-Object System.Collections.Generic.List[object]
     $groupsByNo = @{}
     foreach ($group in $Model.Groups) {
         $groupsByNo[$group.No] = @{ No = $group.No; Course = $group.Course; Members = (New-Object System.Collections.Generic.List[object]); Leaders = (New-Object System.Collections.Generic.List[object]) }
     }
-    $memberIndex = @{}
     for ($p = 0; $p -lt $Model.People.Count; $p++) {
         $no = $Model.Assign[$p]
         if ($groupsByNo.ContainsKey($no)) { $groupsByNo[$no].Members.Add($Model.People[$p]) }
@@ -2933,7 +2949,7 @@ function Test-GroupCriteria($Model) {
     for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
         $no = $Model.LeaderGroup[$l]
         if ($no -gt 0 -and $groupsByNo.ContainsKey($no)) { $groupsByNo[$no].Leaders.Add($Model.Leaders[$l]) }
-        else { $spare.Add($Model.Leaders[$l]) }
+        else { $spare.Add($l) }
     }
     # 한 짝을 양쪽 줄의 증거로 씁니다. 조 번호와 조장 목록의 정렬 순서에서 처음 맞는 것을 보관합니다.
     $emptyCount = 0
@@ -2942,11 +2958,10 @@ function Test-GroupCriteria($Model) {
     foreach ($group in $Model.Groups) {
         if ($groupsByNo[$group.No].Leaders.Count -gt 0) { continue }
         $emptyCount++
-        foreach ($leader in $spare) {
-            if ($leader.Fixed -gt 0 -and $leader.Fixed -ne $group.No) { continue }
-            if ($leader.Course -ge 0 -and $leader.Course -ne $group.Course) { continue }
-            if (-not $leaderForGroup.ContainsKey($group.No)) { $leaderForGroup[$group.No] = $leader }
-            if (-not $groupForLeader.ContainsKey($leader.Row)) { $groupForLeader[$leader.Row] = $group.No }
+        foreach ($l in $spare) {
+            if (-not (Test-LeaderFitsGroup $Model.Leaders[$l] $group)) { continue }
+            if (-not $leaderForGroup.ContainsKey($group.No)) { $leaderForGroup[$group.No] = $l }
+            if (-not $groupForLeader.ContainsKey($l)) { $groupForLeader[$l] = $group.No }
         }
     }
     $stats = [ordered]@{ center_excess_total = 0; center_excess_minimum = 0 }
@@ -2957,12 +2972,16 @@ function Test-GroupCriteria($Model) {
     $witnessCache = @{}
     $globalCache = @{}
     $leaderMovesUsable = Test-LeaderMovesUsable $Model
-    $offList = Get-OffListCourses $Model
+    $listBounds = ((Test-ListLeaderPlacement $Model) -and $Model.Groups.Count - $emptyCount -eq $limits.maxPlaced)
+    $allBalanced = $true
     $pre = @{}
     for ($c = 0; $c -lt $Model.Courses.Count; $c++) {
         if (@($Model.Groups | Where-Object { $_.Course -eq $c }).Count -eq 0) { continue }
         $state = Get-ModelCourseState $Model $c
-        $pre[$c] = @{ S = $state; M = (Get-CourseMeasure $state) }
+        $sizes = $state.size | Measure-Object -Minimum -Maximum
+        $balanced = ($sizes.Maximum - $sizes.Minimum -le 1)
+        if (-not $balanced) { $allBalanced = $false }
+        $pre[$c] = @{ S = $state; M = (Get-CourseMeasure $state); balanced = $balanced }
     }
     for ($c = 0; $c -lt $Model.Courses.Count; $c++) {
         $groups = @($Model.Groups | Where-Object { $_.Course -eq $c } | ForEach-Object { $groupsByNo[$_.No] })
@@ -3006,17 +3025,19 @@ function Test-GroupCriteria($Model) {
         $S = $pre[$c].S
         $M = $pre[$c].M
         # 조장 배치가 이 과정에 영향을 줄 수 없으면(locked) 지금 조장 자리에서 따진 것이 곧 모든 배치에서 따진 것입니다.
-        $locked = (-not $offList.ContainsKey($c)) -and (Test-CourseLeaderLocked $Model $limits $S $M $c)
+        $balanced = $pre[$c].balanced
+        $locked = $listBounds -and (Test-CourseLeaderLocked $Model $limits $S $M $c)
         # 작은 과정: 지금 조장 자리에서 참가자 배정을 모두 따져, 과정 전체 목표가 지금보다 나은 배정이 하나도 없으면 「모두 확인함」.
         # 조장을 다른 과정 조장·남는 조장과 바꿀 수 있으면(locked 아님) 그것까지 따진 것은 아니므로 증명으로 쓰지 않습니다.
         $proven = $false
         $exhausted = $false
-        if ((Get-AssignmentCount $S.n $S.G) -le $script:ExhaustLimit) {
+        if ($balanced -and (Get-AssignmentCount $S.n $S.G) -le $script:ExhaustLimit) {
             $exhausted = $true
             $nowVector = Get-PartVector $S ([int[]](0..($S.G - 1))) ([int[]](0..($S.K - 1)))
             $proven = -not (Find-BestPlacement $S $nowVector $true).found
         }
         $measures.Add(@{ course = $c; state = $S; measure = $M; proven = $proven; exhausted = $exhausted; locked = $locked })
+        $fixedProven = $proven
         $proven = ($proven -and $locked)
         $all = @($groups | ForEach-Object { $_.Members } | ForEach-Object { $_ })
         # 기준 3: 남녀, 기준 2: 연령
@@ -3067,7 +3088,9 @@ function Test-GroupCriteria($Model) {
                     $intro = '과정 전체가 연령1 {0}·연령2 {1}{3} 나이를 아는 사람이 {2}명인 이 조는 ' -f $courseA, $courseB, $known, (Get-Josa ([string]$courseB) '이라' '라')
                     $unit = '연령1'; $whole = '두 연령 그룹이 반반으로 섞일'; $wholeTo = '반반으로'; $more = '연령1'; $side = '한쪽 연령으로'
                 }
-                if ($state -eq 2) {
+                $move = $null
+                if (-not $fixedProven) { $move = Find-ShareWitness $S $g $spec.kind }
+                if ($state -eq 2 -and $null -eq $move) {
                     # 비율 몫 안이지만 과정 비율이 기울어 이 조가 대등할 수 없음. 이 조를 대등하게 하면 다른 조들이 합해서 비율에서 벗어납니다(사실).
                     $fewer = '적어'
                     if ([long]2 * $lo -gt $known) { $fewer = '많아' }
@@ -3079,7 +3102,11 @@ function Test-GroupCriteria($Model) {
                 }
                 $reason = '{0}{1} {2}이면 과정 비율에 맞습니다.' -f $intro, $unit, $range
                 $kind = 'unconfirmed'; $basis = ''
-                if ($proven) {
+                if ($null -ne $move) {
+                    $kind = 'not_found'; $basis = 'witness'
+                    $reason += ' ' + (Get-WitnessText $Model $S $move)
+                }
+                elseif ($proven) {
                     $kind = 'unavoidable'; $basis = 'exhaustive'
                     if ($spec.kind -eq 'gender') {
                         $reason += ' 이 과정의 배정을 모두 따져 보니, 같은 센터·따로 둘 사람을 더 겹치거나 한 조에 더 몰지 않고는, 또는 다른 조를 남녀 비율 밖으로 만들지 않고는 이 조를 비율에 맞출 수 없습니다.'
@@ -3088,12 +3115,16 @@ function Test-GroupCriteria($Model) {
                         $reason += ' 이 과정의 배정을 모두 따져 보니, 같은 센터·따로 둘 사람을 더 겹치거나 한 조에 더 몰지 않고는, 남녀를 더 치우치게 하지 않고는, 또는 다른 조의 연령을 비율 밖으로 만들지 않고는 이 조를 비율에 맞출 수 없습니다.'
                     }
                 }
-                else {
-                    $move = Find-ShareWitness $S $g $spec.kind
-                    if ($null -ne $move) { $kind = 'not_found'; $basis = 'witness'; $reason += ' ' + (Get-WitnessText $Model $S $move) }
-                }
-                $row = New-Violation $Model $group.No $c $spec.criterion $what $reason $kind ('{0}|{1}' -f $spec.criterion, $group.No)
+                $signature = '{0}|{1}' -f $spec.criterion, $group.No
+                if ($state -eq 2) { $signature = '{0}|share|{1}' -f $spec.criterion, $group.No }
+                $row = New-Violation $Model $group.No $c $spec.criterion $what $reason $kind $signature
                 $row.basis = $basis
+                if ($null -ne $move) {
+                    $witness = Get-ParticipantWitness $Model $S $move $c
+                    $witness.share = $spec.kind
+                    $witness.group = $group.No
+                    $witnesses[$signature] = $witness
+                }
                 $rows.Add($row)
             }
         }
@@ -3116,37 +3147,45 @@ function Test-GroupCriteria($Model) {
             $people = $M.members[$k]
             # 하한: 조장 배치가 바뀔 수 없으면 지금 조장 자리의 묶음 최소(minC, minQ).
             # 바뀔 수 있으면 이 과정에 반드시 와야 하는 이 묶음 조장(조가 정해진 조장 + Get-ForcedLeaders)만 둔 최소.
-            # (반드시 와야 하는 수는 지금 이 과정에 있는 이 묶음 조장 수를 넘지 않게 셉니다.)
+            # 목록 조건과 최대 충원을 만족할 때만 반드시 와야 하는 조장 수를 셉니다.
             $mustLead = $leaderGroups
             $lowC = $M.minC[$k]; $lowQ = $M.minQ[$k]
             if (-not $locked) {
                 $column = New-Object int[] $S.G
-                $fixedGroups = 0
-                $freeGroups = 0
-                for ($g = 0; $g -lt $S.G; $g++) {
-                    $fixedHere = 0; $allFixed = $true
-                    foreach ($leader in $groups[$g].Leaders) {
-                        if (-not ((Get-PersonKeys $leader) -contains [int]$S.keyGlobal[$k])) { continue }
-                        # 고정은 조장 목록의 조 칸 값이 이 조 번호일 때만입니다. 직원이 다른 조에서 옮겨 온 조장은 고정이 아닙니다.
-                        if ($leader.Fixed -gt 0 -and $leader.Fixed -eq $groups[$g].No) { $fixedHere++ } else { $allFixed = $false }
+                if ($listBounds) {
+                    $freeGroups = 0
+                    for ($g = 0; $g -lt $S.G; $g++) {
+                        foreach ($leader in $groups[$g].Leaders) {
+                            if ((Get-PersonKeys $leader) -notcontains [int]$S.keyGlobal[$k]) { continue }
+                            if ($leader.Fixed -eq $groups[$g].No) { $column[$g]++ } else { $freeGroups++ }
+                        }
                     }
-                    $column[$g] = $fixedHere
-                    if ($fixedHere -gt 0) { $fixedGroups++ }
-                    elseif (-not $allFixed) { $freeGroups++ }
+                    $extra = [Math]::Min((Get-ForcedLeaders $Model $limits $c ([int]$S.keyGlobal[$k])), $freeGroups)
+                    for ($g = 0; $g -lt $S.G -and $extra -gt 0; $g++) { if ($column[$g] -eq 0) { $column[$g] = 1; $extra-- } }
                 }
-                $extra = [Math]::Min((Get-ForcedLeaders $Model $limits $c ([int]$S.keyGlobal[$k])), $freeGroups)
-                for ($g = 0; $g -lt $S.G -and $extra -gt 0; $g++) { if ($column[$g] -eq 0) { $column[$g] = 1; $extra-- } }
+                # 목록 전제를 쓸 수 없으면 어느 조장도 반드시 있어야 한다고 세지 않습니다.
                 $mustLead = 0
                 for ($g = 0; $g -lt $S.G; $g++) { if ($column[$g] -gt 0) { $mustLead++ } }
                 $low = Get-OverlapMinimum $people $column $M.total
                 $lowC = $low[0]; $lowQ = $low[1]
             }
-            $settled = ($M.keyC[$k] -eq $lowC -and $M.keyQ[$k] -eq $lowQ)
+            $settled = ($balanced -and $M.keyC[$k] -eq $lowC -and $M.keyQ[$k] -eq $lowQ)
             $wide = $null
-            if (-not $settled -and -not $locked) {
+            if (-not $settled -and -not $locked -and $listBounds -and $allBalanced) {
                 # 과정들을 합친 하한: 이 묶음 조장이 어느 과정에든 반드시 놓이는 수를 과정에 가장 싸게 나눈 값과 지금 합이 같은지
                 $wide = Get-KeyGlobalBound $Model $limits $pre ([int]$S.keyGlobal[$k]) $globalCache
                 if (-not $wide.tight) { $wide = $null }
+            }
+            # 지금 조장 자리를 고정한 최소/전수로 바로 배제할 수 없으면 직접 옮기기·맞바꾸기를 확인합니다.
+            $move = $null
+            $witness = $null
+            if (-not $fixedProven -and (-not $balanced -or $M.keyC[$k] -ne $M.minC[$k] -or $M.keyQ[$k] -ne $M.minQ[$k])) {
+                $move = Find-KeyWitness $S $k
+                if ($null -ne $move) {
+                    $settled = $false; $wide = $null
+                    $witness = Get-ParticipantWitness $Model $S $move $c
+                    $witness.key = [int]$S.keyGlobal[$k]
+                }
             }
             if ($null -ne $wide) {
                 if ($wide.forced -gt 0) {
@@ -3174,11 +3213,17 @@ function Test-GroupCriteria($Model) {
             else {
                 # 하한보다 큽니다. 묶음끼리(한 사람이 센터 묶음과 따로 둘 묶음에 함께 듦), 조 인원 한도, 조장 배치와 얽히면
                 # 묶음마다의 최소를 모두 함께 이룰 수 없으므로, 그것만으로 「프로그램이 못 찾음」이라 하지 않습니다.
-                if ($M.keyC[$k] -gt $M.minC[$k]) {
+                if (-not $balanced) {
+                    $why = '이 과정의 조 인원 차이가 2명 이상이어서 조 인원이 고른 배치의 최소와 비교할 수 없습니다.'
+                }
+                elseif ($M.keyC[$k] -gt $M.minC[$k]) {
                     $why = '이 과정에 이 묶음 참가자가 {0}명, 조가 {1}개(같은 묶음 조장이 있는 조 {2}개)라 이 묶음만 보면 겹침을 {3}까지 줄일 수 있는데 지금은 {4}입니다.' -f $people, $groupTotal, $leaderGroups, $M.minC[$k], $M.keyC[$k]
                 }
                 elseif ($M.keyQ[$k] -gt $M.minQ[$k]) {
                     $why = '이 묶음만 보면 겹침 수는 가장 적지만 한 조에 더 몰려 있습니다.'
+                }
+                elseif (-not $listBounds) {
+                    $why = '지금 조장 자리에서는 이 묶음이 가장 고르게 나뉘었습니다. 조장 목록대로 최대한 채운 배치에서의 최소는 지금 조장 자리에 적용할 수 없습니다.'
                 }
                 else {
                     $why = '지금 조장 자리에서는 이 묶음이 가장 고르게 나뉘었지만, 이 묶음 조장을 다른 과정 조장이나 남는 조장과 바꾸거나 조장이 없는 다른 과정 조로 옮기면 겹침이 줄 수도 있습니다(조장 {0}명 중 이 과정에 꼭 와야 하는 조장은 {1}명).' -f $leaderGroups, $mustLead
@@ -3190,7 +3235,6 @@ function Test-GroupCriteria($Model) {
                 }
                 else {
                     $kind = 'unconfirmed'
-                    $move = Find-KeyWitness $S $k
                     if ($null -ne $move) { $kind = 'not_found'; $basis = 'witness'; $why += ' ' + (Get-WitnessText $Model $S $move) }
                     elseif (-not $locked -and $leaderMovesUsable) {
                         # 조장 맞바꾸기 하나로 과정들의 목표 합이 줄고 이 묶음도 줄어드는 증거
@@ -3200,6 +3244,7 @@ function Test-GroupCriteria($Model) {
                             if ($found.keyAfter.ContainsKey($kg)) { $now = $found.keyAfter[$kg] }
                             if ($null -eq $was -or -not ($now[0] -lt $was[0] -or ($now[0] -eq $was[0] -and $now[1] -lt $was[1]))) { continue }
                             $kind = 'not_found'; $basis = 'leader_witness'; $why += ' ' + (Get-LeaderMoveText $Model $found.move)
+                            $witness = @{ kind = 'leader'; course = $c; key = $kg; move = $found.move; assignment = $found.assignment }
                             break
                         }
                     }
@@ -3215,12 +3260,14 @@ function Test-GroupCriteria($Model) {
                     if ($x -ge 2) {
                         $row = New-Violation $Model $group.No $c '4' ('같은 센터 묶음 「{0}」 {1}명: {2}' -f $info.label, $x, $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) ($x - 1)
                         $row.basis = $basis; $rows.Add($row)
+                        if ($null -ne $witness) { $witnesses[$row.signature] = $witness }
                     }
                     if ($x -ge 1) {
                         foreach ($leader in $keyLeaders) {
                             if ($leader.Center -ne $S.keyGlobal[$k]) { continue }
                             $row = New-Violation $Model $group.No $c '5' ('조장 {0}(「{1}」){2} 같은 센터 참가자 {3}명: {4}' -f $leader.Display, $info.label, (Get-Josa $leader.Display '과' '와'), $x, $names) $why $kind ('5|{0}|{1}|{2}' -f $group.No, $info.key, $leader.Row) $x
                             $row.basis = $basis; $rows.Add($row)
+                            if ($null -ne $witness) { $witnesses[$row.signature] = $witness }
                         }
                     }
                 }
@@ -3232,6 +3279,7 @@ function Test-GroupCriteria($Model) {
                         if ($keyLeaders.Count -gt 0) { $excess = $x }
                         $row = New-Violation $Model $group.No $c '4' ('따로 둘 묶음 「{0}」{1} {2}명: {3}' -f $info.label, $leaderText, ($x + $keyLeaders.Count), $names) $why $kind ('4|{0}|{1}' -f $group.No, $info.key) $excess
                         $row.basis = $basis; $rows.Add($row)
+                        if ($null -ne $witness) { $witnesses[$row.signature] = $witness }
                     }
                 }
             }
@@ -3242,12 +3290,15 @@ function Test-GroupCriteria($Model) {
                 if (-not $Model.HasLeaderList) { continue }
                 $kind = 'unavoidable'
                 $why = '조장 목록의 조·과정 조건에 맞는 남는 조장이 없습니다.'
+                $signature = '5|none|{0}' -f $group.No
                 if ($leaderForGroup.ContainsKey($group.No)) {
-                    $fit = $leaderForGroup[$group.No]
+                    $l = $leaderForGroup[$group.No]
+                    $fit = $Model.Leaders[$l]
                     $kind = 'not_found'
                     $why = '예: 남는 조장 {0}{1} 이 조에 넣을 수 있습니다.' -f $fit.Display, (Get-Josa $fit.Display '을' '를')
+                    $witnesses[$signature] = @{ kind = 'fill'; a = $l; to = $group.No }
                 }
-                $rows.Add((New-Violation $Model $group.No $c '5' '조장 없음' $why $kind ('5|none|{0}' -f $group.No)))
+                $rows.Add((New-Violation $Model $group.No $c '5' '조장 없음' $why $kind $signature))
                 continue
             }
             foreach ($leader in $group.Leaders) {
@@ -3257,17 +3308,20 @@ function Test-GroupCriteria($Model) {
             }
         }
     }
-    foreach ($leader in $spare) {
+    foreach ($l in $spare) {
+        $leader = $Model.Leaders[$l]
+        $signature = '5|spare|{0}' -f $leader.Row
         $kind = 'unavoidable'
         $why = '조장이 없는 조 중 조장 목록의 조·과정 조건에 맞는 곳이 없습니다.'
         if ($emptyCount -eq 0) { $why = '조장이 없는 조가 없습니다.' }
-        if ($groupForLeader.ContainsKey($leader.Row)) {
+        if ($groupForLeader.ContainsKey($l)) {
             $kind = 'not_found'
-            $why = '예: 조장이 없는 {0}조에 넣을 수 있습니다.' -f $groupForLeader[$leader.Row]
+            $why = '예: 조장이 없는 {0}조에 넣을 수 있습니다.' -f $groupForLeader[$l]
+            $witnesses[$signature] = @{ kind = 'fill'; a = $l; to = $groupForLeader[$l] }
         }
-        $rows.Add((New-Violation $Model 0 $leader.Course '5' ('남는 조장 {0}' -f $leader.Display) $why $kind ('5|spare|{0}' -f $leader.Row)))
+        $rows.Add((New-Violation $Model 0 $leader.Course '5' ('남는 조장 {0}' -f $leader.Display) $why $kind $signature))
     }
-    return @{ rows = (Get-SortedViolations $Model $rows); stats = $stats; measures = $measures }
+    return @{ rows = (Get-SortedViolations $Model $rows); stats = $stats; measures = $measures; witnesses = $witnesses }
 }
 
 function Get-SortedViolations($Model, $Rows) {
@@ -3672,15 +3726,70 @@ function Restore-Layout($Model, $Review) {
     }
 }
 
-# 직원 수정 뒤의 분류: 앞 버전 줄과 (조, 기준, 묶음) 확인 이름으로 짝을 맞춥니다. 원칙은 「이번 수정 전에는 없던 어긋남 줄은
-# 직원 수정 때문」이고, 수정 전에도 같은 줄(무엇이 까지 같음)이 있었으면 그 분류를 그대로 둡니다(「자료 부족」은 그대로).
-#   - 조장을 옮긴 수정(이번 요청이든 앞 수정이든, 처음 자리와 지금 자리가 다른 조장): 그 조장이 지금 있는 조의 그 조장 센터·
-#     따로 둘 묶음 줄(기준 4·5)은 근거가 무엇이든 「직원 수정 때문」. 앞 버전에서 이미 「직원 수정 때문」이던 같은 줄은 그 수정 번호를 둡니다.
-#   - 새 줄(앞 버전에 없던 줄): 「직원 수정 때문」(그 과정에 닿은 수정 번호 모두, 과정이 없는 줄은 이번 요청의 수정 번호).
-#   - 같은 확인 이름인데 무엇이가 달라진 줄: 이번 요청이 닿은 과정이면 「직원 수정 때문」, 아니면 앞 분류를 이어받음.
-#   - 같은 줄: 앞 분류가 「못 찾음」·「추정」·「직원 수정 때문」이면 이어받고(「못 찾음」은 이 버전에서 증거를 다시 찾았을 때만),
-#     앞이 「피할 수 없음」인데 새 배정 근거가 생겼으면 수정한 과정과 관계없이 이번 수정 때문(초안에서 이미 가능했으면 초안 분류).
-#     증거 없이 「추정」으로 바뀌면 이번 요청이 닿은 과정에서만 「직원 수정 때문」.
+# 조장 교체 증거는 당시 다시 나눈 참가자 배치까지 포함합니다. 앞 버전에서도 같은 조장을
+# 같은 자리에서 움직일 수 있고, 같은 참가자를 배치해서 목표와 묶음이 함께 줄어드는지 봅니다.
+function Test-PreviousLeaderWitness($Model, $Witness) {
+    $move = $Witness.move
+    if ($Model.LeaderGroup[$move.a] -ne $move.groupA) { return $false }
+    if ($move.b -ge 0) {
+        if ($Model.LeaderGroup[$move.b] -ne $move.groupB) { return $false }
+    }
+    elseif ($Model.LeaderGroup -contains $move.groupB) { return $false }
+
+    $trial = $Model.Clone()
+    $trial.LeaderGroup = [int[]]$Model.LeaderGroup.Clone()
+    $trial.LeaderGroup[$move.a] = $move.groupB
+    if ($move.b -ge 0) { $trial.LeaderGroup[$move.b] = $move.groupA }
+    $trial.Assign = $Witness.assignment
+    $before = New-Object long[] 6
+    $after = New-Object long[] 6
+    $keyBetter = $false
+    foreach ($c in $move.courses) {
+        $old = Get-ModelCourseState $Model $c
+        $new = Get-ModelCourseState $trial $c
+        # 조장 교체에 닿는 과정에서만 같은 참가자를 다시 나눌 수 있는지 확인합니다.
+        if ($old.n -ne $new.n -or (Compare-Vector $old.members $new.members) -ne 0) { return $false }
+        $v0 = Get-StateVector $old
+        $v1 = Get-StateVector $new
+        for ($i = 0; $i -lt 6; $i++) { $before[$i] += $v0[$i]; $after[$i] += $v1[$i] }
+        if ($c -ne $Witness.course) { continue }
+        $k0 = [Array]::IndexOf($old.keyGlobal, [int]$Witness.key)
+        if ($k0 -lt 0) { continue }
+        $k1 = [Array]::IndexOf($new.keyGlobal, [int]$Witness.key)
+        $oldKeys = Get-CourseMeasure $old
+        $newPair = [long[]]@(0, 0)
+        if ($k1 -ge 0) {
+            $newKeys = Get-CourseMeasure $new
+            $newPair = [long[]]@($newKeys.keyC[$k1], $newKeys.keyQ[$k1])
+        }
+        $keyBetter = ((Compare-Vector $newPair ([long[]]@($oldKeys.keyC[$k0], $oldKeys.keyQ[$k0]))) -lt 0)
+    }
+    return ($keyBetter -and (Compare-Vector $after $before) -lt 0)
+}
+
+function Test-PreviousWitness($Model, $Witness, $CourseStates) {
+    if ($Witness.kind -ceq 'fill') {
+        $g = Get-GroupIndexByNo $Model $Witness.to
+        return ($g -ge 0 -and $Model.LeaderGroup[$Witness.a] -eq 0 -and $Model.LeaderGroup -notcontains $Witness.to -and
+            (Test-LeaderFitsGroup $Model.Leaders[$Witness.a] $Model.Groups[$g]))
+    }
+    if ($Witness.kind -ceq 'leader') { return (Test-PreviousLeaderWitness $Model $Witness) }
+
+    if ($Model.Assign[$Witness.a] -ne $Witness.from) { return $false }
+    $b = -1
+    if ($Witness.b -ge 0 -and $Model.Assign[$Witness.b] -ne $Witness.to) { return $false }
+    $c = [int]$Witness.course
+    if (-not $CourseStates.ContainsKey($c)) { $CourseStates[$c] = Get-ModelCourseState $Model $c }
+    $S = $CourseStates[$c]
+    $a = [Array]::IndexOf($S.members, [int]$Witness.a)
+    $to = $S.localOf[[int]$Witness.to]
+    if ($Witness.b -ge 0) { $b = [Array]::IndexOf($S.members, [int]$Witness.b) }
+    elseif ($S.size[$S.pg[$a]] -ne $S.size[$to] + 1) { return $false }
+    if ($Witness.share) { return (Test-ShareMoveBetter $S $S.localOf[[int]$Witness.group] $Witness.share $a $b $to) }
+    $k = [Array]::IndexOf($S.keyGlobal, [int]$Witness.key)
+    return ($k -ge 0 -and (Test-KeyMoveBetter $S $k $a $b $to))
+}
+
 # 직원 수정 뒤 버전에서 「초안과 같은 배치」로 돌아온 과정들. 그 과정의 조에 있는 참가자(명단 행)와 조장(조장 목록 행)이
 # 조마다 초안과 모두 같을 때만입니다(조 번호와 과정의 짝도 같아야 함). 다른 과정의 사람·조장이 이 과정 조에 들어왔거나,
 # 이 과정 사람·조장이 다른 조로 갔으면 같지 않습니다. 초안이 없거나 읽은 초안에 직원 수정 기록이 있으면 빈 표를 돌려줍니다.
@@ -3767,6 +3876,8 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
     $draftSame = Get-DraftSameCourses $Model $Draft
     $draftRows = @{}
     if ($draftSame.Count -gt 0) { foreach ($row in (Get-Items $Draft.review.violations)) { $draftRows[[string]$row.signature] = $row } }
+    $previousModel = $null
+    $previousStates = @{}
     foreach ($row in $Check.rows) {
         if ($row.kind -ceq 'missing_data') { continue }
         $course = [int]$row.course_index
@@ -3777,7 +3888,18 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
         $sameLine = ($null -ne $before -and [string]$before.what -ceq $row.what)
         # 다른 과정이 바뀌어도 빈 조와 남는 조장 사이에 새 짝이 생기거나, 전체 배정을 더 고르게 할 길이 생길 수 있습니다.
         $newlyPossible = ($sameLine -and $before.kind -ceq 'unavoidable' -and $row.kind -ceq 'not_found' -and $nowLabels.Count -gt 0)
-        if ($newlyPossible) { $labels = ($nowLabels -join ', ') }
+        if ($newlyPossible) {
+            $witness = $Check.witnesses[[string]$row.signature]
+            # 앞 배정에서 같은 수가 이미 더 나았다면 예는 보여 주되 이번 수정을 원인으로 붙이지 않습니다.
+            if ($null -eq $witness -or $null -eq $Previous.review.assignment) { continue }
+            if ($null -eq $previousModel) {
+                $previousModel = $Model.Clone()
+                Restore-Layout $previousModel $Previous.review
+                Read-VersionAssignment $previousModel $Previous.review
+            }
+            if (Test-PreviousWitness $previousModel $witness $previousStates) { continue }
+            $labels = ($nowLabels -join ', ')
+        }
         if ($movedLines.ContainsKey([string]$row.signature)) {
             if ($sameLine -and [string]$before.kind -ceq 'staff_edit') { Set-ViolationKind $row 'staff_edit' ([string]$before.edit) }
             else { Set-ViolationKind $row 'staff_edit' $labels }
