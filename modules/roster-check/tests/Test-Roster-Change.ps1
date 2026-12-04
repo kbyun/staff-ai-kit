@@ -27,11 +27,17 @@ function Invoke-Tool([string]$Action, [int]$ExitCode, [string]$Code, [string[]]$
 function New-Patch([string]$File, [string]$Before, [string]$After, [string]$Column = 'group', [string]$Id = 'SIM-0001') {
     return @{ file = $File; id = $Id; column = $Column; before = $Before; after = $After }
 }
-function New-Request([array]$Patches, [string]$Change = 'group', [string]$Routing = (Hash-File $chain), [array]$Targets = $roles) {
+function New-Request([array]$Patches, [string]$Change = 'group', [string]$Routing = (Hash-File $chain), [array]$Targets = $roles,
+    [string]$RoutingWork = '연습 행사', [string]$RoutingChange = '조 변경') {
     $request = [Guid]::NewGuid().ToString('N')
-    Write-Json (Join-Path $requestFolder ($request + '.json')) @{
+    $data = @{
         change = $Change; routing_sha256 = $Routing; targets = $Targets; patches = $Patches
     }
+    if ($RoutingWork) {
+        $data.routing_work = $RoutingWork
+        $data.routing_change = $RoutingChange
+    }
+    Write-Json (Join-Path $requestFolder ($request + '.json')) $data
     return $request
 }
 function Remove-TestLink([string]$Path) {
@@ -67,6 +73,7 @@ try {
 | 변경 | 알릴 곳(차례대로) |
 |---|---|
 | 조 변경 | 조장방, 운영 담당 |
+| 참가 취소 | 운영 담당 |
 '@
     [IO.File]::WriteAllText($chain, $chainText, $plain)
     [IO.File]::WriteAllText($rosterFile, $table, $bom)
@@ -96,7 +103,12 @@ try {
     Write-Json $config $scope
 
     $inspect = Invoke-Tool 'Inspect' 0 '' @('-Target','SIM-0001')
-    Assert-True ($inspect.files[0].row.group -ceq '1조' -and $inspect.files[0].row.number -eq 2 -and -not $inspect.files[2].found) '대상과 실제 행 정보가 다릅니다.'
+    Assert-True ($inspect.scope -ceq 'synthetic-only' -and $inspect.target_id -ceq 'SIM-0001' -and
+        $inspect.files[0].row.group -ceq '1조' -and $inspect.files[0].row.number -eq 2 -and
+        $inspect.files[2].status -ceq 'target_missing') '대상과 실제 행 정보가 다릅니다.'
+    $mixed = New-Request @((New-Patch 'roster' '1조' '2조'), (New-Patch 'groups' '1조' '2조' 'group' 'SIM-0002'))
+    $blocked = Invoke-Tool 'Propose' 2 'target_mismatch' @('-Request',$mixed)
+    Assert-True (-not $blocked.candidate_created -and -not (Test-Path -LiteralPath $caseFolder)) '다른 합성 번호로 후보를 만들었습니다.'
     $first = Invoke-Tool 'Propose' 0 '' @('-Request',$initialRequest)
     $f1Roster = Get-ReviewFile $first 'roster.csv'
     $f1Groups = Get-ReviewFile $first 'groups.tsv'
@@ -108,18 +120,24 @@ try {
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($f1Roster)) -ceq [Convert]::ToBase64String($expectedBytes)) 'CSV의 바뀐 칸 외 바이트가 달라졌습니다.'
     $expectTsv = $assignments.Replace("SIM-0001`t1조","SIM-0001`t2조")
     Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($f1Groups)) -ceq [Convert]::ToBase64String($plain.GetBytes($expectTsv))) 'TSV에서 줄끝, BOM 또는 다른 값이 바뀌었습니다.'
-    Assert-True ((Hash-File $f1Badge) -ceq $badgeHash -and ($first.review.files.status -join ',') -ceq 'changed,changed,unchanged,unsupported,print,read-only,unverified,not-applicable') '파일별 실제 변경 및 미처리 이유가 다릅니다.'
-    Assert-True ((Get-ChildItem -LiteralPath (Join-Path $root $first.folder) -Force).Count -eq 4 -and $first.review.files[4].reason) '지원하지 않는 항목을 후보 파일로 만들었습니다.'
+    Assert-True ((Hash-File $f1Badge) -ceq $badgeHash -and ($first.review.files.status -join ',') -ceq 'changed,changed,target_missing,unsupported,print,read-only,unverified,not-applicable') '파일별 실제 변경 및 미처리 이유가 다릅니다.'
+    Assert-True ((Get-ChildItem -LiteralPath (Join-Path $root $first.folder) -Force).Count -eq 4 -and
+        $first.review.files[2].candidate_created -and $first.review.files[2].reason -and
+        -not $first.review.files[4].candidate_created -and $first.review.files[4].reason) '복사한 표와 생성하지 않은 항목을 구분해야 합니다.'
     $fileReview = $first.review.files[0]
     Assert-True ($fileReview.source_sha256 -ceq $sourceHash -and $fileReview.candidate_sha256 -ceq $oldHash -and
-        $fileReview.changes_from_base[0].row -eq 2 -and $fileReview.changes_from_base[0].before -ceq '1조' -and
+        $first.review.scope -ceq 'synthetic-only' -and $first.review.target_id -ceq 'SIM-0001' -and
+        $fileReview.changes_from_base[0].id -ceq 'SIM-0001' -and $fileReview.changes_from_base[0].row -eq 2 -and $fileReview.changes_from_base[0].before -ceq '1조' -and
         $fileReview.candidate_counts.active -eq 1 -and $fileReview.candidate_counts.active_by_group.'2조' -eq 1) '파일 차이, 합계 또는 검증 해시가 다릅니다.'
     Assert-True (($first.review.routing.targets.role -join ',') -ceq '조장방,운영 담당' -and $first.review.routing.targets[0].reason -match '조별' -and
-        $first.review.routing.delivery -ceq 'not_sent' -and $first.review.routing.approval -ceq 'separate') '알릴 곳 또는 발송 분리가 다릅니다.'
+        $first.review.routing.state -ceq 'verified' -and $first.review.routing.delivery -ceq 'not_sent' -and
+        $first.review.routing.approval -ceq 'separate') '알릴 곳 또는 발송 분리가 다릅니다.'
     Assert-True ((Invoke-Tool 'Status' 0 '').digest -ceq $first.digest) '미확정 상태에서 검토 파일이 바뀌었습니다.'
 
     $secondRequest = New-Request @((New-Patch 'groups' '2조' '4조'), (New-Patch 'roster' '2조' '4조'))
     $null = Invoke-Tool 'Propose' 2 'review_pending' @('-Request',$secondRequest)
+    $other = New-Request @((New-Patch 'groups' '1조' '4조' 'group' 'SIM-0002'))
+    $null = Invoke-Tool 'Revise' 2 'target_mismatch' ((Get-Choice $first) + @('-Request',$other))
     $null = Invoke-Tool 'Confirm' 2 'review_not_current' @('-Candidate',$first.candidate,'-Digest',('B' * 64))
     $second = Invoke-Tool 'Revise' 0 '' ((Get-Choice $first) + @('-Request',$secondRequest))
     Assert-True ($second.candidate -cne $first.candidate -and $second.review.previous_candidate -ceq $first.candidate -and
@@ -136,24 +154,35 @@ try {
     $third = Invoke-Tool 'Propose' 0 '' @('-Request',$same)
     Assert-True ($third.review.base_candidate -ceq $second.candidate -and $third.review.files[0].status -ceq 'unchanged' -and
         $third.review.files[0].changes_from_base.Count -eq 0) '직전 확정 기준에서 변경이 없음을 기록하지 못했습니다.'
+    [IO.File]::WriteAllText((Get-ReviewFile $third 'groups.tsv'), '합성 변경', $plain)
     $cancelled = Invoke-Tool 'Cancel' 0 '' (Get-Choice $third)
     Assert-True ($cancelled.state -ceq 'cancelled' -and (Test-Path -LiteralPath (Get-ReviewFile $third 'review.json'))) '취소 후보를 보존하지 않았습니다.'
     $null = Invoke-Tool 'Confirm' 2 'review_not_current' (Get-Choice $third)
+    $afterCancel = Invoke-Tool 'Status' 0 ''
+    Assert-True ($afterCancel.state -ceq 'cancelled' -and $afterCancel.candidate -ceq $third.candidate -and
+        $afterCancel.accepted.state -ceq 'confirmed' -and $afterCancel.accepted.candidate -ceq $second.candidate -and
+        $afterCancel.accepted.digest -ceq $second.digest -and $afterCancel.accepted.review.files[0].changes_from_base[0].after -ceq '4조') '취소 상태에서 직전 확정본을 볼 수 없습니다.'
+    Assert-True ((Invoke-Tool 'Inspect' 0 '' @('-Target','SIM-0001')).files[1].row.group -ceq '4조') '취소 뒤 확정 값이 사라졌습니다.'
 
-    $status = New-Request @((New-Patch 'roster' '참가' '취소' 'status'), (New-Patch 'groups' '참가' '취소' 'status')) 'status'
+    $status = New-Request @((New-Patch 'roster' '참가' '취소' 'status'), (New-Patch 'groups' '참가' '취소' 'status')) 'status' (Hash-File $chain) @($roles[1]) '연습 행사' '참가 취소'
     $fourth = Invoke-Tool 'Propose' 0 '' @('-Request',$status)
     Assert-True ($fourth.review.base_candidate -ceq $second.candidate -and $fourth.review.files[0].candidate_counts.active -eq 0) '취소 인원 합계 또는 확정 기준 재사용 오류입니다.'
     $latestFile = Get-ReviewFile $fourth 'roster.csv'
-    $saved = [IO.File]::ReadAllBytes($latestFile)
     [IO.File]::WriteAllText($latestFile, '합성 변경', $plain)
     $null = Invoke-Tool 'Confirm' 2 'candidate_changed' (Get-Choice $fourth)
-    [IO.File]::WriteAllBytes($latestFile, $saved)
     $null = Invoke-Tool 'Confirm' 2 'review_not_current' (Get-Choice $fourth)
-    Assert-True ((Invoke-Tool 'Status' 0 '').state -ceq 'invalidated') '내용이 달라졌는데 이전 확인이 남았습니다.'
-    $null = Invoke-Tool 'Propose' 2 'fresh_sources_required' @('-Request',$initialRequest)
-    $fresh = Invoke-Tool 'Propose' 0 '' @('-Request',$initialRequest,'-UseFreshSources')
-    Assert-True (-not $fresh.review.base_candidate) '새 입력으로 시작했지만 이전 기준을 참조했습니다.'
-    $null = Invoke-Tool 'Confirm' 0 '' (Get-Choice $fresh)
+    $invalidated = Invoke-Tool 'Status' 0 ''
+    Assert-True ($invalidated.state -ceq 'invalidated' -and $invalidated.accepted.candidate -ceq $second.candidate -and
+        $invalidated.accepted.review.target_id -ceq 'SIM-0001') '무효 후보와 앞선 확정본을 함께 찾을 수 없습니다.'
+    $afterTamper = Invoke-Tool 'Inspect' 0 '' @('-Target','SIM-0001')
+    Assert-True ($afterTamper.basis_candidate -ceq $second.candidate -and $afterTamper.files[0].row.group -ceq '4조') '무효화 뒤 원래 값으로 되돌아갔습니다.'
+    $recovered = Invoke-Tool 'Propose' 0 '' @('-Request',$status,'-UseFreshSources')
+    foreach ($name in @('roster.csv','groups.tsv')) {
+        Assert-True ([IO.File]::ReadAllText((Get-ReviewFile $recovered $name)).Contains('4조')) '새 후보가 앞서 확정한 조를 되돌렸습니다.'
+    }
+    Assert-True ($recovered.review.base_candidate -ceq $second.candidate -and
+        $recovered.review.files[1].changes_from_base[0].column -ceq 'status') '확정 값에서 상태만 바뀌어야 합니다.'
+    $null = Invoke-Tool 'Cancel' 0 '' (Get-Choice $recovered)
 
     $waiting = Invoke-Tool 'Propose' 0 '' @('-Request',$status)
     $sourceOriginal = [IO.File]::ReadAllBytes($rosterFile)
@@ -162,18 +191,18 @@ try {
     [IO.File]::WriteAllBytes($rosterFile, $sourceOriginal)
     $null = Invoke-Tool 'Confirm' 2 'review_not_current' (Get-Choice $waiting)
 
-    $fromNew = Invoke-Tool 'Propose' 0 '' @('-Request',$initialRequest,'-UseFreshSources')
+    $fromNew = Invoke-Tool 'Propose' 0 '' @('-Request',$status)
     [IO.File]::AppendAllText($chain, "`n연습 지침 갱신", $plain)
     $null = Invoke-Tool 'Confirm' 2 'basis_changed' (Get-Choice $fromNew)
     $null = Invoke-Tool 'Revise' 2 'review_not_current' ((Get-Choice $fromNew) + @('-Request',$secondRequest))
     [IO.File]::WriteAllText($chain, $chainText, $plain)
 
-    $scopeReview = Invoke-Tool 'Propose' 0 '' @('-Request',$initialRequest,'-UseFreshSources')
+    $scopeReview = Invoke-Tool 'Propose' 0 '' @('-Request',$status)
     [IO.File]::AppendAllText($config, "`n", $plain)
     $null = Invoke-Tool 'Confirm' 2 'basis_changed' (Get-Choice $scopeReview)
     Write-Json $config $scope
 
-    $manifestReview = Invoke-Tool 'Propose' 0 '' @('-Request',$initialRequest,'-UseFreshSources')
+    $manifestReview = Invoke-Tool 'Propose' 0 '' @('-Request',$status)
     [IO.File]::AppendAllText((Get-ReviewFile $manifestReview 'review.json'), "`n", $plain)
     $null = Invoke-Tool 'Confirm' 2 'candidate_changed' (Get-Choice $manifestReview)
 
@@ -183,10 +212,77 @@ try {
     $unverifiedRequest = New-Request @((New-Patch 'roster' '1조' '2조')) 'group' '' @()
     $unknown = Invoke-Tool 'Propose' 0 '' @('-Request',$unverifiedRequest,'-UseFreshSources')
     Assert-True ($unknown.review.routing.source -ceq 'unverified' -and $unknown.review.routing.targets.Count -eq 0 -and
-        $unknown.review.routing.delivery -ceq 'not_sent') '알릴 곳을 확인 못 했는데 값을 만들어 냈습니다.'
+        $unknown.review.routing.state -ceq 'needs_confirmation' -and $unknown.review.routing.delivery -ceq 'not_sent' -and
+        -not $unknown.review.base_candidate) '새 기준과 확인하지 못한 알릴 곳의 처리가 다릅니다.'
     $null = Invoke-Tool 'Cancel' 0 '' (Get-Choice $unknown)
     $forbiddenRecipients = New-Request @((New-Patch 'roster' '1조' '2조')) 'group' '' $roles
     $null = Invoke-Tool 'Propose' 2 'request_invalid' @('-Request',$forbiddenRecipients,'-UseFreshSources')
+    # 이후 검증은 승인 범위가 달라진 별도 기준에서 실행합니다.
+    $scope.files = @($scope.files | Where-Object { $_.id -cne 'lodging' })
+    Write-Json $config $scope
+
+    $uncheckedRoutes = @(
+        @{ targets = @(@{ role = '가상 역할'; kind = 'room'; reason = 'group-count' }); work = '연습 행사'; change = '조 변경' },
+        @{ targets = @(($roles[0] + @{}), $roles[1]); work = '연습 행사'; change = '조 변경' },
+        @{ targets = @($roles[1], $roles[0]); work = '연습 행사'; change = '조 변경' },
+        @{ targets = $roles; work = '연습 행사'; change = '참가 취소' },
+        @{ targets = $roles; work = '가상 행사'; change = '조 변경' },
+        @{ targets = $roles; work = ''; change = '' }
+    )
+    $uncheckedRoutes[1].targets[0].kind = 'person'
+    foreach ($route in $uncheckedRoutes) {
+        $request = New-Request @((New-Patch 'roster' '1조' '2조')) 'group' (Hash-File $chain) $route.targets $route.work $route.change
+        $unchecked = Invoke-Tool 'Propose' 0 '' @('-Request',$request,'-UseFreshSources')
+        Assert-True ($unchecked.review.routing.state -ceq 'needs_confirmation' -and
+            $unchecked.review.routing.targets.Count -eq 0) '근거와 다른 알릴 곳이 검토 기록에 기록됐습니다.'
+        $null = Invoke-Tool 'Cancel' 0 '' (Get-Choice $unchecked)
+    }
+    [IO.File]::WriteAllText($chain, ($chainText + "`n" + $chainText), $plain)
+    $ambiguousRoute = New-Request @((New-Patch 'roster' '1조' '2조'))
+    $unchecked = Invoke-Tool 'Propose' 0 '' @('-Request',$ambiguousRoute,'-UseFreshSources')
+    Assert-True ($unchecked.review.routing.state -ceq 'needs_confirmation' -and $unchecked.review.routing.targets.Count -eq 0) '같은 이름의 업무가 두 개 있는데 알릴 곳을 확정했습니다.'
+    $null = Invoke-Tool 'Cancel' 0 '' (Get-Choice $unchecked)
+    [IO.File]::WriteAllText($chain, $chainText, $plain)
+
+    $exampleFolder = Join-Path $root '지식/양식'
+    $null = [IO.Directory]::CreateDirectory($exampleFolder)
+    $example = Join-Path $exampleFolder '연쇄순서_예시.md'
+    $personal = Join-Path (Join-Path $root '내설정') '연쇄순서.md'
+    [IO.File]::WriteAllText($example, $chainText, $plain)
+    $exampleRequest = New-Request @((New-Patch 'roster' '1조' '2조')) 'group' (Hash-File $example)
+    $exampleScope = $scope.Clone()
+    $exampleScope.routing_source = 'example'
+    Write-Json $config $exampleScope
+    $null = Invoke-Tool 'Propose' 2 'routing_basis_changed' @('-Request',$exampleRequest,'-UseFreshSources')
+    [IO.File]::Delete($chain)
+    $exampleCandidate = Invoke-Tool 'Propose' 0 '' @('-Request',$exampleRequest,'-UseFreshSources')
+    Assert-True ($exampleCandidate.review.routing.state -ceq 'verified') '예시 표의 확인 경로가 작동하지 않습니다.'
+    $newChain = $chainText.Replace('조장방', '가상 진행방')
+    [IO.File]::WriteAllText($chain, $newChain, $plain)
+    $null = Invoke-Tool 'Confirm' 2 'routing_basis_changed' (Get-Choice $exampleCandidate)
+    $null = Invoke-Tool 'Confirm' 2 'review_not_current' (Get-Choice $exampleCandidate)
+    Write-Json $config $scope
+    $newRoles = @(@{ role = '가상 진행방'; kind = 'room'; reason = 'group-count' }, $roles[1])
+    $newRequest = New-Request @((New-Patch 'roster' '1조' '2조')) 'group' (Hash-File $chain) $newRoles
+    $newCandidate = Invoke-Tool 'Propose' 0 '' @('-Request',$newRequest,'-UseFreshSources')
+    Assert-True ($newCandidate.review.routing.source -ceq 'institution' -and $newCandidate.review.routing.state -ceq 'verified' -and
+        $newCandidate.review.routing.targets[0].role -ceq '가상 진행방') '새 우선순위로 알릴 곳을 다시 검토하지 않았습니다.'
+    $newApproval = Invoke-Tool 'Confirm' 0 '' (Get-Choice $newCandidate)
+    Assert-True ($newApproval.candidate -ceq $newCandidate.candidate -and $newApproval.state -ceq 'confirmed') '바뀐 기준을 검토한 새 후보를 확정하지 못했습니다.'
+    [IO.File]::Delete($chain)
+    Write-Json $config $exampleScope
+    $exampleCandidate = Invoke-Tool 'Propose' 0 '' @('-Request',$exampleRequest,'-UseFreshSources')
+    [IO.File]::WriteAllText($personal, $chainText, $plain)
+    $null = Invoke-Tool 'Confirm' 2 'routing_basis_changed' (Get-Choice $exampleCandidate)
+    $personalScope = $scope.Clone()
+    $personalScope.routing_source = 'personal'
+    Write-Json $config $personalScope
+    $personalCandidate = Invoke-Tool 'Propose' 0 '' @('-Request',$exampleRequest,'-UseFreshSources')
+    Assert-True ($personalCandidate.review.routing.source -ceq 'personal') '개인 연쇄 순서가 선택되지 않았습니다.'
+    [IO.File]::WriteAllText($chain, $chainText, $plain)
+    $null = Invoke-Tool 'Confirm' 2 'routing_basis_changed' (Get-Choice $personalCandidate)
+    [IO.File]::Delete($personal)
+    $scope.files = @($scope.files | Where-Object { $_.id -cne 'consultation' })
     Write-Json $config $scope
 
     $proposalCount = @(Get-ChildItem -LiteralPath $caseFolder -Directory).Count
@@ -203,7 +299,11 @@ try {
     foreach ($invalid in $attempts) {
         $badRequest = New-Request $invalid.patches
         $blocked = Invoke-Tool 'Propose' 2 $invalid.code @('-Request',$badRequest,'-UseFreshSources')
-        Assert-True (-not ($blocked | ConvertTo-Json -Compress).Contains('가상 이름')) '잘못 넘긴 값이 노출됐습니다.'
+        Assert-True (-not ($blocked | ConvertTo-Json -Depth 8 -Compress).Contains('가상 이름')) '잘못 넘긴 값이 노출됐습니다.'
+        if ($invalid.code -ceq 'target_missing') {
+            Assert-True (-not $blocked.candidate_created -and $blocked.files[0].status -ceq 'target_missing' -and
+                $blocked.files[0].reason) '대상이 없어서 후보를 만들지 못한 이유가 빠졌습니다.'
+        }
     }
     $null = Invoke-Tool 'Propose' 2 'invalid_arguments' @('-Request','../anything','-UseFreshSources')
     $null = Invoke-Tool 'Propose' 2 'unsafe_path' @('-Request',$initialRequest) (Join-Path $root '../outside')
@@ -218,10 +318,18 @@ try {
     $null = Invoke-Tool 'Propose' 2 'ambiguous_target' @('-Request',$initialRequest,'-UseFreshSources')
     [IO.File]::WriteAllText($rosterFile, "id,group,status,연락처`nSIM-0001,1조,참가,비공개표식", $plain)
     $private = Invoke-Tool 'Propose' 2 'unsupported_table' @('-Request',$initialRequest,'-UseFreshSources')
-    Assert-True (-not ($private | ConvertTo-Json -Compress).Contains('비공개표식')) '지원하지 않는 표의 값이 출력됐습니다.'
+    Assert-True (-not ($private | ConvertTo-Json -Depth 8 -Compress).Contains('비공개표식')) '지원하지 않는 표의 값이 출력됐습니다.'
     [IO.File]::WriteAllBytes($rosterFile, [byte[]](255,254,0,0))
     $null = Invoke-Tool 'Propose' 2 'invalid_utf8' @('-Request',$initialRequest,'-UseFreshSources')
     [IO.File]::WriteAllBytes($rosterFile, $sourceOriginal)
+    [IO.File]::WriteAllText($assignFile, "id`tgroup`tstatus`nSIM-0001`t1조`t가상 오류", $plain)
+    $invalidTsv = Invoke-Tool 'Propose' 2 'unsupported_table' @('-Request',$initialRequest,'-UseFreshSources')
+    Assert-True (-not $invalidTsv.candidate_created -and $invalidTsv.files[0].status -ceq 'not_created' -and
+        $invalidTsv.files[1].id -ceq 'groups' -and $invalidTsv.files[1].status -ceq 'format_failed' -and
+        $invalidTsv.files[1].reason -and $invalidTsv.files[2].status -ceq 'target_missing') 'TSV 형식 실패와 다른 파일의 후보 미생성 사유를 구분해야 합니다.'
+    $invalidInspect = Invoke-Tool 'Inspect' 0 '' @('-Target','SIM-0001','-UseFreshSources')
+    Assert-True ($invalidInspect.files[0].found -and $invalidInspect.files[1].status -ceq 'format_failed') '읽기 전용 확인에서 정상 표와 형식 실패를 구분해야 합니다.'
+    [IO.File]::WriteAllText($assignFile, $assignments, $plain)
     $lock = [IO.File]::Open($rosterFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try { $null = Invoke-Tool 'Propose' 2 'file_busy_or_unreadable' @('-Request',$initialRequest,'-UseFreshSources') }
     finally { $lock.Dispose() }

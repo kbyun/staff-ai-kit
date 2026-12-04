@@ -25,6 +25,18 @@ $unavailable = @{
     'read-only' = '원본은 보기만 허용되어 후보 생성 대상에 포함되지 않았습니다.'
     'not-applicable' = '연쇄 순서를 확인한 결과 이번 변경에 해당하지 않습니다.'
 }
+$fileReasons = @{
+    unsupported_table = '정해진 머리글·열·줄바꿈 또는 값 형식이 아닙니다.'
+    invalid_utf8 = 'UTF-8로 읽을 수 없는 파일입니다.'
+    ambiguous_target = '같은 합성 번호가 표에 두 번 이상 있습니다.'
+    target_missing = '이 표에 해당 합성 번호가 없습니다.'
+    value_changed = '지정한 이전 값이 현재 표의 값과 다릅니다.'
+    approved_source_missing = '허용 목록에 있는 입력 파일을 찾지 못했습니다.'
+    unsafe_path = '허용된 로컬 파일 경로를 확인하지 못했습니다.'
+    file_busy_or_unreadable = '파일이 사용 중이거나 열 수 없습니다.'
+    file_too_large = '지원하는 최대 파일 크기를 넘었습니다.'
+    io_or_permission_error = '파일 또는 접근 권한을 확인해야 합니다.'
+}
 $noticeReasons = @{
     'group-count' = '바뀐 조와 조별 인원 확인'
     headcount = '전체 참가 인원 확인'
@@ -33,7 +45,16 @@ $noticeReasons = @{
     preparation = '좌석, 숙소 또는 준비 수량에 영향이 있는지 확인'
 }
 
-function Stop-Change([string]$Code) { throw ('roster_change:' + $Code) }
+function Stop-Change([string]$Code, $Files) {
+    $errorDetail = [InvalidOperationException]::new('roster_change:' + $Code)
+    if ($Files) { $errorDetail.Data['files'] = @($Files) }
+    throw $errorDetail
+}
+
+function Get-ChangeCode($Failure) {
+    if ($Failure.Message -cmatch '\Aroster_change:([a-z0-9_]+)\z') { return $Matches[1] }
+    return 'io_or_permission_error'
+}
 
 function Get-SafeItem([string]$Path, [bool]$IsFolder, [bool]$Optional = $false) {
     try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
@@ -167,13 +188,11 @@ function Read-Table($File, [string]$Kind) {
     }
 }
 
-function Update-Table($Table, $Patches) {
-    foreach ($patch in $Patches) {
-        $row = $Table.rows[$patch.id]
-        if (-not $row) { Stop-Change 'target_missing' }
-        if ($row[$patch.column] -cne $patch.before) { Stop-Change 'value_changed' }
-        $row[$patch.column] = $patch.after
-        $Table.lines[$row.line] = @($patch.id, $row.group, $row.status) -join $Table.delimiter
+function Update-Table($Table, $Patch) {
+    if ($Patch) {
+        $row = $Table.rows[$Patch.id]
+        $row[$Patch.column] = $Patch.after
+        $Table.lines[$row.line] = @($Patch.id, $row.group, $row.status) -join $Table.delimiter
     }
     $encoding = [Text.UTF8Encoding]::new($Table.bom, $true)
     $body = $encoding.GetBytes($Table.lines -join $Table.newline)
@@ -195,7 +214,7 @@ function Compare-Tables($Before, $After) {
         $new = $After.rows[$key]
         foreach ($column in @('group', 'status')) {
             if ($old[$column] -cne $new[$column]) {
-                @{ row = $new.line + 1; column = $column; before = $old[$column]; after = $new[$column] }
+                @{ id = $key; row = $new.line + 1; column = $column; before = $old[$column]; after = $new[$column] }
             }
         }
     }
@@ -225,25 +244,37 @@ function Read-Scope($PolicyFile) {
     return $scope
 }
 
-function Read-RoutingBasis($Scope) {
-    $path = switch -Case ($Scope.routing_source) {
-        'institution' { Join-Path (Get-Folder $work '기관설정') '연쇄순서.md' }
-        'personal' {
-            $org = Join-Path $work '기관설정'
-            if ((Get-SafeItem $org $true $true) -and (Get-SafeItem (Join-Path $org '연쇄순서.md') $false $true)) {
-                Stop-Change 'routing_basis_changed'
-            }
-            Join-Path (Get-Folder $work '내설정') '연쇄순서.md'
+function Get-RoutingPath([string]$Source) {
+    if ($Source -ceq 'unverified') { return }
+    foreach ($choice in @(
+        @{ source = 'institution'; folder = '기관설정' },
+        @{ source = 'personal'; folder = '내설정' }
+    )) {
+        $dir = Join-Path $work $choice.folder
+        $path = Join-Path $dir '연쇄순서.md'
+        if ((Get-SafeItem $dir $true $true) -and (Get-SafeItem $path $false $true)) {
+            if ($choice.source -cne $Source) { Stop-Change 'routing_basis_changed' }
+            return $path
         }
-        'example' { Join-Path (Get-Folder (Get-Folder $work '지식') '양식') '연쇄순서_예시.md' }
     }
-    if ($path) { return (Read-LocalFile $path 'routing_basis_changed').hash }
-    return ''
+    if ($Source -cne 'example') { Stop-Change 'routing_basis_changed' }
+    $path = Join-Path (Get-Folder (Get-Folder $work '지식') '양식') '연쇄순서_예시.md'
+    if (-not (Get-SafeItem $path $false $true)) { Stop-Change 'routing_basis_changed' }
+    return $path
 }
 
 function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
     $plan = Read-Json $RequestFile
-    Assert-Keys $plan @('change', 'routing_sha256', 'targets', 'patches') 'request_invalid'
+    $keys = @('change', 'routing_sha256', 'targets', 'patches')
+    if ($plan.PSObject.Properties.Name -ccontains 'routing_work' -or $plan.PSObject.Properties.Name -ccontains 'routing_change') {
+        Assert-Keys $plan ($keys + @('routing_work', 'routing_change')) 'request_invalid'
+        foreach ($name in @($plan.routing_work, $plan.routing_change)) {
+            if ($name -isnot [string] -or $name -cnotmatch '\A[^\p{C}]{1,120}\z' -or $name -cne $name.Trim()) {
+                Stop-Change 'request_invalid'
+            }
+        }
+    }
+    else { Assert-Keys $plan $keys 'request_invalid' }
     if ($plan.change -cnotin @('group','status') -or $plan.routing_sha256 -isnot [string] -or
         $plan.routing_sha256 -cne $BasisHash -or $plan.targets -isnot [array] -or $plan.targets.Count -gt 12 -or
         ($Scope.routing_source -ceq 'unverified' -and $plan.targets.Count) -or
@@ -259,6 +290,7 @@ function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
         $roles[$recipient.role] = $true
     }
     $edited = @{}
+    $targetId = $null
     $supported = @($Scope.files | Where-Object { $_.kind -cin @('csv','tsv') } | ForEach-Object { $_.id })
     foreach ($patch in $plan.patches) {
         Assert-Keys $patch @('file','id','column','before','after') 'request_invalid'
@@ -268,11 +300,81 @@ function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
             $patch.after -isnot [string] -or $patch.after -cnotmatch $valuePatterns[$plan.change]) {
             Stop-Change 'request_invalid'
         }
-        $cell = $patch.file + ':' + $patch.id
-        if ($edited.ContainsKey($cell)) { Stop-Change 'ambiguous_patch' }
-        $edited[$cell] = $true
+        if ($targetId -and $targetId -cne $patch.id) { Stop-Change 'target_mismatch' }
+        if ($edited.ContainsKey($patch.file)) { Stop-Change 'ambiguous_patch' }
+        $targetId = $patch.id
+        $edited[$patch.file] = $true
     }
     return $plan
+}
+
+function Read-RoutingTable([string[]]$Lines, [string]$Title) {
+    $heading = '\A#{2,3} ' + [regex]::Escape($Title) + '\z'
+    $index = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -cnotmatch $heading) { continue }
+        if ($index -ge 0) { return }
+        $index = $i + 1
+    }
+    if ($index -lt 0) { return }
+    while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*(?:>|$)') { $index++ }
+    $rows = [Collections.Generic.List[object]]::new()
+    while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*\|') {
+        $line = $Lines[$index].Trim()
+        if ($line.Contains('\|')) { return }
+        $line = $line.Substring(1)
+        if ($line.EndsWith('|')) { $line = $line.Substring(0, $line.Length - 1) }
+        $rows.Add(@($line.Split('|') | ForEach-Object { $_.Trim() }))
+        $index++
+    }
+    if ($rows.Count -lt 2 -or @($rows[1] | Where-Object { $_ -cnotmatch '\A:?-{3,}:?\z' }).Count) { return }
+    $columns = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $rows[0].Count; $i++) {
+        if ($columns.ContainsKey($rows[0][$i])) { return }
+        $columns.Add($rows[0][$i], $i)
+    }
+    if (@($rows | Where-Object { $_.Count -ne $columns.Count }).Count) { return }
+    $entries = [Collections.Generic.List[object]]::new()
+    for ($i = 2; $i -lt $rows.Count; $i++) { $entries.Add($rows[$i]) }
+    return @{ columns = $columns; entries = $entries.ToArray() }
+}
+
+function Test-RoutingTargets($Plan, $Basis) {
+    if (-not $Basis -or -not $Plan.routing_work -or -not $Plan.targets.Count) { return $false }
+    try { $decoded = Read-Utf8 $Basis.bytes }
+    catch { return $false }
+    $body = $decoded.text.Replace("`r`n", "`n")
+    $blocks = [regex]::Matches($body, '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+    $workBlock = @($blocks | Where-Object { $_.Groups['name'].Value.Trim() -ceq $Plan.routing_work })
+    if ($workBlock.Count -ne 1) { return $false }
+    $lines = $workBlock[0].Groups['body'].Value.Split([char]10)
+    $roles = Read-RoutingTable $lines '알릴 곳'
+    $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'
+    if (-not $roles -or -not $changes) { return $false }
+    $roleKey = '알릴 곳'
+    if (-not $roles.columns.ContainsKey($roleKey)) { $roleKey = '받는 곳' }
+    $orderKey = '알릴 곳(차례대로)'
+    if (-not $changes.columns.ContainsKey($orderKey)) { $orderKey = '알릴 곳' }
+    if (-not $roles.columns.ContainsKey($roleKey) -or -not $roles.columns.ContainsKey('종류') -or
+        -not $changes.columns.ContainsKey('변경') -or -not $changes.columns.ContainsKey($orderKey)) { return $false }
+    $byRole = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($row in $roles.entries) {
+        $name = $row[$roles.columns[$roleKey]]
+        if (-not $name -or $byRole.ContainsKey($name)) { return $false }
+        $byRole.Add($name, $row[$roles.columns['종류']])
+    }
+    $selected = @($changes.entries | Where-Object { $_[$changes.columns['변경']] -ceq $Plan.routing_change })
+    if ($selected.Count -ne 1) { return $false }
+    $orderedRoles = $selected[0][$changes.columns[$orderKey]] -split '[,→]'
+    if ($orderedRoles.Count -ne $Plan.targets.Count) { return $false }
+    for ($i = 0; $i -lt $orderedRoles.Count; $i++) {
+        $name = $orderedRoles[$i].Trim()
+        $recipient = $Plan.targets[$i]
+        $kind = '방'
+        if ($recipient.kind -ceq 'person') { $kind = '사람' }
+        if ($name -cne $recipient.role -or -not $byRole.ContainsKey($name) -or $byRole[$name] -cne $kind) { return $false }
+    }
+    return $true
 }
 
 function Read-Version($Record, $Scope, $Sources, [string]$PolicyHash, [string]$RoutingHash) {
@@ -319,8 +421,63 @@ function Get-ReviewResult([string]$Phase, $Record, $Review) {
     return @{
         state = $Phase; candidate = $Record.id; digest = $Record.sha256
         folder = "결과/변경영향/후보/$Case/$($Record.id)"; review = $Review
-        choices = @('1. 이 버전으로 확정한다', '2. 수정하고 다시 확인한다', '취소')
+        delivery = 'not_sent'; choices = @('1. 이 버전으로 확정한다', '2. 수정하고 다시 확인한다', '취소')
     }
+}
+
+function Get-AcceptedResult($Record, $Version, [string]$Problem) {
+    if (-not $Record) { return }
+    $result = @{ candidate = $Record.id; digest = $Record.sha256 }
+    if ($Version) {
+        $result.state = 'confirmed'
+        $result.review = $Version.review
+    }
+    else {
+        $result.state = 'unavailable'
+        $result.code = $Problem
+    }
+    return $result
+}
+
+function Test-BasisFailure([string]$Code) {
+    return $Code -cin @('scope_missing','scope_invalid','invalid_json','missing_path','unsafe_path',
+        'approved_source_missing','candidate_changed','basis_changed','routing_basis_changed','file_too_large','review_needs_refresh')
+}
+
+function Get-FileCheck($Entry, $Source, [string]$TargetId, $Patch) {
+    $result = @{ id = $Entry.id; candidate_created = $false }
+    if ($Entry.kind -cnotin @('csv','tsv')) {
+        $result.status = $Entry.kind
+        $result.reason = $unavailable[$Entry.kind]
+        return @{ result = $result }
+    }
+    try { $table = Read-Table $Source $Entry.kind }
+    catch {
+        $code = Get-ChangeCode $_.Exception
+        $result.status = 'format_failed'
+        $result.code = $code
+        $result.reason = $fileReasons[$code]
+        return @{ result = $result; blocked = $code }
+    }
+    $row = $table.rows[$TargetId]
+    $blocked = $null
+    $result.found = [bool]$row
+    if (-not $row) {
+        $result.status = 'target_missing'
+        $result.reason = $fileReasons.target_missing
+        if ($Patch) { $blocked = 'target_missing' }
+    }
+    else {
+        $result.status = 'target_found'
+        $result.row = @{ number = $row.line + 1; group = $row.group; status = $row.status }
+        if ($Patch -and $row[$Patch.column] -cne $Patch.before) {
+            $result.status = 'value_changed'
+            $result.reason = $fileReasons.value_changed
+            $blocked = 'value_changed'
+        }
+    }
+    $result.counts = Measure-Table $table
+    return @{ result = $result; table = $table; blocked = $blocked }
 }
 
 function Invoke-Change {
@@ -372,52 +529,100 @@ function Invoke-Change {
         return @{ state = 'cancelled'; candidate = $Candidate; delivery = 'not_sent' }
     }
     if (($Action -ceq 'Propose' -and $isPending) -or ($UseFreshSources -and $isPending)) { Stop-Change 'review_pending' }
-    if ($Action -ceq 'Status' -and $state.phase -cin @('empty','cancelled','invalidated')) {
-        return @{ state = $state.phase; delivery = 'not_sent' }
-    }
-    if ($Action -cin @('Propose','Inspect') -and $state.phase -ceq 'invalidated' -and -not $UseFreshSources) {
-        Stop-Change 'fresh_sources_required'
+    if ($Action -ceq 'Status' -and -not $isPending -and -not $state.accepted) {
+        return @{ state = $state.phase; candidate = $state.record.id; delivery = 'not_sent' }
     }
 
+    $routingHash = ''
+    $routingBasis = $null
     try {
         if (-not $scopeFile) {
             $scopeFile = Read-ScopeFile
             $scope = Read-Scope $scopeFile
         }
-        $routingHash = Read-RoutingBasis $scope
+        $routingPath = Get-RoutingPath $scope.routing_source
+        if ($routingPath) {
+            $routingBasis = Read-LocalFile $routingPath 'routing_basis_changed'
+            $routingHash = $routingBasis.hash
+        }
         $inputFolder = Get-Folder (Get-Folder (Get-Folder $work '지식') '명단변경연습') $Case
         $sources = @{}
         foreach ($entry in $scope.files) {
             if ($entry.kind -cin @('csv','tsv')) {
-                $sources[$entry.id] = Read-LocalFile (Join-Path $inputFolder ($entry.id + '.' + $entry.kind)) 'approved_source_missing'
+                try {
+                    $sources[$entry.id] = Read-LocalFile (Join-Path $inputFolder ($entry.id + '.' + $entry.kind)) 'approved_source_missing'
+                }
+                catch {
+                    $code = Get-ChangeCode $_.Exception
+                    Stop-Change $code @(@{ id = $entry.id; status = 'source_unavailable'; code = $code
+                        reason = $fileReasons[$code]; candidate_created = $false })
+                }
             }
-        }
-        $pending = $null
-        if ($isPending) {
-            $pending = Read-Version $state.record $scope $sources $scopeFile.hash $routingHash
-            if ($pending.review.base_candidate -and $pending.review.base_candidate -cne $state.accepted.id) {
-                Stop-Change 'history_invalid'
-            }
-        }
-        $accepted = $null
-        if ($state.accepted -and -not $UseFreshSources -and (-not $isPending -or $pending.review.base_candidate)) {
-            $accepted = Read-Version $state.accepted $scope $sources $scopeFile.hash $routingHash
         }
     }
     catch {
-        if (($isPending -or $state.phase -ceq 'confirmed') -and
-            $_.Exception.Message -cmatch '\Aroster_change:(?:scope_missing|scope_invalid|invalid_json|missing_path|unsafe_path|approved_source_missing|candidate_changed|basis_changed|routing_basis_changed|file_too_large)\z') {
-            $null = Write-Event 'invalidated' $state.record $state.accepted
+        $code = Get-ChangeCode $_.Exception
+        if ($isPending -and (Test-BasisFailure $code)) {
+            $state = Write-Event 'invalidated' $state.record $state.accepted
+        }
+        if ($Action -ceq 'Status' -and $state.phase -cne 'pending') {
+            return @{ state = $state.phase; candidate = $state.record.id; delivery = 'not_sent'
+                accepted = (Get-AcceptedResult $state.accepted $null $code) }
         }
         throw
     }
+    $accepted = $null
+    $acceptedProblem = $null
+    if ($state.accepted) {
+        try { $accepted = Read-Version $state.accepted $scope $sources $scopeFile.hash $routingHash }
+        catch { $acceptedProblem = $_ }
+    }
+    $acceptedResult = Get-AcceptedResult $state.accepted $accepted (Get-ChangeCode $acceptedProblem.Exception)
+    $pending = $null
+    if ($isPending) {
+        try {
+            $pending = Read-Version $state.record $scope $sources $scopeFile.hash $routingHash
+            if ($pending.review.schema -cne 'staff-roster-change/2') { Stop-Change 'review_needs_refresh' }
+            if ($pending.review.base_candidate -and $pending.review.base_candidate -cne $state.accepted.id) {
+                Stop-Change 'history_invalid'
+            }
+            if ($acceptedProblem -and
+                ($pending.review.base_candidate -or -not (Test-BasisFailure (Get-ChangeCode $acceptedProblem.Exception)))) {
+                throw $acceptedProblem
+            }
+            if (-not $pending.review.base_candidate -and $accepted) { Stop-Change 'basis_changed' }
+            if ($Action -ceq 'Confirm') { $null = Get-RoutingPath $scope.routing_source }
+        }
+        catch {
+            $code = Get-ChangeCode $_.Exception
+            if (-not (Test-BasisFailure $code)) { throw }
+            $state = Write-Event 'invalidated' $state.record $state.accepted
+            if ($Action -ceq 'Status') {
+                return @{ state = $state.phase; candidate = $state.record.id; code = $code
+                    accepted = $acceptedResult; delivery = 'not_sent' }
+            }
+            throw
+        }
+    }
     if ($Action -ceq 'Status') {
-        if ($isPending) { return Get-ReviewResult 'pending' $state.record $pending.review }
-        return @{ state = 'confirmed'; candidate = $state.record.id; digest = $state.record.sha256; review = $accepted.review; delivery = 'not_sent' }
+        $result = @{ state = $state.phase; candidate = $state.record.id; delivery = 'not_sent' }
+        if ($isPending) { $result = Get-ReviewResult 'pending' $state.record $pending.review }
+        elseif ($state.phase -ceq 'confirmed' -and $accepted) {
+            $result.digest = $state.record.sha256
+            $result.review = $accepted.review
+        }
+        $result.accepted = $acceptedResult
+        return $result
     }
     if ($Action -ceq 'Confirm') {
         $null = Write-Event 'confirmed' $state.record $state.record
         return @{ state = 'confirmed'; candidate = $Candidate; digest = $Digest; delivery = 'not_sent' }
+    }
+    if (-not $isPending -and -not $accepted) {
+        if ($state.phase -ceq 'invalidated' -and -not $UseFreshSources) { Stop-Change 'fresh_sources_required' }
+        if ($acceptedProblem -and (-not $UseFreshSources -or -not (Test-BasisFailure (Get-ChangeCode $acceptedProblem.Exception)))) {
+            throw $acceptedProblem
+        }
     }
 
     $prior = $sources
@@ -435,17 +640,13 @@ function Invoke-Change {
     }
     if ($Action -ceq 'Inspect') {
         $locations = foreach ($entry in $scope.files) {
-            if ($sources.ContainsKey($entry.id)) {
-                $table = Read-Table $prior[$entry.id] $entry.kind
-                $row = $table.rows[$Target]
-                $position = $null
-                if ($row) { $position = @{ number = $row.line + 1; group = $row.group; status = $row.status } }
-                @{ id = $entry.id; found = [bool]$row; row = $position; counts = (Measure-Table $table) }
-            }
-            else { @{ id = $entry.id; status = $entry.kind; reason = $unavailable[$entry.kind] } }
+            (Get-FileCheck $entry $prior[$entry.id] $Target $null).result
         }
+        $inspectedCandidate = $baselineId
+        if ($pending) { $inspectedCandidate = $state.record.id }
         return @{
-            state = $state.phase; files = @($locations); routing_source = $scope.routing_source
+            state = $state.phase; scope = $scope.scope; target_id = $Target
+            basis_candidate = $inspectedCandidate; files = @($locations); routing_source = $scope.routing_source
             routing_sha256 = $routingHash; delivery = 'not_sent'
         }
     }
@@ -454,50 +655,85 @@ function Invoke-Change {
     $requestDir = Get-Folder (Get-Folder $resultRoot '요청') $Case
     $plan = Read-Request (Read-LocalFile (Join-Path $requestDir ($Request + '.json'))) $scope $routingHash
     if ($pending -and $plan.change -cne $pending.review.change) { Stop-Change 'request_invalid' }
+    $targetId = $plan.patches[0].id
+    if ($pending -and $targetId -cne $pending.review.target_id) { Stop-Change 'target_mismatch' }
+    $patches = @{}
+    foreach ($patch in $plan.patches) { $patches[$patch.file] = $patch }
+    $checks = @{}
+    $files = foreach ($entry in $scope.files) {
+        $check = Get-FileCheck $entry $prior[$entry.id] $targetId $patches[$entry.id]
+        $checks[$entry.id] = $check
+        $check.result
+    }
+    $failure = @($scope.files | ForEach-Object { $checks[$_.id].blocked } | Where-Object { $_ } | Select-Object -First 1)
+    if ($failure.Count) {
+        foreach ($file in $files) {
+            if ($file.status -ceq 'target_found') {
+                $file.status = 'not_created'
+                $file.reason = '다른 파일의 변경 조건을 확인하지 못해 후보 묶음이 만들어지지 않았습니다.'
+            }
+        }
+        Stop-Change $failure[0] $files
+    }
     $outputs = @{}
     $files = foreach ($entry in $scope.files) {
-        if (-not $sources.ContainsKey($entry.id)) {
-            @{ id = $entry.id; status = $entry.kind; reason = $unavailable[$entry.kind] }
+        $check = $checks[$entry.id]
+        $file = $check.result
+        if (-not $check.table) {
+            $file
             continue
         }
-        $table = Read-Table $prior[$entry.id] $entry.kind
-        $patches = @($plan.patches | Where-Object { $_.file -ceq $entry.id })
-        $candidateBytes = Update-Table $table $patches
+        $table = $check.table
+        $patch = $patches[$entry.id]
+        $candidateBytes = Update-Table $table $patch
         $name = $entry.id + '.' + $entry.kind
         $outputs[$name] = $candidateBytes
         $baseTable = Read-Table $baseline[$entry.id] $entry.kind
         $priorTable = Read-Table $prior[$entry.id] $entry.kind
         $baseDiff = @(Compare-Tables $baseTable $table)
         $priorDiff = @(Compare-Tables $priorTable $table)
-        $status = 'unchanged'
-        if ($baseDiff.Count) { $status = 'changed' }
-        @{
-            id = $entry.id; status = $status; name = $name; patches = $patches.Count
+        if ($file.found) {
+            $file.status = 'unchanged'
+            if ($baseDiff.Count) { $file.status = 'changed' }
+        }
+        $file.Remove('counts')
+        $file.Remove('row')
+        $file.candidate_created = $true
+        $file += @{
+            name = $name; patches = [int]($null -ne $patch)
             source_sha256 = $sources[$entry.id].hash; base_sha256 = $baseline[$entry.id].hash
             previous_sha256 = $prior[$entry.id].hash; candidate_sha256 = (Get-Hash $candidateBytes)
             changes_from_base = $baseDiff; changes_from_previous = $priorDiff
             base_counts = (Measure-Table $baseTable); previous_counts = (Measure-Table $priorTable)
             candidate_counts = (Measure-Table $table)
         }
+        $file
     }
     $id = [Guid]::NewGuid().ToString('N')
     $precedingId = $baselineId
     if ($pending) { $precedingId = $state.record.id }
-    $targets = foreach ($recipient in $plan.targets) {
-        @{ role = $recipient.role; kind = $recipient.kind; reason = $noticeReasons[$recipient.reason] }
+    $targets = @()
+    $routingStatus = 'needs_confirmation'
+    if (Test-RoutingTargets $plan $routingBasis) {
+        $routingStatus = 'verified'
+        $targets = @(foreach ($recipient in $plan.targets) {
+            @{ role = $recipient.role; kind = $recipient.kind; reason = $noticeReasons[$recipient.reason] }
+        })
     }
     $review = [ordered]@{
-        schema = 'staff-roster-change/1'; case = $Case; candidate = $id; base_candidate = $baselineId
+        schema = 'staff-roster-change/2'; scope = $scope.scope; target_id = $targetId
+        case = $Case; candidate = $id; base_candidate = $baselineId
         previous_candidate = $precedingId; policy_sha256 = $scopeFile.hash; change = $plan.change
         created_utc = [DateTime]::UtcNow.ToString('o'); files = @($files)
         routing = @{
-            source = $scope.routing_source; sha256 = $routingHash; targets = @($targets)
+            source = $scope.routing_source; sha256 = $routingHash; targets = $targets; state = $routingStatus
             delivery = 'not_sent'; approval = 'separate'
         }
     }
     $reviewBytes = ConvertTo-JsonBytes $review
     if ($reviewBytes.Length -gt 1MB) { Stop-Change 'review_too_large' }
     $record = @{ id = $id; sha256 = (Get-Hash $reviewBytes) }
+    $null = Get-RoutingPath $scope.routing_source
     $caseFolder = Get-Folder (Get-Folder $resultRoot '후보' $true) $Case $true
     $stage = Get-Folder $caseFolder ('.building-' + $id) $true
     foreach ($name in $outputs.Keys) { Write-NewBytes (Join-Path $stage $name) $outputs[$name] }
@@ -512,9 +748,10 @@ try {
     exit 0
 }
 catch {
-    $code = 'io_or_permission_error'
-    if ($_.Exception.Message -cmatch '\Aroster_change:([a-z0-9_]+)\z') { $code = $Matches[1] }
-    @{ state = 'blocked'; code = $code; delivery = 'not_sent' } | ConvertTo-Json
+    $result = @{ state = 'blocked'; code = (Get-ChangeCode $_.Exception); delivery = 'not_sent' }
+    if ($Action -cin @('Propose','Revise')) { $result.candidate_created = $false }
+    if ($_.Exception.Data.Contains('files')) { $result.files = $_.Exception.Data['files'] }
+    $result | ConvertTo-Json -Depth 8
     exit 2
 }
 finally {
