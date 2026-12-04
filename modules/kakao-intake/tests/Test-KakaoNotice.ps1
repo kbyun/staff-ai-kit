@@ -105,11 +105,17 @@ function Publish-TestList {
 }
 
 # 시험 설정의 공지 시간은 '00:00-23:59' 입니다(제품 규칙상 끝 시각은 23:59 까지만 적을 수 있고, 시작보다 늦어야 함).
-# 그래서 23시 59분대에는 어떤 창도 지금 시각을 담지 못해 outside_hours 가 됩니다. 제품 코드의 시간 검사는 그대로 두고,
-# 시험이 그 1분을 피합니다: 23:59 보다 $Margin 초 이내로 가까우면 자정을 넘길 때까지(최대 $Margin + 61초) 기다립니다.
-function Wait-NoticeClock {
-    param([int]$Margin = 0, [DateTime]$Now = [DateTime]::Now, [switch]$Measure)
-    $edge = [TimeSpan]::FromMinutes(23 * 60 + 59) - [TimeSpan]::FromSeconds($Margin)
+# 실제 시각을 쓰면 23시 59분대에 outside_hours 가 되므로, 시험은 발송 시간 검사가 쓰는 시각을 환경 변수로 고정합니다.
+# 제품은 방 목록에 실제 발신 어댑터가 없을 때만 이 값을 공지 시간 검사에만 씁니다(common.ps1 Get-KakaoNoticeTestClock).
+$clockName = 'STAFF_KIT_TEST_NOTICE_CLOCK'
+$savedClock = [Environment]::GetEnvironmentVariable($clockName)
+function Set-NoticeClock([string]$Value) { [Environment]::SetEnvironmentVariable($clockName, $Value) }
+
+# 하루 상한(K8)은 「오늘」 발신 기록을 실제 날짜로 셉니다(날짜는 시험 시각으로 바꾸지 않음). 기록을 만든 뒤 자정을 넘지 않게,
+# 자정까지 $Margin 초 이내면 자정을 넘길 때까지 기다립니다. -Now·-Measure 로 계산만 볼 수 있습니다.
+function Wait-NoticeDate {
+    param([int]$Margin = 30, [DateTime]$Now = [DateTime]::Now, [switch]$Measure)
+    $edge = [TimeSpan]::FromDays(1) - [TimeSpan]::FromSeconds($Margin)
     $milliseconds = 0
     if ($Now.TimeOfDay -ge $edge) { $milliseconds = [int][Math]::Ceiling(($Now.Date.AddDays(1).AddSeconds(1) - $Now).TotalMilliseconds) }
     if ($Measure) { return $milliseconds }
@@ -119,7 +125,6 @@ function Wait-NoticeClock {
 function Invoke-TestNotice {
     param($Case, $List, [string]$Mode = 'Check', [string]$Reason = '', [string]$Result = 'ready',
         [int]$Code = 0, [string]$Hash, [string]$Relative, [string]$CheckId, [string]$PrivacyHash)
-    Wait-NoticeClock
     if (-not $Hash) { $Hash = Get-KakaoFileHash $List.Path }
     if (-not $Relative) { $Relative = $List.Relative }
     if ($Mode -ceq 'Send' -and -not $PSBoundParameters.ContainsKey('CheckId') -and $Result -cne 'rejected') {
@@ -167,6 +172,8 @@ function New-TestRecord {
 }
 
 try {
+    # 예전에 실패하던 23시 59분 직전 시각으로 고정합니다(공지 시간 00:00-23:59 안).
+    Set-NoticeClock '23:58:55'
     $script:group = 'K1/K2'
     $case = New-TestCase
     $list = New-TestList $case @(1, 2, 3)
@@ -268,7 +275,6 @@ try {
     $null = Invoke-TestNotice $case $list -Result not_ready -Reason org_notice_off -Code 1
     $case.Settings.notice_send_enabled = $true
     $case.Settings.notice_hours = '00:00-00:01'
-    if ([DateTime]::Now.Hour -eq 0 -and [DateTime]::Now.Minute -eq 0) { $case.Settings.notice_hours = '01:00-01:01' }
     Write-TestJson $case.Paths.Settings $case.Settings
     $null = Invoke-TestNotice $case $list -Result not_ready -Reason outside_hours -Code 1
     $case.Settings.notice_hours = '00:00-23:59'
@@ -348,9 +354,55 @@ try {
     $check = Invoke-TestNotice $case $list -Result not_ready -Code 1
     Assert-Notice $check.items[0].reason 'same_text_visible' '재발신이어도 화면에 같은 글이 있으면 정지'
 
+    $script:group = 'K4b 시험 시각'
+    # 계산만: 하루 상한 시험의 자정 기다림
+    Assert-Notice (Wait-NoticeDate 30 ([DateTime]'2026-01-01 23:59:29') -Measure) 0 '자정 31초 전은 기다리지 않음'
+    Assert-Notice (Wait-NoticeDate 30 ([DateTime]'2026-01-01 23:59:30') -Measure) 31000 '자정 30초 전은 자정 1초 뒤까지'
+    Assert-Notice (Wait-NoticeDate 30 ([DateTime]'2026-01-02 00:00:00') -Measure) 0 '자정은 기다리지 않음'
+    # 실제 시각이 들 수 없는 1분 창(지금 시와 3시간 떨어진 시)을 고릅니다. 고정 시각이 그 창 안이면 실제 시각과 관계없이 준비됨.
+    $farHour = ([DateTime]::Now.Hour + 3) % 24
+    $farWindow = '{0:00}:00-{0:00}:01' -f $farHour
+    $case = New-TestCase
+    $case.Settings.notice_hours = $farWindow
+    Write-TestJson $case.Paths.Settings $case.Settings
+    $list = New-TestList $case
+    Set-NoticeClock ('{0:00}:00:30' -f $farHour)
+    $null = Invoke-TestNotice $case $list
+    # 반대 시험: 고정 시각이 창 끝(끝 시각 포함)이나 창 앞이면 막힘
+    foreach ($outsideClock in @(('{0:00}:01:00' -f $farHour), ('{0:00}:59:59' -f (($farHour + 23) % 24)), ('{0:00}:01:30' -f $farHour))) {
+        Set-NoticeClock $outsideClock
+        $null = Invoke-TestNotice $case $list -Result not_ready -Reason outside_hours -Code 1
+    }
+    # 반대 시험: 시각 값이 HH:mm:ss 꼴이 아니면 무시하고 실제 시각(창 밖)을 씀
+    foreach ($badClock in @(('{0:00}:00' -f $farHour), ('{0:00}:00:30 ' -f $farHour), '24:00:30', ('{0:00}:00:30.5' -f $farHour))) {
+        Set-NoticeClock $badClock
+        $null = Invoke-TestNotice $case $list -Result not_ready -Reason outside_hours -Code 1
+    }
+    # 반대 시험: 방 목록에 실제 발신 어댑터(uia) 방이 하나라도 있으면 시험 시각을 쓰지 않음(목록에 없는 방이어도)
+    Set-NoticeClock ('{0:00}:00:30' -f $farHour)
+    $realRoom = [ordered]@{ name = '○○센터 합성 실제 방'; members = 24; adapter = 'uia'; notice = $false; intake = $false }
+    $case.Settings.rooms = @($case.Rooms) + @($realRoom)
+    Write-TestJson $case.Paths.Settings $case.Settings
+    $null = Invoke-TestNotice $case $list -Result not_ready -Reason outside_hours -Code 1
+    Assert-Notice (Read-KakaoNoticeSettings (Read-KakaoSettings $case.Paths)).TestClock $null '실제 발신 어댑터가 있으면 시험 시각 없음'
+    $case.Settings.rooms = @($case.Rooms)
+    Write-TestJson $case.Paths.Settings $case.Settings
+    $policy = Read-KakaoNoticeSettings (Read-KakaoSettings $case.Paths)
+    Assert-Notice ([string]$policy.TestClock) ('{0:00}:00:30' -f $farHour) '모의 방만이면 시험 시각 있음'
+    # 버튼 직전 재검사(모의가 아닌 어댑터)는 시험 시각이 있어도 실제 시각만 봄
+    Assert-Notice (Get-KakaoNoticeGlobalBlock $policy ([DateTimeOffset]::Now) $true) 'outside_hours' '실제 어댑터 버튼 직전은 실제 시각'
+    Assert-Notice (Get-KakaoNoticeGlobalBlock $policy ([DateTimeOffset]::Now)) $null '모의 경로는 시험 시각'
+    $permit = [pscustomobject]@{ adapter = 'uia' }
+    Assert-Notice (Get-KakaoNoticeGlobalBlock $policy ([DateTimeOffset]::Now) (-not [string]::Equals([string]$permit.adapter, 'fake', [StringComparison]::Ordinal))) 'outside_hours' '버튼 직전 판정식(uia)'
+    # 환경 변수가 없으면 실제 시각(창 밖)
+    Set-NoticeClock $null
+    Assert-Notice (Read-KakaoNoticeSettings (Read-KakaoSettings $case.Paths)).TestClock $null '환경 변수가 없으면 시험 시각 없음'
+    $null = Invoke-TestNotice $case $list -Result not_ready -Reason outside_hours -Code 1
+    Set-NoticeClock '23:58:55'
+
     $script:group = 'K8'
     # K8 은 「오늘」 발신 기록으로 하루 상한을 봅니다. 기록을 만든 뒤 자정을 넘지 않게 미리 기다립니다.
-    Wait-NoticeClock 30
+    Wait-NoticeDate 30
     $case = New-TestCase 5
     Initialize-KakaoSendHistory $case.Paths
     for ($n = 0; $n -lt 4; $n++) { Add-KakaoSendRecord $case.Paths (New-TestRecord $case 1) }
@@ -1164,5 +1216,6 @@ exit $LASTEXITCODE
     } finally { $process.Dispose() }
     Write-Output "통과. K1~K18과 결함 재발 방지 합성 시험 $script:checks 개 확인."
 } finally {
+    Set-NoticeClock $savedClock
     Remove-Item -LiteralPath $root -Recurse -Force
 }

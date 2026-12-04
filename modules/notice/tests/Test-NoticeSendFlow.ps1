@@ -16,20 +16,15 @@ function Assert-Flow {
 }
 
 # 시험 설정의 공지 시간은 '00:00-23:59' 입니다(제품 규칙상 끝 시각은 23:59 까지만 적을 수 있고, 시작보다 늦어야 함).
-# 그래서 23시 59분대에는 어떤 창도 지금 시각을 담지 못해 outside_hours 가 됩니다. 제품 코드의 시간 검사는 그대로 두고,
-# 시험이 그 1분을 피합니다: 23:59 보다 $Margin 초 이내로 가까우면 자정을 넘길 때까지(최대 $Margin + 61초) 기다립니다.
-function Wait-NoticeClock {
-    param([int]$Margin = 0, [DateTime]$Now = [DateTime]::Now, [switch]$Measure)
-    $edge = [TimeSpan]::FromMinutes(23 * 60 + 59) - [TimeSpan]::FromSeconds($Margin)
-    $milliseconds = 0
-    if ($Now.TimeOfDay -ge $edge) { $milliseconds = [int][Math]::Ceiling(($Now.Date.AddDays(1).AddSeconds(1) - $Now).TotalMilliseconds) }
-    if ($Measure) { return $milliseconds }
-    if ($milliseconds -gt 0) { Start-Sleep -Milliseconds $milliseconds }
-}
+# 실제 시각을 쓰면 23시 59분대에 outside_hours 가 되므로, 시험은 발송 시간 검사가 쓰는 시각을 환경 변수로 고정합니다.
+# 제품은 이 값을 방 목록에 실제 발신 어댑터가 없을 때만(이 시험은 모두 모의 fake 방) 공지 시간 검사에만 씁니다
+# (kakao-intake common.ps1 Get-KakaoNoticeTestClock). 만료·기록 시각은 실제 시각 그대로입니다.
+$clockName = 'STAFF_KIT_TEST_NOTICE_CLOCK'
+$savedClock = [Environment]::GetEnvironmentVariable($clockName)
+function Set-NoticeClock([string]$Value) { [Environment]::SetEnvironmentVariable($clockName, $Value) }
 
 function Invoke-Flow {
     param([string]$Script, [hashtable]$Parameters, [int]$ExpectedCode = 0)
-    if ($Script -ceq $sendScript) { Wait-NoticeClock }
     $json = @(& $Script -WorkDir $root @Parameters)
     $exitCode = $LASTEXITCODE
     Assert-Flow $json.Count 1 '명령 출력 JSON 1개'
@@ -40,7 +35,6 @@ function Invoke-Flow {
 
 function Invoke-IsolatedFlow {
     param([string]$Script, [hashtable]$Parameters, [int]$ExpectedCode)
-    if ($Script -ceq $sendScript) { Wait-NoticeClock }
     $job = Start-Job -ScriptBlock {
         param($Path, $WorkDir, $Arguments)
         $json = @(& $Path -WorkDir $WorkDir @Arguments)
@@ -91,6 +85,8 @@ function Assert-FlowNoSend {
 }
 
 try {
+    # 예전에 실패하던 23시 59분 직전 시각으로 고정합니다(공지 시간 00:00-23:59 안).
+    Set-NoticeClock '23:58:55'
     $text = "○○캠프 알림 😀`n`n`t 반갑습니다 ❤️ 👨‍👩‍👧 🇰🇷"
     Write-FlowFile '지식/받은자료/공지.txt' ("`r`n" + $text.Replace("`n", "`r`n") + "  `r`n")
     $source = Invoke-Flow $draftScript @{ Action = 'save-source'; From = '지식/받은자료/공지.txt'; Bundle = '연결_시험' }
@@ -626,11 +622,21 @@ try {
     Assert-Flow (Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 2).reason 'draft_basis_changed' '지난 회차 최초 확정이 같은 값이어도 목록 점검 거부'
     Assert-Flow @(Get-Content -LiteralPath (Join-Path $root '.상태/kakao-intake/sent.jsonl') -Encoding UTF8).Count 4 '지난 회차 검토와 거부 동안 발신 예약과 결과 행 추가 없음'
     $basisList = Invoke-Flow $draftScript $basisListArgs
+    # 반대 시험: 공지 시간 창(00:00-23:59) 끝 뒤나 끝 시각으로 고정하면 제품은 여전히 outside_hours 로 막고 예약하지 않습니다.
+    foreach ($late in @('23:59:30', '23:59:00')) {
+        Set-NoticeClock $late
+        $outside = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check) 1
+        Assert-Flow $outside.reason 'outside_hours' "공지 시간 끝 뒤 $late 는 막힘"
+        Assert-Flow (($outside.items.reason) -join ',') 'outside_hours' "공지 시간 끝 뒤 $late 항목 이유"
+    }
+    Assert-Flow @(Get-Content -LiteralPath (Join-Path $root '.상태/kakao-intake/sent.jsonl') -Encoding UTF8).Count 4 '공지 시간 밖 점검은 예약 행 없음'
+    Set-NoticeClock '23:58:59'
     $basisReady = Invoke-Flow $sendScript (Get-FlowCommand $basisList Check)
     Assert-Flow $basisReady.result 'ready' '새로 검토한 지난 회차 기준으로 모의 점검 정상'
     $basisSent = Invoke-Flow $sendScript (Get-FlowCommand $basisList Send $basisReady.check_id)
     Assert-Flow $basisSent.items[0].status 'simulated' '새 기준의 모의 발송 정상'
     Write-Output "공지 두 모듈 연결 시험 ${checks}개 확인 통과"
 } finally {
+    Set-NoticeClock $savedClock
     if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) }
 }

@@ -1246,8 +1246,80 @@ try {
         return , ([long[]]@(0, 0))
     }
     function Add-Vec([long[]]$A, [long[]]$B) { $r = New-Object long[] $A.Count; for ($i = 0; $i -lt $A.Count; $i++) { $r[$i] = $A[$i] + $B[$i] }; return , $r }
+    function Test-LinvRows([string]$Label, $Model, $Rows, $Courses, $CurInfo, $PerConfig) {
+        $courses = $Courses; $perConfig = $PerConfig
+        foreach ($row in $Rows) {
+            $parts = ([string]$row.signature).Split('|')
+            $c = [int]$row.course_index
+            $isKey = (@('4', '5') -ccontains $parts[0] -and $parts.Count -ge 3 -and @('unknown', 'none', 'spare') -cnotcontains $parts[1])
+            $isShare = (@('2', '3') -ccontains $parts[0] -and $parts.Count -ge 2 -and @('unknown', 'course', 'share') -cnotcontains $parts[1])
+            if (-not ($isKey -or $isShare) -or -not $CurInfo.ContainsKey($c)) { continue }
+            $St0 = $CurInfo[$c].St; $prog = $CurInfo[$c].program
+            $problem = ''
+            if ($isKey) {
+                $kg = [int]$Model.KeyIds[$parts[2]]
+                $cur = Get-KeyPair $St0 $prog $kg
+                $curAll = [long[]]@(0, 0); foreach ($cc in $courses) { $one = Get-KeyPair $CurInfo[$cc].St $CurInfo[$cc].program $kg; $curAll = [long[]]@(($curAll[0] + $one[0]), ($curAll[1] + $one[1])) }
+                if ($row.kind -ceq 'unavoidable' -and $row.basis -ceq 'bound') {
+                    foreach ($entry in $perConfig) { foreach ($r in $entry[$c].records) { $pair = Get-KeyPair $entry[$c].St $r $kg; if (Get-PairLess $pair[0] $pair[1] $cur[0] $cur[1]) { $problem = '「피할 수 없음(하한)」인데 조장 배치까지 바꾸면 그 묶음을 더 줄이는 배정이 있음' } } }
+                }
+                elseif ($row.kind -ceq 'unavoidable' -and $row.basis -ceq 'bound_all') {
+                    foreach ($entry in $perConfig) {
+                        $sum = [long[]]@(0, 0)
+                        foreach ($cc in $courses) {
+                            $low = $null
+                            foreach ($r in $entry[$cc].records) { $pair = Get-KeyPair $entry[$cc].St $r $kg; if ($null -eq $low -or (Get-PairLess $pair[0] $pair[1] $low[0] $low[1])) { $low = $pair } }
+                            $sum = [long[]]@(($sum[0] + $low[0]), ($sum[1] + $low[1]))
+                        }
+                        if (Get-PairLess $sum[0] $sum[1] $curAll[0] $curAll[1]) { $problem = '「피할 수 없음(과정들을 합친 하한)」인데 조장 배치까지 바꾸면 합이 더 작은 배정이 있음' }
+                    }
+                }
+                elseif ($row.kind -ceq 'unavoidable' -and $row.basis -ceq 'exhaustive') {
+                    foreach ($entry in $perConfig) {
+                        foreach ($r in $entry[$c].records) {
+                            $pair = Get-KeyPair $entry[$c].St $r $kg
+                            if (-not (Get-PairLess $pair[0] $pair[1] $cur[0] $cur[1])) { continue }
+                            $worse = $false
+                            for ($j = 0; $j -lt $St0.keyGlobal.Count; $j++) {
+                                $other = [int]$St0.keyGlobal[$j]; if ($other -eq $kg) { continue }
+                                $mine = Get-KeyPair $St0 $prog $other; $theirs = Get-KeyPair $entry[$c].St $r $other
+                                if (Get-PairLess $mine[0] $mine[1] $theirs[0] $theirs[1]) { $worse = $true; break }
+                            }
+                            if (-not $worse) { $problem = '「피할 수 없음(모두 따져 봄)」인데 조장 배치까지 바꾸면 다른 묶음을 나쁘게 하지 않고 줄이는 배정이 있음' }
+                        }
+                    }
+                }
+                elseif ($row.kind -ceq 'unavoidable') { $problem = "기준 4·5 「피할 수 없음」의 근거가 없음($($row.basis))" }
+            }
+            else {
+                $g = $CurInfo[$c].local[[int]$parts[$parts.Count - 1]]
+                $isGender = $parts[0] -ceq '3'
+                if ($row.kind -ceq 'unavoidable') {
+                    if ($row.basis -cne 'exhaustive') { $problem = "남녀·연령 「피할 수 없음」의 근거가 없음($($row.basis))" }
+                    foreach ($entry in $perConfig) {
+                        foreach ($r in $entry[$c].records) {
+                            $rs = $r.gS[$g]; if (-not $isGender) { $rs = $r.aS[$g] }
+                            if ($rs -eq 1) { continue }
+                            $upto = 1; if (-not $isGender) { $upto = 3 }
+                            if (Get-LexLess $prog.vec $r.vec $upto) { continue }
+                            $newOut = $false
+                            for ($h = 0; $h -lt $St0.G; $h++) {
+                                if ($h -eq $g) { continue }
+                                if ($isGender -and $r.gS[$h] -eq 1 -and $prog.gS[$h] -ne 1) { $newOut = $true }
+                                if (-not $isGender -and $r.aS[$h] -eq 1 -and $prog.aS[$h] -ne 1) { $newOut = $true }
+                            }
+                            if (-not $newOut) { $problem = '「피할 수 없음(모두 따져 봄)」인데 조장 배치까지 바꾸면 이 조를 비율에 맞추는 배정이 있음' }
+                        }
+                    }
+                }
+            }
+            Assert-True (-not $problem) ("조장 불변식 ${Label}: {0} — {1} {2} 기준 {3}: {4} [{5}]" -f $problem, $row.group, $row.kind, $row.criterion, $row.what, $row.why)
+        }
+    }
+    $script:xrng = [long]1
+    function Get-XRand([int]$Max) { $script:xrng = ($script:xrng * 1103515245L + 12345L) % 2147483648L; return [int][Math]::Floor(($script:xrng / 65536) % $Max) }
     $script:linvWork = $null
-    function Invoke-LeaderInvariantCase([string]$Label, $People, $LeaderRows, [string]$GroupsSpec) {
+    function Invoke-LeaderInvariantCase([string]$Label, $People, $LeaderRows, [string]$GroupsSpec, [int]$EditSeed = -1) {
         if (-not $script:linvWork) { $script:linvWork = New-Work 'linv' }
         $round = 'linv-' + $Label
         $roster = Join-Path $inputs ('조장불변식_' + $Label + '.csv')
@@ -1308,76 +1380,45 @@ try {
             foreach ($c in $courses) { $t = Add-Vec $t $entry[$c].min }
             if ($null -eq $bestTotal -or (Get-LexLess $t $bestTotal 5)) { $bestTotal = $t }
         }
-        $counts = @{ rows = 0; unavoidable = 0; unconfirmed = 0; optimal = [int](-not (Get-LexLess $bestTotal $programTotal 5)) }
+        $counts = @{ rows = 0; unavoidable = 0; unconfirmed = 0; edited = 0; edited_unavoidable = 0; optimal = [int](-not (Get-LexLess $bestTotal $programTotal 5)) }
+        $curInfo = @{}
+        foreach ($c in $courses) { $curInfo[$c] = @{ St = $info[$c].St; program = $info[$c].program; local = $info[$c].local } }
         foreach ($row in $check.rows) {
             $counts.rows++
             if ($row.kind -ceq 'unavoidable') { $counts.unavoidable++ }
             if ($row.kind -ceq 'unconfirmed') { $counts.unconfirmed++ }
-            $parts = ([string]$row.signature).Split('|')
-            $c = [int]$row.course_index
-            $isKey = (@('4', '5') -ccontains $parts[0] -and $parts.Count -ge 3 -and @('unknown', 'none', 'spare') -cnotcontains $parts[1])
-            $isShare = (@('2', '3') -ccontains $parts[0] -and $parts.Count -ge 2 -and @('unknown', 'course', 'share') -cnotcontains $parts[1])
-            if (-not ($isKey -or $isShare) -or -not $info.ContainsKey($c)) { continue }
-            $St0 = $info[$c].St; $prog = $info[$c].program
-            $problem = ''
-            if ($isKey) {
-                $kg = [int]$model.KeyIds[$parts[2]]
-                $cur = Get-KeyPair $St0 $prog $kg
-                $curAll = [long[]]@(0, 0); foreach ($cc in $courses) { $one = Get-KeyPair $info[$cc].St $info[$cc].program $kg; $curAll = [long[]]@(($curAll[0] + $one[0]), ($curAll[1] + $one[1])) }
-                if ($row.kind -ceq 'unavoidable' -and $row.basis -ceq 'bound') {
-                    foreach ($entry in $perConfig) { foreach ($r in $entry[$c].records) { $pair = Get-KeyPair $entry[$c].St $r $kg; if (Get-PairLess $pair[0] $pair[1] $cur[0] $cur[1]) { $problem = '「피할 수 없음(하한)」인데 조장 배치까지 바꾸면 그 묶음을 더 줄이는 배정이 있음' } } }
-                }
-                elseif ($row.kind -ceq 'unavoidable' -and $row.basis -ceq 'bound_all') {
-                    foreach ($entry in $perConfig) {
-                        $sum = [long[]]@(0, 0)
-                        foreach ($cc in $courses) {
-                            $low = $null
-                            foreach ($r in $entry[$cc].records) { $pair = Get-KeyPair $entry[$cc].St $r $kg; if ($null -eq $low -or (Get-PairLess $pair[0] $pair[1] $low[0] $low[1])) { $low = $pair } }
-                            $sum = [long[]]@(($sum[0] + $low[0]), ($sum[1] + $low[1]))
-                        }
-                        if (Get-PairLess $sum[0] $sum[1] $curAll[0] $curAll[1]) { $problem = '「피할 수 없음(과정들을 합친 하한)」인데 조장 배치까지 바꾸면 합이 더 작은 배정이 있음' }
+        }
+        Test-LinvRows $Label $model $check.rows $courses $curInfo $perConfig
+        # 검수 r5 권장 3: 직원 수정 뒤 버전의 「피할 수 없음」 줄 전체도 같은 열거와 맞춥니다. 무작위 조장 수정(아무 조장을 지금과 다른
+        # 아무 조로, 조장 목록 밖 자리 포함)과 같은 과정 참가자 맞바꾸기를 두 번 누적합니다(과정 인원은 그대로라 열거를 다시 씀).
+        if ($EditSeed -ge 0) {
+            $script:xrng = [long]$EditSeed
+            for ($editRound = 1; $editRound -le 2; $editRound++) {
+                $l = Get-XRand $model.Leaders.Count
+                $targets = @($model.Groups | Where-Object { $_.No -ne $model.LeaderGroup[$l] } | ForEach-Object { [int]$_.No })
+                if ($targets.Count -gt 0) { $null = Invoke-EditChange $model @{ op = 'leader'; group = $targets[(Get-XRand $targets.Count)]; name = $model.Leaders[$l].Display; row = $model.Leaders[$l].Row } ('v00{0} 수정 1' -f ($editRound + 1)) }
+                $pairs = @()
+                for ($p = 0; $p -lt $model.People.Count; $p++) {
+                    for ($q = $p + 1; $q -lt $model.People.Count; $q++) {
+                        if ($model.People[$p].Course -eq $model.People[$q].Course -and $model.Assign[$p] -ne $model.Assign[$q]) { $pairs += , @($p, $q) }
                     }
                 }
-                elseif ($row.kind -ceq 'unavoidable' -and $row.basis -ceq 'exhaustive') {
-                    foreach ($entry in $perConfig) {
-                        foreach ($r in $entry[$c].records) {
-                            $pair = Get-KeyPair $entry[$c].St $r $kg
-                            if (-not (Get-PairLess $pair[0] $pair[1] $cur[0] $cur[1])) { continue }
-                            $worse = $false
-                            for ($j = 0; $j -lt $St0.keyGlobal.Count; $j++) {
-                                $other = [int]$St0.keyGlobal[$j]; if ($other -eq $kg) { continue }
-                                $mine = Get-KeyPair $St0 $prog $other; $theirs = Get-KeyPair $entry[$c].St $r $other
-                                if (Get-PairLess $mine[0] $mine[1] $theirs[0] $theirs[1]) { $worse = $true; break }
-                            }
-                            if (-not $worse) { $problem = '「피할 수 없음(모두 따져 봄)」인데 조장 배치까지 바꾸면 다른 묶음을 나쁘게 하지 않고 줄이는 배정이 있음' }
-                        }
-                    }
+                if ($pairs.Count -gt 0) {
+                    $pick = $pairs[(Get-XRand $pairs.Count)]
+                    $null = Invoke-EditChange $model @{ op = 'swap'; a = @{ group = $model.Assign[$pick[0]]; name = $model.People[$pick[0]].Display; row = $model.People[$pick[0]].Row }; b = @{ group = $model.Assign[$pick[1]]; name = $model.People[$pick[1]].Display; row = $model.People[$pick[1]].Row } } ('v00{0} 수정 2' -f ($editRound + 1))
                 }
-                elseif ($row.kind -ceq 'unavoidable') { $problem = "기준 4·5 「피할 수 없음」의 근거가 없음($($row.basis))" }
+                $editedCheck = Test-GroupCriteria $model
+                $curEdit = @{}
+                foreach ($c in $courses) {
+                    $members = @(); $placed = @()
+                    for ($p = 0; $p -lt $model.People.Count; $p++) { if ($info[$c].local.ContainsKey($model.Assign[$p])) { $members += $p; $placed += $info[$c].local[$model.Assign[$p]] } }
+                    $St = New-CourseState $model $c ([int[]]$members) ([int[]]$placed)
+                    $curEdit[$c] = @{ St = $St; program = (Get-FastRecord $St); local = $info[$c].local }
+                }
+                $counts.edited++
+                $counts.edited_unavoidable += @($editedCheck.rows | Where-Object { $_.kind -ceq 'unavoidable' }).Count
+                Test-LinvRows ('{0} 수정 v00{1}' -f $Label, ($editRound + 1)) $model $editedCheck.rows $courses $curEdit $perConfig
             }
-            else {
-                $g = $info[$c].local[[int]$parts[$parts.Count - 1]]
-                $isGender = $parts[0] -ceq '3'
-                if ($row.kind -ceq 'unavoidable') {
-                    if ($row.basis -cne 'exhaustive') { $problem = "남녀·연령 「피할 수 없음」의 근거가 없음($($row.basis))" }
-                    foreach ($entry in $perConfig) {
-                        foreach ($r in $entry[$c].records) {
-                            $rs = $r.gS[$g]; if (-not $isGender) { $rs = $r.aS[$g] }
-                            if ($rs -eq 1) { continue }
-                            $upto = 1; if (-not $isGender) { $upto = 3 }
-                            if (Get-LexLess $prog.vec $r.vec $upto) { continue }
-                            $newOut = $false
-                            for ($h = 0; $h -lt $St0.G; $h++) {
-                                if ($h -eq $g) { continue }
-                                if ($isGender -and $r.gS[$h] -eq 1 -and $prog.gS[$h] -ne 1) { $newOut = $true }
-                                if (-not $isGender -and $r.aS[$h] -eq 1 -and $prog.aS[$h] -ne 1) { $newOut = $true }
-                            }
-                            if (-not $newOut) { $problem = '「피할 수 없음(모두 따져 봄)」인데 조장 배치까지 바꾸면 이 조를 비율에 맞추는 배정이 있음' }
-                        }
-                    }
-                }
-            }
-            Assert-True (-not $problem) ("조장 불변식 ${Label}: {0} — {1} {2} 기준 {3}: {4} [{5}]" -f $problem, $row.group, $row.kind, $row.criterion, $row.what, $row.why)
         }
         return $counts
     }
@@ -1386,7 +1427,7 @@ try {
     }
     function New-LinvLeader([int]$Index, [string]$Center, [string]$Course = '') { return [ordered]@{ '이름' = (Get-FakeName $Index); '센터' = $Center; '과정' = $Course } }
     $linvWatch = [Diagnostics.Stopwatch]::StartNew()
-    $linvTotals = @{ cases = 0; rows = 0; unavoidable = 0; unconfirmed = 0; optimal = 0 }
+    $linvTotals = @{ cases = 0; rows = 0; unavoidable = 0; unconfirmed = 0; optimal = 0; edited = 0; edited_unavoidable = 0 }
     $linvCases = New-Object System.Collections.Generic.List[object]
     # 검수 r3 재현 1: 두 과정 한 조씩, 과정 칸 없는 조장 둘(바꾸면 어긋남 0)
     $linvCases.Add(@('R1', @((New-LinvPerson 4100 '남' 1950 '과정생' '가람센터'), (New-LinvPerson 4101 '여' 1990 '과정생' '누리센터'), (New-LinvPerson 4102 '남' 1950 '희망반' '별빛센터'), (New-LinvPerson 4103 '여' 1990 '희망반' '솔빛센터')),
@@ -1445,17 +1486,22 @@ try {
         }
         $linvCases.Add(@(('LS{0:D2}' -f $case), $people, $leaderRowsL, '과정생=2,희망반=2'))
     }
+    $linvIndex = 0
     foreach ($item in $linvCases) {
-        $result = Invoke-LeaderInvariantCase $item[0] $item[1] $item[2] $item[3]
+        # 둘에 하나는 직원 수정 두 번 뒤의 「피할 수 없음」 줄도 열거와 맞춥니다(검수 r5 권장 3).
+        $editSeed = -1
+        if ($linvIndex % 2 -eq 0) { $editSeed = 7000 + $linvIndex }
+        $linvIndex++
+        $result = Invoke-LeaderInvariantCase $item[0] $item[1] $item[2] $item[3] $editSeed
         $linvTotals.cases++
-        foreach ($name in @('rows', 'unavoidable', 'unconfirmed', 'optimal')) { $linvTotals[$name] += $result[$name] }
+        foreach ($name in @('rows', 'unavoidable', 'unconfirmed', 'optimal', 'edited', 'edited_unavoidable')) { $linvTotals[$name] += $result[$name] }
         if (@('R1', 'R2', 'R3', 'AB', 'M4') -ccontains $item[0]) {
             Assert-True ($result.optimal -eq 1) ("조장 불변식 {0}: 프로그램이 조장 배치까지 따진 전체 최소가 아님" -f $item[0])
             Assert-True ($result.unconfirmed -eq 0) ("조장 불변식 {0}: 「더 고르게 하지 못함(추정)」이 남음" -f $item[0])
         }
     }
     $linvWatch.Stop()
-    $script:timings['불변식 조장 배치 열거'] = ('{0}개(재현 R1~R3·AB·M4, 조장이 조보다 적은 무작위 포함), {1}초, 줄 {2}(피할 수 없음 {3}·추정 {4}), 프로그램 = 조장 배치까지 따진 전체 최소 {5}개' -f $linvTotals.cases, [Math]::Round($linvWatch.Elapsed.TotalSeconds, 1), $linvTotals.rows, $linvTotals.unavoidable, $linvTotals.unconfirmed, $linvTotals.optimal)
+    $script:timings['불변식 조장 배치 열거'] = ('{0}개(재현 R1~R3·AB·M4, 조장이 조보다 적은 무작위 포함), {1}초, 줄 {2}(피할 수 없음 {3}·추정 {4}), 프로그램 = 조장 배치까지 따진 전체 최소 {5}개, 직원 수정 뒤 버전 {6}개의 피할 수 없음 줄 {7}개도 열거와 맞음' -f $linvTotals.cases, [Math]::Round($linvWatch.Elapsed.TotalSeconds, 1), $linvTotals.rows, $linvTotals.unavoidable, $linvTotals.unconfirmed, $linvTotals.optimal, $linvTotals.edited, $linvTotals.edited_unavoidable)
     $invWatch.Stop()
     $script:timings['불변식 전체 초'] = [Math]::Round($invWatch.Elapsed.TotalSeconds, 1)
     Pass ('14 전수 불변식(A~G, 검수 r2 재현 H 삼각형·I 인원 한도·J/K N-M1·L 남녀 비율 몫, 무작위 {0}개, 조장 배치까지 열거한 {1}개: 검수 r3 재현 R1~R3·과정 칸 없는 조장·남는 조장): 최소 계산 = 전수 최소, 전수 탐색 초안 = 전수 최소, 「피할 수 없음」은 하한이거나 문구대로, 「프로그램이 못 찾음」은 전체 목표가 더 나은 배정이 있을 때만' -f $randomTotals.cases, $linvTotals.cases)
@@ -1746,6 +1792,204 @@ try {
     $watch17.Stop()
     $script:timings['직원 수정 뒤 분류 무작위'] = ('{0}개, 조장 수정 {1}(다른 과정·남는 조장에서 {2})·참가자 수정 {3}, 새로 생긴 줄 {4}(분류 전 검사로는 피할 수 없음·못 찾음 {5}), 거짓 0, {6}초' -f $editStats.cases, $editStats.leader, $editStats.cross, $editStats.participant, $editStats.created, $editStats.raw_false, [Math]::Round($watch17.Elapsed.TotalSeconds, 1))
     Pass ('17 직원 조장 수정 뒤 분류(검수 r4 재현 A·B, 검사가 옮긴 조장을 고정으로 세지 않음), 조장이 비는 조(M4-1 재현·빈 조로 옮기기), 조·과정 칸 모순(L4-a), 무작위 {0}개 조장·참가자 수정의 새 줄이 모두 직원 수정 때문' -f $editStats.cases)
+
+    # ---------- 18. 직원이 고쳤다가 초안 배치로 되돌린 과정의 분류(검수 r5 권장 1) ----------
+    #   주 사례: 초안 → 조장 맞바꾸기(v002) → 같은 조장을 처음 조로 되돌림(v003). v003 의 줄은 초안의 줄·분류와 모두 같아야 함.
+    #   반대 (가) 처음 조가 아닌 다른 조로 옮김, (나) 조장은 되돌렸지만 같은 요청에서 참가자도 바꿈 → 앞 버전에 없던 줄은 「직원 수정 때문」.
+    #   반대 (다) 초안의 「피할 수 없음」이 이 버전 검사에서 다시 증명되지 않으면 잇지 않음(단위 시험).
+    $w18 = New-Work 'revert-draft'
+    $rvPeople = @()
+    $rvCenters = @('가람센터', '가람센터', '가람센터', '누리센터', '누리센터', '별빛센터', '별빛센터', '다솜센터', '다솜센터')
+    for ($i = 0; $i -lt $rvCenters.Count; $i++) { $rvPeople += (New-LinvPerson (7400 + $i) @('남', '여')[$i % 2] (1950 + 4 * $i) '과정생' $rvCenters[$i]) }
+    for ($i = 0; $i -lt 4; $i++) { $rvPeople += (New-LinvPerson (7420 + $i) @('여', '남')[$i % 2] (1960 + 5 * $i) '희망반' @('솔빛센터', '솔빛센터', '하늘센터', '가람센터')[$i]) }
+    $rvRoster = Join-Path $inputs 'r5되돌리기.csv'; Write-FakeCsv $rvRoster $rvPeople @('이름', '성별', '생년월일', '과정', '센터')
+    $rvLeaders = Join-Path $inputs 'r5되돌리기_조장.csv'
+    Write-FakeCsv $rvLeaders @((New-LinvLeader 7490 '가람센터' '과정생'), (New-LinvLeader 7491 '누리센터' '과정생'), (New-LinvLeader 7492 '별빛센터' '과정생'), (New-LinvLeader 7493 '솔빛센터' '희망반')) @('이름', '센터', '과정')
+    $rvGroups = '과정생=3,희망반=1'
+    # 도구 출력에는 확인 이름(signature)이 없어 버전 폴더의 기록을 읽습니다.
+    function Get-RvRows([string]$Round, [string]$VersionName) { return , (Get-Items (Read-Version $w18 $Round $VersionName '').review.violations) }
+    function Get-RvLines($Rows) {
+        $list = [string[]]@($Rows | Where-Object { $_.kind -cne 'missing_data' } | ForEach-Object { '{0}#{1}#{2}' -f $_.signature, $_.what, $_.kind })
+        [Array]::Sort($list, [StringComparer]::Ordinal)
+        return , $list
+    }
+    function Get-RvLeaderAt($Result, [int]$Group) {
+        foreach ($g in $Result.groups) { if ([int]$g.group -eq $Group) { return [string]$g.leader } }
+        return ''
+    }
+    # 과정생 조 가운데 조장과 같은 센터 줄(기준 5)이 있는 조(가)의 조장을 다른 과정생 조(나)로 옮김(그 조 조장과 맞바꿈). 남은 과정생 조는 (다).
+    function Invoke-RvRound([string]$Round) {
+        $d = Invoke-Tool $w18 'Draft' 0 @('-Round', $Round, '-Roster', $rvRoster, '-Leaders', $rvLeaders, '-Groups', $rvGroups, '-EventDate', '2027-03-06')
+        $draftRows = Get-RvRows $Round 'v001'
+        $hit = @($draftRows | Where-Object { [string]$_.criterion -eq '5' -and [int]$_.course_index -eq 0 -and [int]$_.group_no -gt 0 })
+        Assert-True ($hit.Count -ge 1) ('되돌리기 {0}: 초안 과정생 조에 조장과 같은 센터 줄이 있어야 함: {1}' -f $Round, (($d.violations | ForEach-Object { $_.group + ' ' + $_.what }) -join ' / '))
+        $ga = [int]$hit[0].group_no
+        $others = @(1, 2, 3 | Where-Object { $_ -ne $ga })
+        $leaderA = Get-RvLeaderAt $d $ga
+        Assert-True ($leaderA -and (Get-RvLeaderAt $d $others[0])) ('되돌리기 {0}: 초안 {1}·{2}조에 조장이 있어야 함' -f $Round, $ga, $others[0])
+        Write-Request $w18 $Round 'r1' ('{{"changes":[{{"op":"leader","group":{0},"name":"{1}"}}]}}' -f $others[0], $leaderA)
+        $v2 = Invoke-Tool $w18 'Revise' 0 @('-Round', $Round, '-Version', 'v001', '-Digest', $d.digest, '-Request', 'r1')
+        return @{ draft = $d; v2 = $v2; leader1 = $leaderA; ga = $ga; gb = $others[0]; gc = $others[1]; draftRows = $draftRows; v2Rows = (Get-RvRows $Round 'v002') }
+    }
+    # 주 사례
+    $rv = Invoke-RvRound 'rv-main'
+    $draftLines = Get-RvLines $rv.draftRows
+    $v2Sigs = @{}; foreach ($row in $rv.v2Rows) { $v2Sigs[('{0}#{1}' -f $row.signature, $row.what)] = $true }
+    $backInDraft = @($rv.draftRows | Where-Object { $_.kind -cne 'missing_data' -and -not $v2Sigs.ContainsKey(('{0}#{1}' -f $_.signature, $_.what)) })
+    Assert-True ($backInDraft.Count -ge 1) ('되돌리기: 조장을 옮긴 v002 에서 사라졌다가 되돌리면 다시 나올 초안 줄이 있어야 시험이 뜻이 있음: ' + (($rv.draft.violations | ForEach-Object { $_.group + ' ' + $_.what }) -join ' / '))
+    Write-Request $w18 'rv-main' 'r2' ('{{"changes":[{{"op":"leader","group":{0},"name":"{1}"}}]}}' -f $rv.ga, $rv.leader1)
+    $v3 = Invoke-Tool $w18 'Revise' 0 @('-Round', 'rv-main', '-Version', 'v002', '-Digest', $rv.v2.digest, '-Request', 'r2')
+    $v3Rows = Get-RvRows 'rv-main' 'v003'
+    $v3Lines = Get-RvLines $v3Rows
+    Assert-True (($v3Lines -join "`n") -ceq ($draftLines -join "`n")) ("되돌리기: v003 의 줄과 분류가 초안과 같아야 함`n초안: {0}`nv003: {1}" -f ($draftLines -join ' / '), ($v3Lines -join ' / '))
+    Assert-True (@($v3Rows | Where-Object { $_.kind -ceq 'staff_edit' }).Count -eq 0) '되돌리기: 초안 배치로 돌아온 과정에 「직원 수정 때문」이 남음'
+    # 반대 (가): (가)조 조장(지금 (나)조)을 처음 조가 아닌 (다)조로
+    $rvA = Invoke-RvRound 'rv-a'
+    Write-Request $w18 'rv-a' 'r2' ('{{"changes":[{{"op":"leader","group":{0},"name":"{1}"}}]}}' -f $rvA.gc, $rvA.leader1)
+    $v3a = Invoke-Tool $w18 'Revise' 0 @('-Round', 'rv-a', '-Version', 'v002', '-Digest', $rvA.v2.digest, '-Request', 'r2')
+    $newA = @(Get-NewRows (Get-RvRows 'rv-a' 'v003') $rvA.v2Rows | Where-Object { $_.kind -cne 'missing_data' })
+    Assert-True (@($newA | Where-Object { [int]$_.course_index -eq 0 }).Count -ge 1) ('되돌리기 반대 (가): 다른 조로 옮겨 새로 생긴 줄이 있어야 함: ' + (($v3a.violations | ForEach-Object { $_.group + ' ' + $_.what }) -join ' / '))
+    Assert-True (@($newA | Where-Object { $_.kind -cne 'staff_edit' }).Count -eq 0) ('되돌리기 반대 (가): 다른 조로 옮겨 새로 생긴 줄은 직원 수정 때문: ' + (($newA | ForEach-Object { $_.group + ' ' + $_.what + ' ' + $_.kind }) -join ' / '))
+    # 반대 (나): 조장은 되돌리고 같은 요청에서 (가)조와 (다)조 참가자를 하나씩 맞바꿈
+    $rvB = Invoke-RvRound 'rv-b'
+    $swapA = ''; $swapB = ''
+    foreach ($g in $rvB.v2.groups) {
+        if ([int]$g.group -eq $rvB.ga) { $swapA = ([string]@($g.members)[0] -replace '\(.*\)\z', '') }
+        if ([int]$g.group -eq $rvB.gc) { $swapB = ([string]@($g.members)[0] -replace '\(.*\)\z', '') }
+    }
+    Assert-True ($swapA -and $swapB) '되돌리기 반대 (나): 맞바꿀 참가자 이름이 있어야 함'
+    Write-Request $w18 'rv-b' 'r2' ('{{"changes":[{{"op":"leader","group":{0},"name":"{1}"}},{{"op":"swap","a":{{"group":{0},"name":"{2}"}},"b":{{"group":{3},"name":"{4}"}}}}]}}' -f $rvB.ga, $rvB.leader1, $swapA, $rvB.gc, $swapB)
+    $v3b = Invoke-Tool $w18 'Revise' 0 @('-Round', 'rv-b', '-Version', 'v002', '-Digest', $rvB.v2.digest, '-Request', 'r2')
+    $newB = @(Get-NewRows (Get-RvRows 'rv-b' 'v003') $rvB.v2Rows | Where-Object { $_.kind -cne 'missing_data' })
+    Assert-True ($newB.Count -ge 1) ('되돌리기 반대 (나): 앞 버전에 없던 줄이 있어야 함: ' + (($v3b.violations | ForEach-Object { $_.group + ' ' + $_.what }) -join ' / '))
+    Assert-True (@($newB | Where-Object { $_.kind -cne 'staff_edit' }).Count -eq 0) ('되돌리기 반대 (나): 참가자도 바뀐 과정의 새 줄은 직원 수정 때문: ' + (($newB | ForEach-Object { $_.group + ' ' + $_.what + ' ' + $_.kind }) -join ' / '))
+    # 반대 (다)와 잇는 규칙(단위): 초안 배치 그대로의 모형에 초안 분류를 바꿔 넣고 Set-EditClassification 을 부름
+    $um = (Get-Inputs $w18 'rv-unit' @{ roster = $rvRoster; leaders = $rvLeaders } '2027-03-06').model
+    Set-GroupLayout $um (Get-GroupDecision $um $rvGroups 0).groups
+    Invoke-Assignment $um
+    $uDraftCheck = Test-GroupCriteria $um
+    $uRecord = Get-AssignmentRecord $um
+    $uga = [int]@($uDraftCheck.rows | Where-Object { [string]$_.criterion -eq '5' -and [int]$_.course_index -eq 0 -and [int]$_.group_no -gt 0 })[0].group_no
+    $ugb = @(1, 2, 3 | Where-Object { $_ -ne $uga })[0]
+    $l1 = -1
+    for ($l = 0; $l -lt $um.Leaders.Count; $l++) { if ($um.LeaderGroup[$l] -eq $uga) { $l1 = $l } }
+    $uHistory = New-Object System.Collections.Generic.List[object]
+    $uHistory.Add((Invoke-EditChange $um @{ op = 'leader'; group = $ugb; name = $um.Leaders[$l1].Display; row = $um.Leaders[$l1].Row } 'v002 수정 1'))
+    $uV2Rows = Get-Items (Test-GroupCriteria $um).rows
+    $uHistory.Add((Invoke-EditChange $um @{ op = 'leader'; group = $uga; name = $um.Leaders[$l1].Display; row = $um.Leaders[$l1].Row } 'v003 수정 1'))
+    $uV2Sigs = @{}; foreach ($row in $uV2Rows) { $uV2Sigs[[string]$row.signature] = [string]$row.what }
+    $uTarget = @($uDraftCheck.rows | Where-Object { $_.kind -cne 'missing_data' -and [int]$_.course_index -eq 0 -and -not ($uV2Sigs.ContainsKey([string]$_.signature) -and $uV2Sigs[[string]$_.signature] -ceq $_.what) })
+    Assert-True ($uTarget.Count -ge 1) '되돌리기 단위: 초안에만 있는 과정생 줄이 있어야 함'
+    $sig = [string]$uTarget[0].signature
+    $unitCases = @(
+        # 초안 분류, 이 버전 검사 분류, 기대
+        @('unavoidable', 'unconfirmed', 'staff_edit'),   # (다) 다시 증명되지 않은 「피할 수 없음」은 잇지 않음
+        @('unavoidable', 'not_found', 'staff_edit'),
+        @('unavoidable', 'unavoidable', 'unavoidable'),
+        @('unconfirmed', 'unavoidable', 'unconfirmed'),
+        @('unconfirmed', 'not_found', 'not_found'),
+        @('not_found', 'unconfirmed', 'unconfirmed'),     # 「못 찾음」은 증거를 다시 찾을 때만
+        @('not_found', 'not_found', 'not_found'))
+    foreach ($case in $unitCases) {
+        $draftRows = @(); foreach ($row in $uDraftCheck.rows) { $copy = @{}; foreach ($k in @('signature', 'what', 'kind', 'course_index', 'criterion', 'group')) { $copy[$k] = $row.$k }; if ([string]$row.signature -ceq $sig) { $copy.kind = $case[0] }; $draftRows += $copy }
+        $draft = @{ version = 'v001'; review = @{ assignment = $uRecord; edit_history = @(); violations = $draftRows } }
+        $nowCheck = Test-GroupCriteria $um
+        $nowRow = @($nowCheck.rows | Where-Object { [string]$_.signature -ceq $sig })[0]
+        Set-ViolationKind $nowRow $case[1] ''
+        Set-EditClassification $um $nowCheck @{ review = @{ violations = $uV2Rows } } $uHistory.ToArray() 'v003' $draft
+        Assert-True ($nowRow.kind -ceq $case[2]) ('되돌리기 단위: 초안 {0}, 이 버전 검사 {1} → {2} 이어야 하는데 {3}' -f $case[0], $case[1], $case[2], $nowRow.kind)
+    }
+    # 초안 배치가 아니면(참가자 하나만 달라도) 잇지 않음
+    $p0 = 0; $p1 = -1; for ($p = 1; $p -lt $um.People.Count; $p++) { if ($um.People[$p].Course -eq $um.People[$p0].Course -and $um.Assign[$p] -ne $um.Assign[$p0]) { $p1 = $p; break } }
+    $savedAssign = [int[]]$um.Assign.Clone()
+    $um.Assign[$p0] = $savedAssign[$p1]; $um.Assign[$p1] = $savedAssign[$p0]
+    Assert-True ((Get-DraftSameCourses $um @{ review = @{ assignment = $uRecord; edit_history = @() } }).ContainsKey(0) -eq $false) '되돌리기 단위: 참가자가 바뀐 과정을 초안과 같다고 봄'
+    $um.Assign = $savedAssign
+    Assert-True ((Get-DraftSameCourses $um @{ review = @{ assignment = $uRecord; edit_history = @() } }).ContainsKey(0)) '되돌리기 단위: 초안 배치로 돌아온 과정을 못 알아봄'
+    Assert-True ((Get-DraftSameCourses $um @{ review = @{ assignment = $uRecord; edit_history = @(@{ label = 'v002 수정 1' }) } }).Count -eq 0) '되돌리기 단위: 수정 기록이 있는 버전을 초안으로 씀'
+    Pass '18 초안 배치로 되돌린 과정은 초안 분류를 이음(주 사례), 다른 조로 옮김·참가자도 바꿈은 직원 수정 때문, 다시 증명되지 않은 「피할 수 없음」은 잇지 않음'
+
+    # ---------- 19. 조장 세 명을 함께 돌려야 나아지는 배치(검수 r5 권장 2) ----------
+    #   과정생 1조, 희망반 1조. 과정생 칸 조장 P(가람, 과정생 참가자와 같은 센터)가 1조, 과정 칸 없는 조장 Q 가 희망반 조,
+    #   희망반 칸 조장 R 이 남는 조장. P 는 희망반에, R 은 과정생에 둘 수 없어 두 조장 맞바꾸기·옮기기로는 나아지지 않고,
+    #   P → 남는 조장, Q → 과정생 조, R → 희망반 조로 셋을 함께 돌려야 1조의 같은 센터 줄이 없어집니다.
+    $w19 = New-Work 'leader-cycle'
+    $c3People = @((New-LinvPerson 7300 '남' 1960 '과정생' '가람센터'), (New-LinvPerson 7301 '여' 1985 '과정생' '가람센터'), (New-LinvPerson 7302 '남' 1960 '희망반' '다솜센터'), (New-LinvPerson 7303 '여' 1985 '희망반' '다솜센터'))
+    $c3Roster = Join-Path $inputs 'r5돌리기.csv'; Write-FakeCsv $c3Roster $c3People @('이름', '성별', '생년월일', '과정', '센터')
+    $c3Leaders = Join-Path $inputs 'r5돌리기_조장.csv'
+    Write-FakeCsv $c3Leaders @((New-LinvLeader 7390 '가람센터' '과정생'), (New-LinvLeader 7391 '누리센터' ''), (New-LinvLeader 7392 '별빛센터' '희망반')) @('이름', '센터', '과정')
+    function New-CycleStuck([string]$Round) {
+        $m = (Get-Inputs $w19 $Round @{ roster = $c3Roster; leaders = $c3Leaders } '2027-03-06').model
+        Set-GroupLayout $m (Get-GroupDecision $m '과정생=1,희망반=1' 0).groups
+        $m.Assign = New-Object int[] $m.People.Count
+        $m.LeaderGroup = New-Object int[] $m.Leaders.Count
+        for ($l = 0; $l -lt $m.Leaders.Count; $l++) { if ($m.Leaders[$l].Course -eq 0) { $m.LeaderGroup[$l] = 1 } elseif ($m.Leaders[$l].Course -lt 0) { $m.LeaderGroup[$l] = 2 } }
+        for ($c = 0; $c -lt $m.Courses.Count; $c++) { Invoke-CourseAssignment $m $c }
+        return $m
+    }
+    # 지금 배치의 목표 합과, 모든 조장 배치 × 모든 참가자 배정 중 가장 작은 목표 합
+    function Get-CycleTotals($Model) {
+        $courses = @(); foreach ($group in $Model.Groups) { if ($courses -notcontains [int]$group.Course) { $courses += [int]$group.Course } }
+        $now = New-Object long[] 6
+        $parts = @{}
+        foreach ($c in $courses) {
+            $local = @{}; $at = 0
+            foreach ($group in $Model.Groups) { if ($group.Course -eq $c) { $local[[int]$group.No] = $at; $at++ } }
+            $members = @(); $placed = @()
+            for ($p = 0; $p -lt $Model.People.Count; $p++) { if ($local.ContainsKey($Model.Assign[$p])) { $members += $p; $placed += $local[$Model.Assign[$p]] } }
+            $parts[$c] = @{ members = [int[]]$members; placed = [int[]]$placed; assignments = (Get-BalancedAssignments $members.Count $at) }
+            $now = Add-Vec $now (Get-FastRecord (New-CourseState $Model $c $parts[$c].members $parts[$c].placed)).vec
+        }
+        $saved = [int[]]$Model.LeaderGroup.Clone()
+        $best = $null
+        foreach ($config in (Get-LeaderConfigs $Model)) {
+            $Model.LeaderGroup = [int[]]$config.Clone()
+            $t = New-Object long[] 6
+            foreach ($c in $courses) {
+                $St = New-CourseState $Model $c $parts[$c].members $parts[$c].placed
+                $low = $null
+                foreach ($r in (Get-AllRecords $St $parts[$c].assignments)) { if ($null -eq $low -or (Get-LexLess $r.vec $low 5)) { $low = $r.vec } }
+                $t = Add-Vec $t $low
+            }
+            if ($null -eq $best -or (Get-LexLess $t $best 5)) { $best = $t }
+        }
+        $Model.LeaderGroup = $saved
+        return @{ now = $now; best = $best }
+    }
+    $cm = New-CycleStuck 'cycle'
+    $stuck = Get-CycleTotals $cm
+    Assert-True (Get-LexLess $stuck.best $stuck.now 5) ('조장 돌리기: 시작 배치가 최적이 아니어야 함: {0} / {1}' -f ($stuck.now -join ','), ($stuck.best -join ','))
+    $pairCount = 0
+    foreach ($move in (Get-LeaderMoves $cm -1)) {
+        $pairCount++
+        $tried = Invoke-LeaderMove $cm $move $false
+        Assert-True (-not $tried.better) ('조장 돌리기: 두 조장 {0} 로 나아지면 이 시험의 뜻이 없음' -f $move.kind)
+    }
+    Assert-True ($pairCount -ge 1) '조장 돌리기: 따져 볼 두 조장 맞바꾸기가 하나 이상 있어야 함'
+    Invoke-LeaderRefinement $cm
+    $refined = Get-CycleTotals $cm
+    Assert-True ($cm.LeaderCycleEvals -ge 1 -and -not $cm.LeaderCapped) ('조장 돌리기: 세 조장 돌리기를 따져 보고 상한에 걸리지 않아야 함: {0}, {1}' -f $cm.LeaderCycleEvals, $cm.LeaderCapped)
+    Assert-True (-not (Get-LexLess $refined.best $refined.now 5)) ('조장 돌리기: 다듬은 뒤 목표가 열거 최적과 같아야 함: {0} / {1}' -f ($refined.now -join ','), ($refined.best -join ','))
+    Assert-True (@((Test-GroupCriteria $cm).rows | Where-Object { $_.kind -ceq 'not_found' -or $_.kind -ceq 'unconfirmed' }).Count -eq 0) '조장 돌리기: 최적 배치에 「못 찾음」·「추정」이 남음'
+    # 프로그램 초안도 열거 최적
+    $cp = (Get-Inputs $w19 'cycle-draft' @{ roster = $c3Roster; leaders = $c3Leaders } '2027-03-06').model
+    Set-GroupLayout $cp (Get-GroupDecision $cp '과정생=1,희망반=1' 0).groups
+    Invoke-Assignment $cp
+    $drafted = Get-CycleTotals $cp
+    Assert-True (-not (Get-LexLess $drafted.best $drafted.now 5)) ('조장 돌리기: 프로그램 초안이 열거 최적이 아님: {0} / {1}' -f ($drafted.now -join ','), ($drafted.best -join ','))
+    # 반대: 돌리기 상한을 0으로 두면 시작 배치에 머물고, 1조 줄은 「추정」(거짓 「피할 수 없음」·「못 찾음」 없음)
+    $savedLimit = $script:LeaderCycleEvalLimit
+    try {
+        $script:LeaderCycleEvalLimit = 0
+        $cz = New-CycleStuck 'cycle-zero'
+        Invoke-LeaderRefinement $cz
+        $zero = Get-CycleTotals $cz
+        Assert-True ((Get-LexLess $zero.best $zero.now 5) -and $cz.LeaderCapped) '조장 돌리기 반대: 상한 0이면 시작 배치에 머물고 상한에 걸렸다고 표시해야 함'
+        $zeroRows = @((Test-GroupCriteria $cz).rows | Where-Object { $_.group -ceq '1조' -and ($_.criterion -eq '4' -or $_.criterion -eq '5') })
+        Assert-True ($zeroRows.Count -ge 1 -and @($zeroRows | Where-Object { $_.kind -cne 'unconfirmed' }).Count -eq 0) ('조장 돌리기 반대: 1조 줄은 모두 「추정」이어야 함: ' + (($zeroRows | ForEach-Object { $_.what + ' ' + $_.kind }) -join ' / '))
+    }
+    finally { $script:LeaderCycleEvalLimit = $savedLimit }
+    Pass ('19 조장 세 명 돌리기: 두 조장 맞바꾸기 {0}개로는 안 나아지는 배치를 열거 최적까지, 프로그램 초안도 최적, 상한 0이면 「추정」' -f $pairCount)
 
     # ---------- 10. 개인정보: 출력과 결과 폴더 전체 ----------
     $texts = New-Object System.Collections.Generic.List[string]

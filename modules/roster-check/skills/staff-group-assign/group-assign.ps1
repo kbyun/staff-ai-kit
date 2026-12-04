@@ -2215,6 +2215,9 @@ $script:LeaderEvalLimit = 40
 $script:LeaderLooseLimit = 8
 $script:LeaderWitnessLimit = 12
 $script:LeaderCycleBudget = 300
+# 세 조장 돌리기: 실제로 해 보는 수와 어림을 세는 (자리, 조장) 짝 수의 상한(둘 다 다듬기 한 번 전체에서)
+$script:LeaderCycleEvalLimit = 12
+$script:LeaderCycleHintLimit = 1500
 
 function Get-CourseOfNo($Model) {
     $map = @{}
@@ -2445,6 +2448,9 @@ function Invoke-LeaderMove($Model, $Move, [bool]$Keep, [int]$WatchCourse = -1) {
     elseif ($Move.kind -eq 'shift') {
         $Model.LeaderGroup[$Move.a] = $Move.groupB
     }
+    elseif ($Move.kind -eq 'cycle') {
+        foreach ($leg in $Move.legs) { $Model.LeaderGroup[[int]$leg[0]] = [int]$leg[1] }
+    }
     else {
         $Model.LeaderGroup[$Move.b] = $savedLeaders[$Move.a]
         $Model.LeaderGroup[$Move.a] = 0
@@ -2470,12 +2476,13 @@ function Invoke-LeaderMove($Model, $Move, [bool]$Keep, [int]$WatchCourse = -1) {
 
 function Invoke-LeaderRefinement($Model) {
     $Model.LeaderEvals = 0
+    $Model.LeaderCycleEvals = 0
+    $Model.LeaderCycleHints = 0
     $Model.LeaderCapped = $false
     if ($Model.Leaders.Count -lt 1) { return }
     $loose = 0
     while ($true) {
         $moves = Get-ScreenedLeaderMoves $Model -1
-        if ($moves.Count -eq 0) { return }
         $accepted = $false
         foreach ($move in $moves) {
             if ($Model.LeaderEvals -ge $script:LeaderEvalLimit) { $Model.LeaderCapped = $true; return }
@@ -2487,8 +2494,155 @@ function Invoke-LeaderRefinement($Model) {
             $result = Invoke-LeaderMove $Model $move $true
             if ($result.better) { $accepted = $true; break }
         }
+        if ($accepted) { continue }
+        # 두 조장 맞바꾸기·옮기기로 더 나아지지 않으면 세 조장 돌리기를 따집니다(정해진 횟수까지).
+        if ($Model.LeaderCycleEvals -ge $script:LeaderCycleEvalLimit) { $Model.LeaderCapped = $true; return }
+        foreach ($move in (Get-LeaderCycleMoves $Model)) {
+            if ($Model.LeaderCycleEvals -ge $script:LeaderCycleEvalLimit) { $Model.LeaderCapped = $true; return }
+            $Model.LeaderCycleEvals++
+            $result = Invoke-LeaderMove $Model $move $true
+            if ($result.better) { $accepted = $true; break }
+        }
         if (-not $accepted) { return }
     }
+}
+
+# 세 조장 돌리기(검수 r5 권장 2): 서로 다른 세 곳(과정 셋, 또는 과정 둘과 남는 조장)에서 자리 하나씩을 골라 그 자리의 조장을
+# 다음 자리로 돌립니다(가 → 나 → 다 → 가, 거꾸로도). 자리는 조(조장이 있거나 빈 조, 조가 정해진 조장이 있는 조는 뺌)와 남는 조장
+# 한 명씩입니다. 두 조장 맞바꾸기·옮기기로는 나아지지 않고 셋을 함께 돌려야 나아지는 조장 배치를 찾습니다.
+#   - 각 조장은 옮겨 가는 과정에 둘 수 있어야 합니다(과정 칸). 남는 조장 자리로는 누구나 갈 수 있습니다.
+#   - 조에 놓인 조장 수는 그대로여야 합니다(조장을 가장 많이 두는 배치를 지킴). 빈 조 자리는 셋 중 하나까지입니다.
+#   - 돌린 뒤 어느 과정이든 조장 묶음(센터·따로 둘 묶음)이 바뀌어야 합니다. 묶음이 같은 조장이 섞여 있어도, 과정 칸 때문에
+#     바로 맞바꿀 수 없는 두 조장을 그 조장을 거쳐 바꾸는 효과가 있으므로 따집니다.
+#   - 어림(바뀐 조장 묶음의 겹침 하한 변화와 지금 자리에서의 변화, 자리마다 Get-LeaderHintPart 를 더함)이 줄어드는 것만,
+#     어림이 좋은 차례로 돌려줍니다. 세 자리가 서로 다른 과정이라 자리마다의 어림을 더하면 됩니다.
+#   - 어림 계산((자리, 조장) 짝마다 한 번)은 다듬기 한 번 전체에서 LeaderCycleHintLimit 까지, 실제로 해 보는 것(Invoke-LeaderRefinement)은
+#     LeaderCycleEvalLimit 까지입니다. 어림 상한에 걸리면 그때까지 찾은 후보만 쓰고 상한 표시(LeaderCapped)를 켭니다.
+#     시간이 아닌 횟수 상한이라 PC 속도와 관계없이 결과가 같습니다.
+function Get-LeaderCycleMoves($Model) {
+    $list = New-Object System.Collections.Generic.List[object]
+    if ($Model.Leaders.Count -lt 2 -or -not (Test-LeaderMovesUsable $Model)) { return , $list }
+    $count = $Model.Leaders.Count
+    $keyTexts = New-Object string[] $count
+    $leaderKeys = New-Object 'object[]' $count
+    for ($l = 0; $l -lt $count; $l++) { $keyTexts[$l] = Get-KeyText $Model.Leaders[$l]; $leaderKeys[$l] = [int[]](Get-PersonKeys $Model.Leaders[$l]) }
+    # 자리: 과정(남는 조장은 -1), 조 번호(남는 조장은 0), 조장 번호(빈 조는 -1)
+    $occupant = @{}
+    $fixedNo = @{}
+    for ($l = 0; $l -lt $count; $l++) {
+        $no = [int]$Model.LeaderGroup[$l]
+        if ($no -le 0) { continue }
+        if ($Model.Leaders[$l].Fixed -gt 0 -or $occupant.ContainsKey($no)) { $fixedNo[$no] = $true } else { $occupant[$no] = $l }
+    }
+    $slotCourse = New-Object System.Collections.Generic.List[int]
+    $slotNo = New-Object System.Collections.Generic.List[int]
+    $slotWho = New-Object System.Collections.Generic.List[int]
+    foreach ($group in $Model.Groups) {
+        $no = [int]$group.No
+        if ($fixedNo.ContainsKey($no)) { continue }
+        $who = -1
+        if ($occupant.ContainsKey($no)) { $who = [int]$occupant[$no] }
+        $slotCourse.Add([int]$group.Course); $slotNo.Add($no); $slotWho.Add($who)
+    }
+    for ($l = 0; $l -lt $count; $l++) {
+        if ($Model.LeaderGroup[$l] -le 0 -and $Model.Leaders[$l].Fixed -le 0) { $slotCourse.Add(-1); $slotNo.Add(0); $slotWho.Add($l) }
+    }
+    $n = $slotNo.Count
+    $containers = @{}
+    foreach ($c in $slotCourse) { $containers[$c] = $true }
+    if ($n -lt 3 -or $containers.Count -lt 3) { return , $list }
+    # 자리 a 의 조장이 자리 b 로 갈 수 있는지(빈 조 자리는 「아무도 안 감」이라 늘 됨)
+    $can = New-Object 'bool[,]' $n, $n
+    for ($a = 0; $a -lt $n; $a++) {
+        for ($b = 0; $b -lt $n; $b++) {
+            if ($a -eq $b -or $slotCourse[$a] -eq $slotCourse[$b]) { continue }
+            $who = $slotWho[$a]
+            $can[$a, $b] = ($who -lt 0 -or $slotCourse[$b] -lt 0 -or $Model.Leaders[$who].Course -lt 0 -or $Model.Leaders[$who].Course -eq $slotCourse[$b])
+        }
+    }
+    $states = @{}
+    $legCache = @{}
+    $minCache = @{}
+    $none = New-Object int[] 0
+    $hints = 0
+    if ($Model.ContainsKey('LeaderCycleHints')) { $hints = [int]$Model.LeaderCycleHints }
+    $capped = $false
+    $keys = New-Object System.Collections.Generic.List[string]
+    $items = New-Object System.Collections.Generic.List[object]
+    $order = 0
+    $cycles = @(@(0, 1, 2), @(0, 2, 1))
+    for ($i = 0; $i -lt $n -and -not $capped; $i++) {
+        for ($j = $i + 1; $j -lt $n -and -not $capped; $j++) {
+            if ($slotCourse[$j] -eq $slotCourse[$i]) { continue }
+            for ($k = $j + 1; $k -lt $n -and -not $capped; $k++) {
+                if ($slotCourse[$k] -eq $slotCourse[$i] -or $slotCourse[$k] -eq $slotCourse[$j]) { continue }
+                $three = [int[]]@($i, $j, $k)
+                $empty = 0
+                foreach ($s in $three) { if ($slotWho[$s] -lt 0) { $empty++ } }
+                if ($empty -gt 1) { continue }
+                foreach ($cycle in $cycles) {
+                    $ok = $true; $placedBefore = 0; $placedAfter = 0; $changed = $false
+                    for ($s = 0; $s -lt 3; $s++) {
+                        $from = $three[$cycle[$s]]; $to = $three[$cycle[($s + 1) % 3]]
+                        if (-not $can[$from, $to]) { $ok = $false; break }
+                        if ($slotWho[$from] -ge 0) {
+                            if ($slotCourse[$from] -ge 0) { $placedBefore++ }
+                            if ($slotCourse[$to] -ge 0) { $placedAfter++ }
+                        }
+                        # 과정마다 조장 묶음이 실제로 바뀌는지(묶음이 같은 조장끼리 돌리기만 하면 그대로)
+                        if ($slotCourse[$to] -ge 0) {
+                            $was = ''; $now = ''
+                            if ($slotWho[$to] -ge 0) { $was = $keyTexts[$slotWho[$to]] }
+                            if ($slotWho[$from] -ge 0) { $now = $keyTexts[$slotWho[$from]] }
+                            if ($was -cne $now -or ($slotWho[$to] -lt 0) -ne ($slotWho[$from] -lt 0)) { $changed = $true }
+                        }
+                    }
+                    if (-not $ok -or -not $changed -or $placedBefore -ne $placedAfter) { $order++; continue }
+                    $hint = New-Object long[] 5
+                    for ($s = 0; $s -lt 3; $s++) {
+                        $from = $three[$cycle[$s]]; $to = $three[$cycle[($s + 1) % 3]]
+                        $c = $slotCourse[$to]
+                        if ($c -lt 0) { continue }
+                        $legKey = '{0}|{1}' -f $slotNo[$to], $slotWho[$from]
+                        if (-not $legCache.ContainsKey($legKey)) {
+                            if ($hints -ge $script:LeaderCycleHintLimit) { $capped = $true; break }
+                            $hints++
+                            if (-not $states.ContainsKey($c)) { $states[$c] = Get-ModelCourseState $Model $c }
+                            $out = $none; $in = $none
+                            if ($slotWho[$to] -ge 0) { $out = $leaderKeys[$slotWho[$to]] }
+                            if ($slotWho[$from] -ge 0) { $in = $leaderKeys[$slotWho[$from]] }
+                            $legCache[$legKey] = Get-LeaderHintPart $states[$c] $slotNo[$to] $out $in $minCache
+                        }
+                        $part = $legCache[$legKey]
+                        for ($h = 0; $h -lt 5; $h++) { $hint[$h] += $part[$h] }
+                    }
+                    if ($capped) { break }
+                    $boundBetter = ($hint[0] -lt 0 -or ($hint[0] -eq 0 -and $hint[1] -lt 0))
+                    $directBetter = ($hint[2] -lt 0 -or ($hint[2] -eq 0 -and $hint[3] -lt 0))
+                    if (-not ($boundBetter -or $directBetter)) { $order++; continue }
+                    $legs = New-Object System.Collections.Generic.List[object]
+                    $courses = New-Object System.Collections.Generic.List[int]
+                    for ($s = 0; $s -lt 3; $s++) {
+                        $from = $three[$cycle[$s]]; $to = $three[$cycle[($s + 1) % 3]]
+                        if ($slotWho[$from] -ge 0) { $legs.Add([int[]]@($slotWho[$from], $slotNo[$to])) }
+                        if ($slotCourse[$to] -ge 0 -and -not $courses.Contains($slotCourse[$to])) { $courses.Add($slotCourse[$to]) }
+                    }
+                    $courseArray = $courses.ToArray()
+                    [Array]::Sort($courseArray)
+                    $keys.Add(('{0:D9}|{1:D12}|{2:D9}|{3:D12}|{4:D9}' -f (500000000 + $hint[0]), (500000000000 + $hint[1]), (500000000 + $hint[2]), (500000000000 + $hint[3]), $order))
+                    $items.Add(@{ kind = 'cycle'; a = -1; b = -1; legs = $legs.ToArray(); courses = [int[]]$courseArray; tier = 0 })
+                    $order++
+                }
+            }
+        }
+    }
+    $Model.LeaderCycleHints = $hints
+    if ($capped) { $Model.LeaderCapped = $true }
+    $keyArray = $keys.ToArray()
+    $itemArray = $items.ToArray()
+    [Array]::Sort([Array]$keyArray, [Array]$itemArray, [Collections.IComparer][StringComparer]::Ordinal)
+    foreach ($item in $itemArray) { $list.Add($item) }
+    return , $list
 }
 
 function Get-LeaderMoveText($Model, $Move) {
@@ -3488,7 +3642,46 @@ function Restore-Layout($Model, $Review) {
 #   - 같은 확인 이름인데 무엇이가 달라진 줄: 이번 요청이 닿은 과정이면 「직원 수정 때문」, 아니면 앞 분류를 이어받음.
 #   - 같은 줄: 앞 분류가 「못 찾음」·「추정」·「직원 수정 때문」이면 이어받고(「못 찾음」은 이 버전에서 증거를 다시 찾았을 때만),
 #     앞이 「피할 수 없음」인데 지금 분류가 달라졌으면 이번 요청이 닿은 과정에서만 「직원 수정 때문」.
-function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string]$VersionName) {
+# 직원 수정 뒤 버전에서 「초안과 같은 배치」로 돌아온 과정들. 그 과정의 조에 있는 참가자(명단 행)와 조장(조장 목록 행)이
+# 조마다 초안과 모두 같을 때만입니다(조 번호와 과정의 짝도 같아야 함). 다른 과정의 사람·조장이 이 과정 조에 들어왔거나,
+# 이 과정 사람·조장이 다른 조로 갔으면 같지 않습니다. 초안이 없거나 읽은 초안에 직원 수정 기록이 있으면 빈 표를 돌려줍니다.
+function Get-DraftSameCourses($Model, $Draft) {
+    $same = @{}
+    if ($null -eq $Draft -or $null -eq $Draft.review -or $null -eq $Draft.review.assignment) { return $same }
+    if ((Get-Items $Draft.review.edit_history).Count -gt 0) { return $same }
+    $courseOfNo = @{}
+    foreach ($group in $Model.Groups) { $courseOfNo[[int]$group.No] = [int]$group.Course }
+    $draftGroups = Get-Items $Draft.review.assignment.groups
+    if ($draftGroups.Count -ne $Model.Groups.Count) { return $same }
+    foreach ($item in $draftGroups) {
+        $parts = Get-Items $item
+        if (-not $courseOfNo.ContainsKey([int]$parts[0]) -or $courseOfNo[[int]$parts[0]] -ne [int]$parts[1]) { return $same }
+    }
+    $draftPeople = @{}
+    foreach ($pair in (Get-Items $Draft.review.assignment.participants)) { $draftPeople[[int]$pair[0]] = [int]$pair[1] }
+    $draftLeaders = @{}
+    foreach ($pair in (Get-Items $Draft.review.assignment.leaders)) { $draftLeaders[[int]$pair[0]] = [int]$pair[1] }
+    if ($draftPeople.Count -ne $Model.People.Count -or $draftLeaders.Count -ne $Model.Leaders.Count) { return $same }
+    for ($c = 0; $c -lt $Model.Courses.Count; $c++) { $same[$c] = $true }
+    $mark = {
+        param($Then, $Now)
+        if ($Then -eq $Now) { return }
+        foreach ($no in @($Then, $Now)) { if ($no -gt 0 -and $courseOfNo.ContainsKey([int]$no)) { $same.Remove($courseOfNo[[int]$no]) } }
+    }
+    for ($p = 0; $p -lt $Model.People.Count; $p++) {
+        $row = [int]$Model.People[$p].Row
+        if (-not $draftPeople.ContainsKey($row)) { $same.Clear(); return $same }
+        & $mark $draftPeople[$row] ([int]$Model.Assign[$p])
+    }
+    for ($l = 0; $l -lt $Model.Leaders.Count; $l++) {
+        $row = [int]$Model.Leaders[$l].Row
+        if (-not $draftLeaders.ContainsKey($row)) { $same.Clear(); return $same }
+        & $mark $draftLeaders[$row] ([int]$Model.LeaderGroup[$l])
+    }
+    return $same
+}
+
+function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string]$VersionName, $Draft = $null) {
     $prefix = $VersionName
     $courseOfNo = @{}
     foreach ($group in $Model.Groups) { $courseOfNo[[int]$group.No] = [int]$group.Course }
@@ -3511,7 +3704,8 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
         if ($item -is [System.Collections.IDictionary]) { if ($item.Contains('leaders')) { $moves = $item['leaders'] } }
         elseif ($null -ne $item.PSObject.Properties['leaders']) { $moves = $item.leaders }
         foreach ($move in (Get-Items $moves)) {
-            $parts = @(Get-Items $move)
+            # Get-Items 는 배열을 한 덩이로 돌려주므로 @( ) 로 다시 싸지 않습니다(싸면 칸이 하나가 됨).
+            $parts = Get-Items $move
             if ($parts.Count -lt 3) { continue }
             if (-not $origin.ContainsKey([int]$parts[0])) { $origin[[int]$parts[0]] = [int]$parts[1] }
         }
@@ -3530,6 +3724,10 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
     }
     $old = @{}
     foreach ($row in (Get-Items $Previous.review.violations)) { $old[[string]$row.signature] = $row }
+    # 초안과 같은 배치로 돌아온 과정(그 과정 조의 참가자와 조장이 초안과 모두 같음)과 초안의 줄(검수 r5 권장 1)
+    $draftSame = Get-DraftSameCourses $Model $Draft
+    $draftRows = @{}
+    if ($draftSame.Count -gt 0) { foreach ($row in (Get-Items $Draft.review.violations)) { $draftRows[[string]$row.signature] = $row } }
     foreach ($row in $Check.rows) {
         if ($row.kind -ceq 'missing_data') { continue }
         $course = [int]$row.course_index
@@ -3542,6 +3740,25 @@ function Set-EditClassification($Model, $Check, $Previous, $EditHistory, [string
             if ($sameLine -and [string]$before.kind -ceq 'staff_edit') { Set-ViolationKind $row 'staff_edit' ([string]$before.edit) }
             else { Set-ViolationKind $row 'staff_edit' $labels }
             continue
+        }
+        # 직원이 고쳤다가 초안 배치로 되돌린 과정: 초안에 같은 줄(확인 이름과 무엇이)이 있으면 초안의 분류를 잇습니다.
+        # 「피할 수 없음」은 이 버전 검사도 「피할 수 없음」일 때만(다시 증명될 때만), 「못 찾음」은 이 버전에서 증거를 다시 찾을 때만
+        # 잇습니다(L3-b). 이을 수 없으면 아래 원칙(수정 전에는 없던 줄은 직원 수정 때문)대로입니다.
+        if ($draftSame.ContainsKey($course) -and $draftRows.ContainsKey([string]$row.signature)) {
+            $draftRow = $draftRows[[string]$row.signature]
+            if ([string]$draftRow.what -ceq $row.what) {
+                $draftKind = [string]$draftRow.kind
+                $inherit = ''
+                if ($draftKind -ceq 'unavoidable') { if ($row.kind -ceq 'unavoidable') { $inherit = 'unavoidable' } }
+                elseif ($draftKind -ceq 'not_found' -or $draftKind -ceq 'unconfirmed') {
+                    $inherit = 'unconfirmed'
+                    if ($row.kind -ceq 'not_found') { $inherit = 'not_found' }
+                }
+                if ($inherit) {
+                    if ($inherit -cne $row.kind) { Set-ViolationKind $row $inherit '' }
+                    continue
+                }
+            }
         }
         if ($null -eq $before) {
             if ($labels) { Set-ViolationKind $row 'staff_edit' $labels }
@@ -3569,7 +3786,15 @@ function Build-Version($Work, [string]$RoundName, $Inputs, $Model, $Decision, $P
     $versionName = Get-NextVersionName $roundDir
     if (-not $BaseVersion) { $BaseVersion = $versionName }
     $check = Test-GroupCriteria $Model
-    if ($Previous -and (Get-Items $EditHistory).Count -gt 0) { Set-EditClassification $Model $check $Previous $EditHistory $versionName }
+    if ($Previous -and (Get-Items $EditHistory).Count -gt 0) {
+        # 초안(첫 버전). 직원이 고친 과정을 초안 배치로 되돌렸으면 초안의 분류를 잇는 데 씁니다(Set-EditClassification).
+        $draft = $null
+        if ($BaseVersion -and $BaseVersion -ceq [string]$Previous.version) { $draft = $Previous }
+        elseif ($BaseVersion) {
+            try { $draft = Read-Version $Work $RoundName $BaseVersion '' } catch { $draft = $null }
+        }
+        Set-EditClassification $Model $check $Previous $EditHistory $versionName $draft
+    }
     $summary = Get-Summary $Model $check
     $info = @{ event_date = $Inputs.event.date.ToString('yyyy-MM-dd'); event_date_source = $Inputs.event.source; basis = $Decision.basis }
     $changeRecord = $null

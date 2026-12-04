@@ -228,7 +228,31 @@ function Read-KakaoNoticeSettings {
         Enabled = Get-KakaoFlag $Settings 'notice_send_enabled' $false
         MaxRooms = $maxRooms; MaxChars = $maxChars; DailyTotal = $dailyTotal
         Start = $start; End = $end
+        TestClock = Get-KakaoNoticeTestClock $Settings
     }
+}
+
+# 자동 시험 전용 시각(발송 시간 검사에만 씀). 시험이 몇 시에 돌든 결과가 같게 하려는 것입니다.
+# 쓰는 조건이 모두 맞아야 하고, 하나라도 아니면 $null(실제 시각)입니다.
+#   1. 환경 변수 STAFF_KIT_TEST_NOTICE_CLOCK 이 HH:mm:ss 꼴입니다(설정 파일·명령 인자로는 켤 수 없음).
+#   2. 방 목록의 모든 방이 실제로 보낼 수 있는 어댑터가 아닙니다(모의 fake 이거나, 어댑터가 보낼 수 없음).
+#      실제 카카오톡 발신 어댑터(uia 등)가 하나라도 등록돼 있으면 쓰지 않습니다.
+# 그리고 버튼 직전 재검사(Get-KakaoNoticePreinvokeBlock)는 모의 어댑터가 아니면 이 값과 관계없이 실제 시각만 봅니다.
+# 그래서 이 값으로 실제 발신의 공지 시간 관문을 열 수 없습니다. 만료·기록 시각·하루 상한의 날짜는 늘 실제 시각입니다.
+function Get-KakaoNoticeTestClock {
+    param($Settings)
+    $text = [Environment]::GetEnvironmentVariable('STAFF_KIT_TEST_NOTICE_CLOCK')
+    if ([string]::IsNullOrEmpty($text) -or $text -cnotmatch '\A(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\z') { return $null }
+    try {
+        $rooms = Get-KakaoField $Settings 'rooms'
+        if ($rooms -isnot [array] -or $rooms.Count -lt 1) { return $null }
+        foreach ($room in $rooms) {
+            $id = Get-KakaoAdapterId $room
+            if ($id -ceq 'fake') { continue }
+            if ((Get-KakaoAdapter $id).CanSend) { return $null }
+        }
+    } catch { return $null }
+    return [TimeSpan]::ParseExact($text, 'hh\:mm\:ss', $script:KakaoCulture)
 }
 
 function Read-KakaoSettings {

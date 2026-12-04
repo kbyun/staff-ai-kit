@@ -202,9 +202,12 @@ function Get-KakaoNoticeSnapshotBlock {
 }
 
 function Get-KakaoNoticeGlobalBlock {
-    param($Policy, [DateTimeOffset]$Now)
+    param($Policy, [DateTimeOffset]$Now, [bool]$RealClockOnly = $false)
     if (-not $Policy.Enabled) { return 'org_notice_off' }
-    if ($Now.TimeOfDay -lt $Policy.Start -or $Now.TimeOfDay -ge $Policy.End) { return 'outside_hours' }
+    # 시험 전용 시각은 시험 조건이 맞을 때만 값이 있습니다(common.ps1 Get-KakaoNoticeTestClock). 없으면 실제 시각입니다.
+    $time = $Now.TimeOfDay
+    if (-not $RealClockOnly -and $null -ne $Policy.TestClock) { $time = $Policy.TestClock }
+    if ($time -lt $Policy.Start -or $time -ge $Policy.End) { return 'outside_hours' }
 }
 
 # 공지 모듈의 Get-NoticeManualProof와 같은 형식이다.
@@ -286,6 +289,7 @@ function Get-KakaoNoticePreinvokeBlock {
         $reason = Get-KakaoNoticeSnapshotBlock $paths $Permit.snapshot $Permit.config_sha256 $Permit.privacy_sha256
         if ($reason) { return $reason }
         if (-not (Test-KakaoPermitActive $Permit)) { return 'send_preinvoke_failed' }
-        Get-KakaoNoticeGlobalBlock $policy ([DateTimeOffset]::Now)
+        # 모의 어댑터가 아니면 버튼 직전에는 언제나 실제 시각으로 공지 시간을 봅니다.
+        Get-KakaoNoticeGlobalBlock $policy ([DateTimeOffset]::Now) (-not [string]::Equals([string]$Permit.adapter, 'fake', [StringComparison]::Ordinal))
     } catch { return 'send_preinvoke_failed' }
 }
