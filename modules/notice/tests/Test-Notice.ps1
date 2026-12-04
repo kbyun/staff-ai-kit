@@ -480,11 +480,17 @@ $tests = [ordered]@{
         }
         New-FixtureFile $path "<div hidden>`n<!-- </div> -->`n`n$chainText`n</div>"
         $null = Invoke-NoticeTest $args 2 'work_missing'
-        foreach ($example in @('<div><p>예시</p></div>', '<samp>예시</samp>', "<div><!-- 예시`n</div> -->`n</div>")) {
+        foreach ($example in @('<div><p>예시</p></div>', '<samp>예시</samp>', "<div>첫 예시</div>`n<div>둘째 예시</div>", "<div>예시</div>`n<!-- 주석 -->", "<div><!-- 예시`n</div> -->`n</div>")) {
             New-FixtureFile $path ($example + "`n`n" + $chainText)
             Assert-NoticeEqual ((Invoke-NoticeTest $args).targets.name -join ',') '조장방,행정 담당' '유효한 예시 뒤 실제 표'
         }
-        foreach ($prefix in @('<div>첫 예시</div><div hidden>', '<div hidden>\<div>예시</div>')) {
+        foreach ($prefix in @(
+            '<div>첫 예시</div><div hidden>',
+            '<div hidden>\<div>예시</div>',
+            '<div>첫 예시</div>\<div hidden>',
+            '<div>첫 예시</div> `<div hidden>`',
+            '<!-- 예시 --> \<div hidden>'
+        )) {
             New-FixtureFile $path ($prefix + "`n`n" + $chainText + "`n</div>")
             $null = Invoke-NoticeTest $args 2 'work_missing'
         }
@@ -500,11 +506,11 @@ $tests = [ordered]@{
             $null = Invoke-NoticeTest $args 2 'table_missing'
         }
         $real = $chainText.Replace('조장방 | 바뀌면', '조장방<!-- 첫 주석 --><!-- 둘째 주석 --> | 바뀌면')
-        $real = $real.Replace('바뀐 조', ('바뀐 조 <code>표기</code> ' + $backtick + '<pre> <!--' + $backtick))
+        $real = $real.Replace('바뀐 조', ('바뀐 조 <em><code>표기</code></em> ' + $backtick + '<pre> <!--' + $backtick))
         New-FixtureFile $path $real
         $parsed = Invoke-NoticeTest $args
         Assert-NoticeEqual ($parsed.targets.name -join ',') '조장방,행정 담당' '인라인 주석과 코드 표기는 실제 표를 숨기지 않음'
-        Assert-NoticeEqual $parsed.targets[0].include ('바뀐 조 <code>표기</code> ' + $backtick + '<pre> <!--' + $backtick) '인라인에 적은 글 보존'
+        Assert-NoticeEqual $parsed.targets[0].include ('바뀐 조 <em><code>표기</code></em> ' + $backtick + '<pre> <!--' + $backtick) '인라인에 적은 글 보존'
 
         New-FixtureFile $path ("## 업무: $workName`n<pre>`n$body`n</pre>")
         $null = Invoke-NoticeTest $args 2 'table_missing'

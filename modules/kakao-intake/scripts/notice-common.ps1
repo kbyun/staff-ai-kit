@@ -153,7 +153,7 @@ function Get-KakaoNoticeConfigHash {
 function Test-KakaoNoticeLatest {
     param($Paths, $Snapshot)
     try {
-        if ($Snapshot.list_format -cne 'staff-notice-list/5' -or $Snapshot.review_key -cnotmatch '\A[a-f0-9]{64}\z') { return $false }
+        if ($Snapshot.list_format -cne 'staff-notice-list/6' -or $Snapshot.review_key -cnotmatch '\A[a-f0-9]{64}\z') { return $false }
         $file = Resolve-KakaoFile $Paths.Root ".상태/notice/latest/$($Snapshot.review_key).json" @('.상태')
         $current = Read-KakaoJson $file
         return ($current.dir -is [string] -and $current.dir -ceq $Snapshot.dir -and
