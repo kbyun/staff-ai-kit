@@ -400,6 +400,24 @@ try {
         @{ label = '들여쓴 대상'; body = $rolesIndented; verify = $false }
         @{ label = '탭으로 들여쓴 순서'; body = $orderIndented; verify = $false }
         @{ label = '원시 HTML 블록'; body = "<pre>`n`n$chainText`n</pre>"; verify = $false }
+        @{ label = '빈 줄이 든 숨은 블록'; body = "<div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = 'HTML 다음 실제 본문'; body = "<div hidden>`n`n$chainText`n</div>`n`n$chainText"; verify = $true }
+        @{ label = '주석 속 닫는 태그'; body = "<div hidden>`n<!-- </div> -->`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '인라인에서 시작한 숨은 블록'; body = "안내 <div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '속성 속 닫는 태그'; body = "<div hidden>`n<span title='</div>'>`n`n$chainText`n</span></div>"; verify = $false }
+        @{ label = 'HTML 예시와 실제 자료가 같은 이름'; body = "<samp>`n`n$chainText`n</samp>`n`n$chainText"; verify = $true }
+        @{ label = '빈 줄 없이 닫힌 HTML'; body = "<div>예시</div>`n$chainText"; verify = $false }
+        @{ label = '같은 줄에서 닫고 연 HTML'; body = "<div>첫 예시</div><div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '숨은 HTML 태그 앞의 역슬래시'; body = "<div hidden>\<div>예시</div>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '닫힌 HTML 뒤 역슬래시와 숨은 블록'; body = "<div>첫 예시</div>\<div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '닫힌 HTML 뒤 인라인 표식과 숨은 블록'; body = ('<div>첫 예시</div> `<div hidden>`' + "`n`n$chainText`n</div>"); verify = $false }
+        @{ label = '주석 뒤 역슬래시와 숨은 블록'; body = "<!-- 예시 --> \<div hidden>`n`n$chainText`n</div>"; verify = $false }
+        @{ label = '이어지는 예시 블록 뒤 정상 표'; body = "<div>첫 예시</div>`n<div>둘째 예시</div>`n`n$chainText"; verify = $true }
+        @{ label = '예시 블록과 주석 뒤 정상 표'; body = "<div>예시</div>`n<!-- 주석 -->`n`n$chainText"; verify = $true }
+        @{ label = '중첩 블록 뒤 정상 표'; body = "<div><p>예시</p></div>`n`n$chainText"; verify = $true }
+        @{ label = '여러 줄 주석이 든 블록 뒤 정상 표'; body = "<div><!-- 예시`n</div> -->`n</div>`n`n$chainText"; verify = $true }
+        @{ label = '인라인 HTML 설명과 정상 표'; body = "<samp>예시</samp>`n$chainText"; verify = $true }
+        @{ label = '인라인 서식과 정상 표'; body = $chainText.Replace('## 알릴 곳', "단순 <em><strong>강조</strong></em>입니다.`n`n## 알릴 곳"); verify = $true }
         @{ label = '종류는 실제 본문과 대조'; body = "$wrongKind`n<!--`n$chainText`n-->"; verify = $false }
         @{ label = '순서는 실제 본문과 대조'; body = "$wrongOrder`n~~~`n$chainText`n~~~"; verify = $false }
         @{ label = '인용 안내 아래 정상 표'; body = $chainText.Replace('## 알릴 곳', "## 알릴 곳`n`n> 참고 안내`n"); verify = $true }
