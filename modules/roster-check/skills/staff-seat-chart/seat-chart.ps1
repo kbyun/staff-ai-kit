@@ -303,9 +303,10 @@ function Format-SeatCheck($Checks, $Changes, $PrintSlides, $Reprint, [bool]$Repr
     foreach ($division in $Checks.schedule.divisions) { $lines.Add(('- {0} 강의장 확인. {1}.' -f $division.course,$division.hall)) }
     $lines.Add(('- 인쇄할 장은 {0}번입니다. A4 가로에서 슬라이드 크기에 맞춰 인쇄하세요.' -f ($PrintSlides -join ', ')))
     if ($Checks.print_roster) { $lines.Add('- 조별 참가자 명단은 A3 세로입니다.') }
-    if ($Confirmed) {
+    if ($Confirmed -and $Reprint.Count) {
         $lines.Add(('- 다시 인쇄하거나 강의 PPT에서 바꿀 자리표 장은 {0}번입니다. 강의 자료 장 번호는 CompareLecture로 확인하세요.' -f ($Reprint -join ', ')))
     }
+    elseif ($Confirmed) { $lines.Add('- 다시 인쇄하거나 강의 PPT에서 바꿀 자리표 장이 없습니다.') }
     if ($ReprintRoster) { $lines.Add('- 부착용 조별 참가자 명단도 다시 인쇄하세요.') }
     foreach ($entry in $Checks.fixed) { $lines.Add(('- 고정 자리. {0} {1}열 {2}칸, 명단 {3}행.' -f $entry.section,$entry.line,$entry.column,$entry.row)) }
     foreach ($entry in $Checks.same_names) {
@@ -370,19 +371,31 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
     if ($Mode -ceq 'refresh') {
         $previousCharts = Copy-SeatReviewCharts $previousCharts
         foreach ($release in $RequestFile.value.release_fixed) {
-            $chart = @($previousCharts | Where-Object key -ceq $release.section)
-            $slot = @($chart.slots | Where-Object { $_.row -eq $release.row -and $_.fixed })
-            if ($chart.Count -ne 1 -or $slot.Count -ne 1) { Stop-Group 'request_invalid' }
-            $slot[0].fixed = $false
+            $chart = @($Before.review.charts | Where-Object key -ceq $release.section)[0]
+            if (-not @($chart.slots | Where-Object { $_.row -eq $release.row -and $_.fixed }).Count) { Stop-Group 'request_invalid' }
+            $targets = @($previousCharts | Where-Object key -ceq $chart.key)
+            if ($chart.keep_seats -or $chart.key -ceq '합반') {
+                $targets = @($previousCharts | Where-Object { $_.keep_seats -or $_.key -ceq '합반' })
+            }
+            foreach ($slot in @($targets.slots | Where-Object row -eq $release.row)) { $slot.fixed = $false }
             $logs += @{ op = 'unpin_previous'; section = $release.section; previous_row = [int]$release.row }
+        }
+    }
+    $pins = @{}
+    if ($Mode -cne 'adopt') { $pins = Get-SeatFixedPlacements $schedule $previousCharts $links }
+    $templateCharts = $null
+    if ($adopted) {
+        $templateCharts = $Before.review.template_charts
+        if ($Mode -ceq 'adopt' -or -not $templateCharts) {
+            $templateCharts = @(foreach ($chart in $Before.review.charts) {
+                @{ key = $chart.key; hall = $chart.hall; title_slide = $chart.title_slide; slides = $chart.slides }
+            })
         }
     }
     $zip = Open-Zip $Inputs.template
     try {
-        $known = $null
-        if ($adopted) { $known = $previousCharts }
-        $deck = Read-SeatDeck $zip $false $known
-        $layouts = Get-SeatDeckLayouts $deck $schedule $adopted
+        $deck = Read-SeatDeck $zip $false $templateCharts
+        $layouts = Get-SeatDeckLayouts $deck $schedule $adopted $previousCharts
         Set-SeatTemplateTime $schedule $layouts ($adopted -and -not $Inputs.parameters.adopted_time_override)
         $changeTime = $Before -and $Before.review.checks.schedule.time -cne $schedule.time
         $issues = @()
@@ -403,8 +416,9 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
             $sameSchedule = $Before -and
                 (ConvertTo-StableJson $Before.review.checks.schedule.divisions) -ceq (ConvertTo-StableJson $schedule.divisions) -and
                 $Before.review.checks.schedule.hall -ceq $schedule.hall
-            if ($Mode -ceq 'revise' -and $sameSchedule) { $charts = Copy-SeatReviewCharts $previousCharts }
-            else { $charts = Get-SeatCharts $layouts $schedule $settings $people $previousCharts $links ($retention -ceq 'preserve') }
+            $sameWidths = (@($layouts | ForEach-Object { $_.hall_table.table.width }) -join ',') -ceq ($previousCharts.width -join ',')
+            if ($Mode -ceq 'revise' -and $sameSchedule -and $sameWidths) { $charts = Copy-SeatReviewCharts $previousCharts }
+            else { $charts = Get-SeatCharts $layouts $settings $people $previousCharts $links ($retention -ceq 'preserve') $pins }
             if ($Mode -ceq 'revise') {
                 $logs += @(Invoke-SeatEdits $charts $people $RequestFile.value.changes)
                 if ($RequestFile.value.schedule) { $logs += @{ op = 'schedule'; time_changed = [bool]$changeTime; halls_changed = (-not $sameSchedule) } }
@@ -456,7 +470,7 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
             }) }
     })
     $referencePeople = $previousPeople
-    $referenceCharts = $previousCharts
+    $referenceCharts = $Before.review.charts
     $versionCompared = $Before.version
     $differenceLinks = $links
     if ($Confirmed -and $Confirmed.version -cne $Before.version) {
@@ -486,9 +500,13 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
     if ($Confirmed) {
         $affected = @($changes.cells | Where-Object visual_changed | ForEach-Object { $_.section })
         if ($Confirmed.review.checks.schedule.time -cne $schedule.time -or $Mode -ceq 'adopt' -or $Confirmed.review.basis.template_hash -cne $Inputs.basis.template_hash) { $affected += @($charts | ForEach-Object { $_.key }) }
+        $previousZip = Open-Zip $Confirmed.pptx
+        try { $confirmedDeck = Read-SeatDeck $previousZip $false $Confirmed.review.charts }
+        finally { $previousZip.Dispose() }
         foreach ($chart in $charts) {
             $priorChart = @($referenceCharts | Where-Object key -ceq $chart.key)
-            if ($priorChart.Count -ne 1 -or $priorChart[0].hall -cne $chart.hall -or $priorChart[0].width -ne $chart.width -or $priorChart[0].height -ne $chart.height -or $chart.key -in $affected) {
+            if ($priorChart.Count -ne 1 -or $priorChart[0].hall -cne $chart.hall -or $chart.key -in $affected -or
+                (Get-SeatChartAppearance $confirmedDeck $priorChart[0]) -cne (Get-SeatChartAppearance $generatedDeck $chart)) {
                 $reprint += @($chart.visible_slides | Select-Object -Last 1)
                 $replace += @{ section = $chart.key; slides = $chart.slides }
             }
@@ -520,6 +538,7 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
         prior = $prior; print_slides = $print; reprint_slides = $reprint; reprint_roster = $reprintRoster; lecture_replace_from = $replace
         files = @(foreach ($name in $files.Keys) { @{ name = $name; sha256 = Get-Hash $files[$name] } })
     }
+    if ($templateCharts) { $review['template_charts'] = $templateCharts }
     $files['review.json'] = ConvertTo-TextBytes ((ConvertTo-StableJson $review) + "`n")
     $digest = Get-Hash $files['review.json']
     Assert-SeatInputs $Root $RoundName $Inputs
@@ -626,9 +645,12 @@ function Invoke-SeatChart($Options) {
             $zip = Open-Zip $inputs.template
             try {
                 $known = $null
-                if ($inputs.basis.template_kind -ceq 'adopted') { $known = $previous.review.charts }
+                if ($inputs.basis.template_kind -ceq 'adopted') {
+                    $known = $previous.review.template_charts
+                    if (-not $known) { $known = $previous.review.charts }
+                }
                 $deck = Read-SeatDeck $zip $false $known
-                $layouts = Get-SeatDeckLayouts $deck $inputs.schedule ($inputs.basis.template_kind -ceq 'adopted')
+                $layouts = Get-SeatDeckLayouts $deck $inputs.schedule ($inputs.basis.template_kind -ceq 'adopted') $previous.review.charts
             }
             finally { $zip.Dispose() }
             Set-SeatTemplateTime $inputs.schedule $layouts ($inputs.basis.template_kind -ceq 'adopted' -and -not $inputs.parameters.adopted_time_override)

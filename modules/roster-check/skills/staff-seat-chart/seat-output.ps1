@@ -43,8 +43,8 @@ function Read-SeatAdoption($Layouts, $Previous, $PreviousDeck, $People, $Setting
                 if (-not $match.Count) { $issues.Add($detail); continue }
                 $person = $match[0]
                 $detail.row = $person.row
-                if ($seen.ContainsKey($person.row)) { $detail.code = 'duplicate_cell'; $issues.Add($detail); continue }
-                $seen[$person.row] = $true
+                if ($seen.ContainsKey([int]$person.row)) { $detail.code = 'duplicate_cell'; $issues.Add($detail); continue }
+                $seen[[int]$person.row] = $true
                 if ($groupColors -and $cell.color -cne (Get-SeatGroupColor $person.group $palette)) {
                     $detail.code = 'group_color_mismatch'
                     $issues.Add($detail)
@@ -56,8 +56,13 @@ function Read-SeatAdoption($Layouts, $Previous, $PreviousDeck, $People, $Setting
                 }
                 $slots.Add((New-SeatSlot $cell.line $cell.column $person.group $person.row $fixed))
             }
+            foreach ($slot in $old.slots) {
+                if ($slot.fixed -and -not $seen.ContainsKey([int]$slot.row)) {
+                    Stop-Group 'fixed_seat_changed' @{ section = $layout.key; previous_row = $slot.row; line = $slot.line; column = $slot.column }
+                }
+            }
             foreach ($person in $members) {
-                if (-not $seen.ContainsKey($person.row)) {
+                if (-not $seen.ContainsKey([int]$person.row)) {
                     $issues.Add(@{ slide = $slide.number; section = $layout.key; row = $person.row; code = 'missing_person' })
                 }
             }
@@ -232,6 +237,17 @@ function New-SeatRosterWorkbook($People, $RoundName) {
     finally { $buffer.Dispose() }
 }
 
+function Get-SeatChartAppearance($Deck, $Chart) {
+    $parts = foreach ($number in $Chart.slides) {
+        $slide = $Deck.slides[$number - 1]
+        [string]$slide.hidden
+        $slide.table.frame.OuterXml
+        $slide.table.node.OuterXml
+        foreach ($label in $slide.groups) { $label.node.OuterXml }
+    }
+    return Get-Hash (ConvertTo-TextBytes ($parts -join "`n"))
+}
+
 function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
     $expected = @{}
     foreach ($chart in $Review.charts) {
@@ -252,7 +268,10 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
     foreach ($slide in $Lecture.slides) {
         if ($slide.kind -notin @('table','unreadable')) { continue }
         $section = $slide.course
-        if (-not $section -and $slide.combined_mark) { $section = '합반' }
+        if ($slide.combined_label) {
+            if ($section) { $section = '?' }
+            else { $section = '합반' }
+        }
         $entry = [ordered]@{ slide = $slide.number; hidden = $slide.hidden; section = $section; count = 0; expected_count = $null
             result = '확인 필요(반)'; replacement_slide = $null; different_cells = @() }
         if ($slide.kind -ceq 'unreadable') { $entry.result = '확인 필요(표)'; $entry; continue }
@@ -261,12 +280,14 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
         $signature = Get-SeatSignature $cells
         $previous = @($Review.prior | Where-Object { $_.signature -ceq $signature -and $_.count -gt 0 })
         $sectionMatches = @($expected.Keys | Where-Object { $signature -in $expected[$_].signature })
-        if (-not $section -and $sectionMatches.Count -eq 1) {
+        $inferred = -not $section -and $cells.Count -gt 0 -and $sectionMatches.Count -eq 1
+        if ($inferred) {
             $section = $sectionMatches[0]
             $entry.section = $section
         }
-        elseif ($section -and $sectionMatches.Count -eq 1 -and $section -cne $sectionMatches[0]) {
-            $entry['matching_section'] = $sectionMatches[0]
+        elseif ($section -ceq '?' -or (-not $section -and $sectionMatches.Count -gt 1) -or
+            ($section -and $sectionMatches.Count -and $section -cnotin $sectionMatches)) {
+            if ($sectionMatches.Count -eq 1) { $entry['matching_section'] = $sectionMatches[0] }
             $entry
             continue
         }
@@ -291,13 +312,16 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
         foreach ($key in $keys) {
             $wanted = $positions[$key]
             $seen = $actual[$key]
-            if ($wanted.name -ceq $seen.name -and ($wanted.color -ceq $seen.color -or $section -cne '합반')) { continue }
+            $duplicate = $wanted.name -in $duplicates -or $seen.name -in $duplicates
+            $sameCell = $wanted.name -ceq $seen.name -and ($wanted.color -ceq $seen.color -or $section -cne '합반')
+            if ($duplicate -and ($inferred -or -not $sameCell)) {
+                $matching = @($target.cells | Where-Object { $_.name -ceq $seen.name -and $_.color -ceq $seen.color })
+                if ($matching.Count -ne 1 -or ($inferred -and -not $seen.color)) { $ambiguous = $true }
+                if ($inferred -and $wanted.color -cne $seen.color) { $sameCell = $false }
+            }
+            if ($sameCell) { continue }
             $coords = $key.Split(':')
             $entry.different_cells += @{ line = [int]$coords[0]; column = [int]$coords[1] }
-            if ($wanted.name -in $duplicates -or $seen.name -in $duplicates) {
-                $matching = @($target.cells | Where-Object { $_.name -ceq $seen.name -and $_.color -ceq $seen.color })
-                if ($matching.Count -ne 1) { $ambiguous = $true }
-            }
         }
         $entry['previous_only_cells'] = @()
         if ($signature -cne $target.signature) {

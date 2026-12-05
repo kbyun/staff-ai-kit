@@ -216,6 +216,7 @@ function Get-SeatSlideInfo($Slide, [bool]$Lecture, $Expected = $null) {
     if ($hall.Count -eq 1) { $Slide.hall = $hall[0] }
     $Slide.times = $times
     $Slide.groups = $groupLabels
+    $Slide.combined_label = [bool]$combined.Count
     $Slide.combined_mark = [bool]$combined.Count -or [bool]$times.Count
     $Slide.course = ''
     if ($divisions.Count -eq 1) { $Slide.course = $divisions[0] }
@@ -396,7 +397,7 @@ function Read-SeatCells($Slide) {
     }
 }
 
-function Get-SeatDeckLayouts($Deck, $Schedule, [bool]$Adopted) {
+function Get-SeatDeckLayouts($Deck, $Schedule, [bool]$Adopted, $Previous) {
     $sections = Get-SeatSections $Deck
     $combined = $sections[0]
     $layouts = [Collections.Generic.List[object]]::new()
@@ -405,6 +406,7 @@ function Get-SeatDeckLayouts($Deck, $Schedule, [bool]$Adopted) {
     $used = @{}
     foreach ($division in $Schedule.divisions) {
         $exact = @($split | Where-Object { $_.course -ceq $division.course -and (-not $_.hall -or $_.hall -ceq $division.hall) })
+        if ($Adopted) { $exact = @($split | Where-Object course -ceq $division.course) }
         if (-not $exact.Count -and -not $Adopted) {
             $exact = @($split | Where-Object { $_.hall -ceq $division.hall -and -not $used.ContainsKey($_.title.number) })
             if (-not $exact.Count) { $exact = @($split | Where-Object { -not $_.hall -and -not $used.ContainsKey($_.title.number) }) }
@@ -418,6 +420,33 @@ function Get-SeatDeckLayouts($Deck, $Schedule, [bool]$Adopted) {
             keep_seats = ($division.hall -ceq $Schedule.hall) })
     }
     if ($Adopted -and $layouts.Count -ne $sections.Count) { Stop-Group 'template_mismatch' }
+    foreach ($layout in $layouts) {
+        if ($layout.keep_seats) {
+            $layout.hall_table = $layouts[0].hall_table
+            $layout.use_hall_widths = $layout.section.hall -and $layout.section.hall -cne $layout.hall
+            continue
+        }
+        $section = $layout.section
+        if ($section.hall -cne $layout.hall) {
+            $sameHall = @($sections | Where-Object hall -ceq $layout.hall)
+            $old = @($Previous | Where-Object key -ceq $layout.key)[0]
+            if ($sameHall.Count) {
+                $widths = @($sameHall | ForEach-Object { $_.tables[0].table.width } | Select-Object -Unique)
+                if ($widths.Count -ne 1) { Stop-Group 'template_mismatch' @{ section = $layout.key } }
+                # An unnamed combined table supplies its bands only when the named hall agrees with its grid.
+                $here = $section.tables[0].table
+                $there = $sameHall[0].tables[0].table
+                $seatWidths = $here.columns[$here.offset..($here.columns.Count - 1)] -join ','
+                $hallWidths = $there.columns[$there.offset..($there.columns.Count - 1)] -join ','
+                if ($section.hall -or $seatWidths -cne $hallWidths) { $section = $sameHall[0] }
+            }
+            elseif ($section.hall -or ($old -and $old.hall -cne $layout.hall)) {
+                Stop-Group 'template_mismatch' @{ section = $layout.key }
+            }
+        }
+        $layout.use_hall_widths = $section.title.number -ne $layout.section.title.number
+        $layout.hall_table = @($section.tables | Sort-Object { -$_.groups.Count })[0]
+    }
     return , $layouts.ToArray()
 }
 
@@ -457,15 +486,13 @@ function Get-SeatPrior($Deck) {
     }
 }
 
-function Update-SeatTable($Slide, $Chart, $PeopleByRow, $Palette, [bool]$Groups) {
+function Update-SeatTable($Slide, $Chart, $PeopleByRow, $Palette, [bool]$Groups, $HallTable) {
     $table = $Slide.table
     $ns = $Slide.ns
     $offset = $table.offset
     $columns = @($table.node.SelectNodes('./a:tblGrid/a:gridCol', $ns))
     $newCount = $Chart.width + $offset
     $rowCount = $Chart.height + $offset
-    $width = ($table.columns | Measure-Object -Sum).Sum
-    $weights = @($table.columns[$offset..($table.columns.Count - 1)])
     $pos = @{}
     foreach ($slot in $Chart.slots) { $pos[(Get-SeatKey $slot.line $slot.column)] = $slot }
     $grid = $columns[0].ParentNode
@@ -473,15 +500,15 @@ function Update-SeatTable($Slide, $Chart, $PeopleByRow, $Palette, [bool]$Groups)
     for ($c = $columns.Count; $c -lt $newCount; $c++) { $null = $grid.AppendChild($columns[-1].CloneNode($true)) }
     $gridColumns = @($grid.SelectNodes('./a:gridCol', $ns))
     $dimensions = @($table.columns)
-    if ($newCount -ne $table.columns.Count) {
-        $usable = $width
+    if ($HallTable) {
         $dimensions = @()
-        if ($offset) { $dimensions += $table.columns[0]; $usable -= $table.columns[0] }
-        for ($i = 0; $i -lt $Chart.width; $i++) {
-            $size = [long]([Math]::Floor(($i + 1) * $usable / $Chart.width) - [Math]::Floor($i * $usable / $Chart.width))
-            $dimensions += $size
-            $gridColumns[$i + $offset].SetAttribute('w', [string]$size)
+        if ($offset) { $dimensions += $table.columns[0] }
+        $dimensions += @($HallTable.columns[$HallTable.offset..($HallTable.columns.Count - 1)])
+        for ($i = 0; $i -lt $newCount; $i++) {
+            $gridColumns[$i].SetAttribute('w', [string]$dimensions[$i])
         }
+        $frameWidth = [long](($dimensions | Measure-Object -Sum).Sum)
+        $table.frame.SelectSingleNode('./a:ext', $ns).SetAttribute('cx', [string]$frameWidth)
     }
     $totalHeight = [long](($table.rows | ForEach-Object { [long]$_.GetAttribute('h') } | Measure-Object -Sum).Sum)
     $grown = $Chart.height -gt $table.height
@@ -634,6 +661,9 @@ function Update-SeatHeadings($Slide, $Layout, $Schedule, $RoundName, [bool]$Adop
             }
             if ($Layout.section.hall) { Update-SeatShapeText $node $ns ([regex]::Escape($Layout.section.hall)) $Layout.hall }
         }
+        elseif ($Layout.section.hall -and $Layout.section.hall -cne $Layout.hall -and $Layout.section.hall -cin $shape.lines) {
+            Update-SeatShapeText $node $ns ('^' + [regex]::Escape($Layout.section.hall) + '$') $Layout.hall
+        }
         if ((-not $Adopted -or $ChangeTime) -and $Schedule.time -and $Layout.key -ceq '합반' -and @($shape.lines | Where-Object { $_ -match '^합반\s*\([^()]+\)$' }).Count) {
             Update-SeatShapeText $node $ns '^합반\s*\([^()]+\)$' ("합반({0})" -f $Schedule.time)
         }
@@ -739,7 +769,12 @@ function Render-SeatDeck($Zip, $Deck, $Layouts, $Charts, $People, $Schedule, $Se
                 }
                 $groups = $chart.key -ceq '합반' -or $Settings.division_style -ceq 'groups' -or
                     ($Settings.division_style -ceq 'template' -and $slide.groups.Count -gt 0)
-                foreach ($issue in @(Update-SeatTable $slide $chart $peopleByRow $palette $groups)) { $overflow.Add($issue) }
+                $hallTable = $null
+                if ($chart.width -ne $slide.table.width -or $layout.use_hall_widths) {
+                    $hallTable = $layout.hall_table.table
+                    if ($hallTable.width -ne $chart.width) { Stop-Group 'template_mismatch' @{ section = $layout.key } }
+                }
+                foreach ($issue in @(Update-SeatTable $slide $chart $peopleByRow $palette $groups $hallTable)) { $overflow.Add($issue) }
                 $addLabels = $chart.key -cne '합반' -and $Settings.division_style -ceq 'groups' -and -not $Adopted
                 Update-SeatGroupLabels $slide $chart ($groups -and ($slide.groups.Count -gt 0 -or $addLabels)) $donor
             }

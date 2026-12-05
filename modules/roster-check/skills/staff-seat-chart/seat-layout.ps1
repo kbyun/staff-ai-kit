@@ -70,29 +70,38 @@ function Get-SeatLane($Bands, [int]$Lane) {
     return @($start..($start + $Bands[$Lane] - 1))
 }
 
-function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$Keep, [string]$Order) {
+function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$Keep, [string]$Order, $Pins) {
     $positions = @{}
     $retained = @{}
     $valid = @{}
     foreach ($person in $People) { $valid[[int]$person.row] = $person }
     $height = 0
     $reference = @{}
+    foreach ($pin in $Pins) {
+        $key = Get-SeatKey $pin.line $pin.column
+        $person = $pin.person
+        if ($pin.column -gt $Width -or
+            ($positions.ContainsKey($key) -and $positions[$key].row -ne $person.row) -or
+            ($retained.ContainsKey([int]$person.row) -and $retained[[int]$person.row] -cne $key)) {
+            Stop-Group 'fixed_seat_changed' @{ section = $pin.section; previous_row = $pin.previous_row; line = $pin.line; column = $pin.column }
+        }
+        $positions[$key] = New-SeatSlot $pin.line $pin.column $person.group $person.row $true
+        $retained[[int]$person.row] = $key
+        $height = [Math]::Max($height, $pin.line)
+    }
     foreach ($slot in $Previous.slots) {
+        if (-not $Keep -or $slot.column -gt $Width) { continue }
         $person = $Links[[int]$slot.row]
         $present = $person -and $valid.ContainsKey([int]$person.row)
-        if ($slot.fixed -and (-not $present -or $slot.column -gt $Width)) {
-            Stop-Group 'fixed_seat_changed' @{ previous_row = $slot.row; line = $slot.line; column = $slot.column }
-        }
-        if ((-not $Keep -and -not $slot.fixed) -or $slot.column -gt $Width) { continue }
+        $key = Get-SeatKey $slot.line $slot.column
+        if ($positions.ContainsKey($key)) { continue }
         $new = New-SeatSlot $slot.line $slot.column $slot.owner
-        if ($present -and ($slot.fixed -or $person.group -eq $slot.owner)) {
+        if ($present -and $person.group -eq $slot.owner -and -not $retained.ContainsKey([int]$person.row)) {
             $new.row = $person.row
-            $new.fixed = $slot.fixed
-            $new.owner = $person.group
             $retained[[int]$person.row] = $true
         }
         elseif ($slot.row -and -not $reference.ContainsKey([int]$slot.owner)) { $reference[[int]$slot.owner] = [int]$slot.line }
-        $positions[(Get-SeatKey $slot.line $slot.column)] = $new
+        $positions[$key] = $new
         $height = [Math]::Max($height, $slot.line)
     }
 
@@ -142,14 +151,30 @@ function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$
     return @{ slots = @($positions.Values | Sort-Object line,column); height = [Math]::Max(1, $height); width = $Width; bands = $Bands }
 }
 
-function Get-SeatCharts($Layouts, $Schedule, $Settings, $People, $Previous, $Links, [bool]$Keep) {
+function Get-SeatFixedPlacements($Schedule, $Previous, $Links) {
+    $halls = @{ '합반' = $Schedule.hall }
+    foreach ($division in $Schedule.divisions) { $halls[$division.course] = $division.hall }
+    $placements = @{}
+    foreach ($old in $Previous) {
+        foreach ($slot in $old.slots) {
+            if (-not $slot.fixed) { continue }
+            $person = $Links[[int]$slot.row]
+            if (-not $person -or $halls[$old.key] -cne $old.hall -or
+                ($old.key -cne '합반' -and $person.division -cne $old.key)) {
+                Stop-Group 'fixed_seat_changed' @{ section = $old.key; previous_row = $slot.row; line = $slot.line; column = $slot.column }
+            }
+            $key = $old.key
+            if ($old.hall -ceq $Schedule.hall) { $key = '합반' }
+            $placements[$key] += @(@{ section = $old.key; line = $slot.line; column = $slot.column; previous_row = $slot.row; person = $person })
+        }
+    }
+    return $placements
+}
+
+function Get-SeatCharts($Layouts, $Settings, $People, $Previous, $Links, [bool]$Keep, $Pins) {
     $results = [Collections.Generic.List[object]]::new()
     foreach ($layout in $Layouts) {
-        $old = @($Previous | Where-Object key -ceq $layout.key)
-        $base = $null
-        if ($old.Count -and $old[0].hall -ceq $layout.hall) { $base = $old[0] }
-        elseif (@($old[0].slots | Where-Object fixed).Count) { Stop-Group 'fixed_seat_changed' @{ section = $layout.key } }
-        $slide = @($layout.section.tables | Sort-Object { -$_.groups.Count })[0]
+        $base = @($Previous | Where-Object { $_.key -ceq $layout.key -and $_.hall -ceq $layout.hall })[0]
         $subset = $People
         if ($layout.key -cne '합반') { $subset = @($People | Where-Object division -ceq $layout.key) }
         $byRow = @{}
@@ -163,20 +188,19 @@ function Get-SeatCharts($Layouts, $Schedule, $Settings, $People, $Previous, $Lin
                 }) }
         }
         else {
-            $bands = @(Get-SeatBands $slide @($subset | Group-Object group).Count)
-            if ($base -and $Keep) { $bands = $base.bands }
+            if ($Keep -and -not $base -and $layout.key -ceq '합반') {
+                $oldHall = @($Previous | Where-Object { $_.hall -ceq $layout.hall -and -not $_.keep_seats })
+                if ($oldHall.Count -eq 1) { $base = $oldHall[0] }
+            }
+            $bands = @(Get-SeatBands $layout.hall_table @($subset | Group-Object group).Count)
+            if ($base -and $Keep -and $base.width -eq $layout.hall_table.table.width) { $bands = $base.bands }
             $width = [int]($bands | Measure-Object -Sum).Sum
-            $arrangement = New-SeatArrangement $subset $base $Links $width $bands $Keep $Settings.order
+            $arrangement = New-SeatArrangement $subset $base $Links $width $bands $Keep $Settings.order $Pins[$layout.key]
         }
         $arrangement.key = $layout.key
         $arrangement.hall = $layout.hall
         $arrangement.keep_seats = $layout.keep_seats
         $results.Add($arrangement)
-    }
-    foreach ($old in $Previous) {
-        if (-not $old.keep_seats -and $old.key -cnotin @($results | ForEach-Object { $_.key }) -and @($old.slots | Where-Object fixed).Count) {
-            Stop-Group 'fixed_seat_changed' @{ section = $old.key }
-        }
     }
     return , $results.ToArray()
 }

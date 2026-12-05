@@ -5,7 +5,7 @@ if (-not $Destination) {
     $check = Join-Path ([IO.Path]::GetTempPath()) ('seat-fixtures-' + [Guid]::NewGuid().ToString('N'))
     try {
         $null = & $PSCommandPath -Destination $check
-        if (@(Get-ChildItem -LiteralPath $check -File).Count -ne 6) { throw '자리표 시험 자료 파일 수가 다릅니다.' }
+        if (@(Get-ChildItem -LiteralPath $check -File).Count -ne 7) { throw '자리표 시험 자료 파일 수가 다릅니다.' }
         '자리표 합성 자료 생성 확인'
     }
     finally {
@@ -94,11 +94,11 @@ function New-Table($Text, $Matrix, [bool]$Header, [bool]$Labels, [bool]$Groups, 
 }
 
 $matrix = @(@(1,1,1,2,2,2),@(1,1,1,2,2,2),@(3,3,1,2,4,4),@(3,3,3,4,4,4))
-function Save-Deck([string]$Name, [bool]$Headers, [bool]$Hidden, [int]$Width = 1500000) {
+function Save-Deck([string]$Name, [bool]$Headers, [bool]$Hidden, [int]$Width = 1500000, [int]$SmallWidth = $Width) {
     $slides = @(
         (New-Title '합반' ''), (New-Table '합반' $matrix $Headers $false $true $Width), (New-Table '합반' $matrix $Headers $true $true $Width),
         (New-Title '분반(1과정)' '큰 강의장'), (New-Table '분반(1과정)' $matrix $Headers $false $false $Width),
-        (New-Title '분반(2과정)' '작은 강의장'), (New-Table '분반(2과정)' @(@(1,1,1),@(1,1,1)) $Headers $false $false $Width)
+        (New-Title '분반(2과정)' '작은 강의장'), (New-Table '분반(2과정)' @(@(1,1,1),@(1,1,1)) $Headers $false $false $SmallWidth)
     )
     $file = [IO.File]::Open((Join-Path $destinationPath $Name), 'CreateNew')
     $zip = [IO.Compression.ZipArchive]::new($file, 'Create', $false)
@@ -133,6 +133,7 @@ Save-Deck 'template.pptx' $false $false
 Save-Deck 'headings.pptx' $true $false
 Save-Deck 'lecture.pptx' $false $true
 Save-Deck 'narrow.pptx' $false $false 1200000
+Save-Deck 'hall-widths.pptx' $false $false 1500000 1100000
 
 $csv = [Collections.Generic.List[string]]::new()
 $csv.Add("이름,성별,합반 조,합반 조장,`"참가자1`n:과정 선택`",참고사항,상담순서")
