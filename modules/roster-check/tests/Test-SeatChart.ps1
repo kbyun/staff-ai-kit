@@ -317,6 +317,53 @@ try {
             Assert-SeatTest ($route.warning -and $route.targets.Count -eq 0) '자리표 업무·표 중복과 표 수준 오류는 확인 필요'
         }
     }
+    $ambiguousRouting = @'
+## 업무: 모의 행사
+## 알릴 곳
+| 알릴 곳 | 종류 |
+| --- | --- |
+| 모의 인쇄 담당 | 사람 |
+## 변경 종류별 알릴 곳
+| 변경 | 알릴 곳 | 알릴 곳(차례대로) |
+| --- | --- | --- |
+| 조 배정 확정 | | |
+| 자리표 확정 | 모의 인쇄 담당 | |
+'@
+    $targetRow = '| 자리표 확정 | 모의 인쇄 담당 |'
+    $blankRouting = $literalRouting.Replace($targetRow, '| 자리표 확정 | |')
+    $semanticRoutes = @(
+        @{ body = $literalRouting; warn = $false; count = 1 }
+        @{ body = $blankRouting; warn = $false; count = 0 }
+        @{ body = $ambiguousRouting; warn = $true; count = 0 }
+        @{ body = $literalRouting.Replace('알릴 곳(차례대로)', '알릴 곳').Replace('| 알릴 곳 | 종류 |', '| 받는 곳 | 종류 |'); warn = $false; count = 1 }
+        @{ body = $literalRouting.Replace($targetRow, '| 자리표 확정 | ,→ |'); warn = $true; count = 0 }
+        @{ body = $literalRouting.Replace($targetRow, '| 자리표 확정 | 모의 인쇄 담당, |'); warn = $true; count = 0 }
+        @{ body = "$literalRouting`n| 조 배정 확정 | |"; warn = $true; count = 0 }
+        @{ body = "$literalRouting`n| | 모의 인쇄 담당 |"; warn = $true; count = 0 }
+        @{ body = ($blankRouting -replace '(?ms)^## 알릴 곳\r?\n.*?(?=^## 변경 종류별 알릴 곳)', ''); warn = $false; count = 0 }
+    )
+    for ($caseIndex = 0; $caseIndex -lt $semanticRoutes.Count; $caseIndex++) {
+        $case = $semanticRoutes[$caseIndex]
+        $semanticWork = New-TestWork "seat-route-$caseIndex"
+        $semanticCfg = [IO.Directory]::CreateDirectory((Join-Path $semanticWork '기관설정')).FullName
+        Save-TestJson (Join-Path $semanticCfg '자리배치표_기준.json') @{ schema = 'staff-seat-chart-config/1'; order = 'roster'; print_roster = $false; routing_work = '모의 행사' }
+        Save-TestText (Join-Path $semanticCfg '연쇄순서.md') $case.body
+        $route = Read-SeatRouting $semanticWork $seatRouteSettings
+        Assert-SeatTest (([bool]$route.warning -eq $case.warn) -and $route.targets.Count -eq $case.count) "자리표 알림 열과 행 해석 $caseIndex"
+        $routeDraft = Run-SeatTest $semanticWork $roundName Draft $manualOptions
+        Assert-SeatTest ([bool]$routeDraft.checks.routing_warning -eq $case.warn) "자리표 검토 안내 $caseIndex"
+        $routeApproval = Get-TestApproval $routeDraft
+        $routeApproval.ScheduleChecked = $true
+        $routeConfirm = Run-SeatTest $semanticWork $roundName Confirm $routeApproval
+        $routeNotice = Join-Path $semanticWork $routeConfirm.notice_draft
+        $routeText = [IO.File]::ReadAllText($routeNotice)
+        $routeReceipt = (Read-JsonFile (Join-Path (Split-Path -Parent $routeNotice) 'confirmation.json') 'test_invalid').value
+        $routeStatus = Run-SeatTest $semanticWork $roundName Status
+        Assert-SeatTest ($routeConfirm.notice_target_count -eq $case.count -and $routeStatus.state -ceq 'confirmed' -and
+            $routeReceipt.notice_sha256 -ceq (Get-SeatFileHash $routeNotice) -and
+            ([bool]($routeText -cmatch '알릴 곳 확인 필요') -eq $case.warn) -and
+            ([bool]($routeText -cmatch '모의 인쇄 담당께') -eq ($case.count -eq 1))) "자리표 확정 알림과 해시 $caseIndex"
+    }
     $compact2 = New-TestWork 'compact2'
     $v1 = Run-SeatTest $compact2 $roundName Draft @{ Template = $templateFile; Manual = $compactMutable; ManualDigest = Get-SeatFileHash $compactMutable }
     Save-TestText $compactMutable $contents

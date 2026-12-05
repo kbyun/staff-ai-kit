@@ -376,20 +376,46 @@ function Read-SeatRouting($Root, $Settings) {
             $validRolesHeading = $roleHeadings.Count -eq 0 -or ($roleHeadings.Count -eq 1 -and $roleHeadings[0].valid)
             $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'
             $roles = Read-RoutingTable $lines '알릴 곳'
-            if ($validRolesHeading -and $changes -and $changes.columns.ContainsKey('변경') -and $changes.columns.ContainsKey('알릴 곳(차례대로)')) {
+            if ($validRolesHeading -and $changes -and $changes.columns.ContainsKey('변경')) {
+                $newKey = $changes.columns.ContainsKey('알릴 곳(차례대로)')
+                $oldKey = $changes.columns.ContainsKey('알릴 곳')
+                $changeNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                $validChanges = $newKey -xor $oldKey
+                foreach ($entry in $changes.entries) {
+                    $name = $entry[$changes.columns['변경']]
+                    if (-not $name -or -not $changeNames.Add($name)) { $validChanges = $false; break }
+                }
                 $rows = @($changes.entries | Where-Object { $_[$changes.columns['변경']] -ceq $Settings.routing_change })
-                if ($rows.Count -eq 1) {
-                    $warning = ''
-                    foreach ($target in ($rows[0][$changes.columns['알릴 곳(차례대로)']] -split '[,→]')) {
-                        $name = $target.Trim()
-                        if (-not $name) { continue }
-                        if (-not $roles -or -not $roles.columns.ContainsKey('알릴 곳') -or
-                            @($roles.entries | Where-Object { $_[$roles.columns['알릴 곳']] -ceq $name }).Count -ne 1 -or $name -in $targets) {
-                            $warning = '연쇄순서의 자리표 확정 줄과 알릴 곳 등록을 확인해 주세요.'
-                            $targets = @()
-                            break
+                if ($validChanges -and $rows.Count -eq 1) {
+                    $orderKey = if ($newKey) { '알릴 곳(차례대로)' } else { '알릴 곳' }
+                    $targetText = [string]$rows[0][$changes.columns[$orderKey]]
+                    $validRoles = $roleHeadings.Count -eq 0
+                    $roleNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                    if ($roles) {
+                        $newRole = $roles.columns.ContainsKey('알릴 곳')
+                        $oldRole = $roles.columns.ContainsKey('받는 곳')
+                        $validRoles = $newRole -xor $oldRole
+                        if ($validRoles) {
+                            $roleKey = if ($newRole) { '알릴 곳' } else { '받는 곳' }
+                            foreach ($entry in $roles.entries) {
+                                $name = $entry[$roles.columns[$roleKey]]
+                                if (-not $name -or -not $roleNames.Add($name)) { $validRoles = $false; break }
+                            }
                         }
-                        $targets += $name
+                    }
+                    # 명시적으로 비어 있는 수신 칸만 무알림입니다. 구분 표시로 비어 보이는 칸은 오류입니다.
+                    if ($validRoles -and $targetText -ceq '') { $warning = '' }
+                    elseif ($validRoles -and $roles) {
+                        $names = @($targetText -split '[,→]' | ForEach-Object { $_.Trim() })
+                        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                        $validTargets = $true
+                        foreach ($name in $names) {
+                            if (-not $name -or -not $roleNames.Contains($name) -or -not $seen.Add($name)) {
+                                $validTargets = $false
+                                break
+                            }
+                        }
+                        if ($validTargets -and $names.Count -gt 0) { $targets = $names; $warning = '' }
                     }
                 }
             }
