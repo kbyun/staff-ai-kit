@@ -185,25 +185,45 @@ try {
         $roomDraft.items[0].target -ceq '모의 조장용 방' -and
         -not [IO.File]::Exists((Join-Path $work '.상태/kakao-intake/sent.jsonl'))) "명시적으로 요청한 조장방 후보만 생성 (종료 $code, 응답 $($roomDraft.error))"
 
-    foreach ($mode in @('targeted','missing','ambiguous','blank-without-roles')) {
+    $line = '| 조 배정 확정 |  |'
+    $changeHeading = '## 변경 종류별 알릴 곳'
+    $header = '| 변경 | 알릴 곳(차례대로) |'
+    $separator = '| --- | --- |'
+    $roles = $routing.Substring(0, $routing.IndexOf($changeHeading, [StringComparison]::Ordinal))
+    $blankTable = "$changeHeading`n$header`n$separator`n$line"
+    $threeColumnTable = "$changeHeading`n{0}`n| --- | --- | --- |`n| 조 배정 확정 | 모의 인쇄 담당 |  |"
+    $cases = [ordered]@{
+        targeted = $routing.Replace($line, '| 조 배정 확정 | 모의 인쇄 담당, 모의 조장용 방 |')
+        missing = $routing.Replace($line, '')
+        ambiguous = $routing.Replace($line, "$line`n$line")
+        'blank-without-roles' = [regex]::Replace($routing, '(?ms)^## 알릴 곳\r?\n.*?(?=^## 변경 종류별 알릴 곳)', '')
+        'blank-legacy-header' = $routing.Replace($header, '| 변경 | 알릴 곳 |')
+        'legacy-fallback' = $routing.Replace($header, '| 변경 | 알릴 곳 |').Replace($line, '| 조배정 검토 | 모의 인쇄 담당, 모의 조장용 방 |')
+        'two-target-columns' = $roles + ($threeColumnTable -f '| 변경 | 알릴 곳(차례대로) | 알릴 곳(차례대로) |')
+        'blank-fallback' = $routing.Replace($line, '| 조배정 검토 | |')
+        'two-target-aliases' = $roles + ($threeColumnTable -f '| 변경 | 알릴 곳 | 알릴 곳(차례대로) |')
+        'malformed-duplicate' = $roles + $blankTable + "`n| 조 배정 확정 | 모의 인쇄 담당 | 추가 칸 |"
+        'short-data-row' = $roles + $blankTable + "`n| 다른 변경 |"
+        'mismatched-separator' = $roles + $blankTable.Replace($separator, '| --- | --- | --- |')
+        'invalid-separator' = $roles + $blankTable.Replace($separator, '| --- | -- |')
+        'missing-change-column' = $roles + $blankTable.Replace($header, '| 잘못된 변경 이름 | 알릴 곳(차례대로) |')
+        'missing-target-column' = $roles + $blankTable.Replace($header, '| 변경 | 잘못된 머리글 |')
+        'duplicate-table' = $roles + $blankTable + "`n`n#" + $blankTable.Replace($line, '| 조 배정 확정 | 모의 인쇄 담당 |')
+    }
+    foreach ($mode in $cases.Keys) {
         $work = New-Work $mode
-        $line = '| 조 배정 확정 |  |'
-        $text = switch ($mode) {
-            'targeted' { $routing.Replace($line, '| 조 배정 확정 | 모의 인쇄 담당, 모의 조장용 방 |') }
-            'missing' { $routing.Replace($line, '') }
-            'ambiguous' { $routing.Replace($line, "$line`n$line") }
-            'blank-without-roles' { [regex]::Replace($routing, '(?ms)^## 알릴 곳\r?\n.*?(?=^## 변경 종류별 알릴 곳)', '') }
-        }
+        $text = $cases[$mode]
         Write-FakeText (Join-Path $work '기관설정/연쇄순서.md') $text 'utf8'
         $candidate = Run-Workflow $groupTool $work Draft (New-GroupOptions $work)
         $confirmation = Run-Workflow $groupTool $work Confirm (New-Approval $candidate)
-        if ($mode -ceq 'blank-without-roles') { Check-NewReceipt $work $confirmation $candidate; continue }
+        if ($mode -cin @('blank-without-roles','blank-legacy-header')) { Check-NewReceipt $work $confirmation $candidate; continue }
+        Check ([bool]$confirmation.notice_draft) "$mode 알림 후보 파일 경로"
         $notice = Join-Path $work $confirmation.notice_draft
         $draft = [IO.File]::ReadAllText($notice)
         $record = Read-ResultJson (Join-Path $work $confirmation.confirmation)
         Check ($record.notice_sha256 -ceq (Get-ResultHash $notice) -and
             (Run-Workflow $groupTool $work Status).confirmed_current) "$mode 수신 행의 기존 알림 파일 해시"
-        if ($mode -ceq 'targeted') {
+        if ($mode -cin @('targeted','legacy-fallback')) {
             Check ($confirmation.routing.problem -ceq '' -and
                 ($confirmation.routing.targets.name -join ',') -ceq '모의 인쇄 담당,모의 조장용 방' -and
                 $draft -cmatch '## 1\. 모의 인쇄 담당 \(사람\)' -and $draft -cmatch '## 2\. 모의 조장용 방 \(방\)' -and
@@ -212,6 +232,9 @@ try {
         else {
             Check ($confirmation.routing.problem -and $confirmation.routing.targets.Count -eq 0 -and
                 $draft -cmatch '알릴 곳 확인 필요' -and $draft -cmatch '공통 초안') "$mode 행의 기존 경고와 공통 초안"
+            if ($mode -ceq 'blank-fallback') {
+                Check ($confirmation.routing.problem -cmatch '「조 배정 확정」 줄이 없음') '빈 폴백은 정확한 변경 이름 누락으로 안내'
+            }
         }
     }
 

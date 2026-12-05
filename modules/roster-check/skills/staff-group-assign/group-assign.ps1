@@ -4865,11 +4865,19 @@ function Read-RoutingTable([string[]]$Lines, [string]$Title) {
         $rows.Add(@($line.Split('|') | ForEach-Object { $_.Trim() }))
         $index++
     }
-    if ($rows.Count -lt 2 -or @($rows[1] | Where-Object { $_ -cnotmatch '\A:?-{3,}:?\z' }).Count) { return $null }
+    if ($rows.Count -lt 2 -or $rows[0].Count -ne $rows[1].Count -or
+        @($rows[1] | Where-Object { $_ -cnotmatch '\A:?-{3,}:?\z' }).Count -gt 0) { return $null }
     $columns = @{}
-    for ($i = 0; $i -lt $rows[0].Count; $i++) { $columns[$rows[0][$i]] = $i }
+    for ($i = 0; $i -lt $rows[0].Count; $i++) {
+        $name = $rows[0][$i]
+        if ($columns.ContainsKey($name)) { return $null }
+        $columns.Add($name, $i)
+    }
     $entries = New-Object System.Collections.Generic.List[object]
-    for ($i = 2; $i -lt $rows.Count; $i++) { if ($rows[$i].Count -eq $rows[0].Count) { $entries.Add($rows[$i]) } }
+    for ($i = 2; $i -lt $rows.Count; $i++) {
+        if ($rows[$i].Count -ne $columns.Count) { return $null }
+        $entries.Add($rows[$i])
+    }
     return @{ columns = $columns; entries = $entries }
 }
 
@@ -4900,37 +4908,49 @@ function Get-Routing([string]$Work, $Config) {
     $end = $text.Length
     if ($nextWork.Success) { $end = $start + 1 + $nextWork.Index }
     $lines = $text.Substring($start, $end - $start) -split "\r?\n"
-    $roles = Read-RoutingTable $lines '알릴 곳'
     $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'
-    $views = Read-RoutingTable $lines '변경 종류별로 보는 곳'
-    $order = Read-RoutingTable $lines '고치는 순서'
+    if (-not $changes) { $result.problem = '「변경 종류별 알릴 곳」 표가 없거나 형식이 다름'; return $result }
     $orderKey = '알릴 곳(차례대로)'
-    $row = @()
-    if ($changes) {
-        if (-not $changes.columns.ContainsKey($orderKey)) { $orderKey = '알릴 곳' }
-        if ($changes.columns.ContainsKey('변경') -and $changes.columns.ContainsKey($orderKey)) {
-            $row = @($changes.entries | Where-Object { $_[$changes.columns['변경']] -ceq $Config.routing_change })
-        }
+    if ($changes.columns.ContainsKey($orderKey) -and $changes.columns.ContainsKey('알릴 곳')) {
+        $result.problem = '「변경 종류별 알릴 곳」 표에 같은 뜻의 알릴 곳 칸이 두 개 있음'
+        return $result
     }
-    $result.suppress_draft = $row.Count -eq 1 -and $row[0][$changes.columns[$orderKey]] -ceq ''
-    $roleKey = '알릴 곳'
-    if (-not $result.suppress_draft) {
-        if (-not $roles -or -not $changes) { $result.problem = '「알릴 곳」 또는 「변경 종류별 알릴 곳」 표가 없음'; return $result }
-        if (-not $roles.columns.ContainsKey($roleKey)) { $roleKey = '받는 곳' }
-        if (-not $roles.columns.ContainsKey($roleKey) -or -not $changes.columns.ContainsKey('변경') -or -not $changes.columns.ContainsKey($orderKey)) {
-            $result.problem = '알릴 곳 표의 칸 이름이 다름'; return $result
-        }
+    if (-not $changes.columns.ContainsKey($orderKey)) { $orderKey = '알릴 곳' }
+    if (-not $changes.columns.ContainsKey('변경') -or -not $changes.columns.ContainsKey($orderKey)) {
+        $result.problem = '「변경 종류별 알릴 곳」 표의 칸 이름이 다름'
+        return $result
     }
+
     $wanted = $Config.routing_change
-    if ($row.Count -ne 1) {
-        $row = @($changes.entries | Where-Object { ($_[$changes.columns['변경']] -replace '\s', '') -match '조배정' })
+    $missingRow = '「변경 종류별 알릴 곳」에 「{0}」 줄이 없음' -f $wanted
+    $changeColumn = $changes.columns['변경']
+    $row = @($changes.entries | Where-Object { $_[$changeColumn] -ceq $wanted })
+    if ($row.Count -gt 1) {
+        $result.problem = '「변경 종류별 알릴 곳」에 「{0}」 줄이 두 개 이상 있음' -f $wanted
+        return $result
     }
-    if ($row.Count -ne 1) { $result.problem = ('「변경 종류별 알릴 곳」에 「{0}」 줄이 없음' -f $wanted); return $result }
-    $changeName = $row[0][$changes.columns['변경']]
+    $exact = $row.Count -eq 1
+    if (-not $exact) {
+        $row = @($changes.entries | Where-Object { ($_[$changeColumn] -replace '\s', '') -match '조배정' })
+    }
+    if ($row.Count -ne 1) { $result.problem = $missingRow; return $result }
+    $changeName = $row[0][$changeColumn]
+    $targetText = $row[0][$changes.columns[$orderKey]]
+    $result.suppress_draft = $exact -and $targetText -ceq ''
+    $targetNames = @($targetText -split '[,→]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $result.suppress_draft) {
+        if ($targetNames.Count -eq 0) {
+            $result.problem = if ($exact) { '「변경 종류별 알릴 곳」 표에서 알릴 곳 이름을 확인해 주세요' } else { $missingRow }
+            return $result
+        }
+        $roles = Read-RoutingTable $lines '알릴 곳'
+        if (-not $roles) { $result.problem = '「알릴 곳」 표가 없거나 형식이 다름'; return $result }
+        $roleKey = if ($roles.columns.ContainsKey('알릴 곳')) { '알릴 곳' } else { '받는 곳' }
+        if (-not $roles.columns.ContainsKey($roleKey)) { $result.problem = '알릴 곳 표의 칸 이름이 다름'; return $result }
+    }
+
     $targets = New-Object System.Collections.Generic.List[object]
-    foreach ($name in ($row[0][$changes.columns[$orderKey]] -split '[,→]')) {
-        $name = $name.Trim()
-        if (-not $name) { continue }
+    foreach ($name in $targetNames) {
         $info = @($roles.entries | Where-Object { $_[$roles.columns[$roleKey]] -ceq $name })
         $target = [ordered]@{ name = $name; kind = '확인 필요'; include = ''; exclude = '' }
         if ($info.Count -eq 1) {
@@ -4941,6 +4961,8 @@ function Get-Routing([string]$Work, $Config) {
         $targets.Add($target)
     }
     $result.targets = $targets.ToArray()
+    $views = Read-RoutingTable $lines '변경 종류별로 보는 곳'
+    $order = Read-RoutingTable $lines '고치는 순서'
     $steps = New-Object System.Collections.Generic.List[string]
     if ($views -and $views.columns.ContainsKey('변경') -and $views.columns.ContainsKey('보는 순서')) {
         $view = @($views.entries | Where-Object { $_[$views.columns['변경']] -ceq $changeName })

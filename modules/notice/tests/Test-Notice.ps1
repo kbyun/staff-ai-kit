@@ -808,6 +808,48 @@ $tests = [ordered]@{
         New-FixtureFile $chainPath ($chainText.Replace('| 시간 | 방 | 꺼진 방 | 바뀌면 | 연락처 |', '| 시간 | 방 | 조장방 | 바뀌면 | 연락처 |'))
         $null = Invoke-NoticeTest $arg 2 'table_invalid'
     }
+    N36 = {
+        $chainPath = '기관설정/연쇄순서.md'
+        $changeHeading = '## 변경 종류별 알릴 곳'
+        $header = '| 알릴 곳(차례대로) | 변경 |'
+        $row = '| 조장방 → 행정 담당 | 분반 변동 |'
+        $blankRow = '| | 분반 변동 |'
+        $blankChain = $chainText.Replace($row, $blankRow)
+        $secondTable = "### 변경 종류별 알릴 곳`n$header`n|---|---|`n$row"
+        $threeColumnTable = "$changeHeading`n{0}`n|---|---|---|`n| 조장방 | | 분반 변동 |"
+        $roles = $chainText.Substring(0, $chainText.IndexOf($changeHeading, [StringComparison]::Ordinal))
+        $duplicateTable = $blankChain + "`n`n$secondTable"
+        $invalidChains = [ordered]@{
+            '중복 변경 표 제목' = $duplicateTable
+            '중복 받는 곳 표 제목' = "$blankChain`n`n## 알릴 곳"
+            '중복 수신 열' = $roles + ($threeColumnTable -f '| 알릴 곳(차례대로) | 알릴 곳(차례대로) | 변경 |')
+            '같은 뜻의 두 수신 열' = $roles + ($threeColumnTable -f '| 알릴 곳 | 알릴 곳(차례대로) | 변경 |')
+            '칸이 더 붙은 중복 변경 행' = $blankChain + "`n| 조장방 | 분반 변동 | 추가 칸 |"
+        }
+        foreach ($case in $invalidChains.Keys) {
+            New-FixtureFile $chainPath $invalidChains[$case]
+            foreach ($action in @('targets','change-start')) {
+                $result = Invoke-NoticeTest @{ Action = $action; Work = $workName; Change = '분반 변동' } 2 'table_invalid'
+                Assert-NoticeEqual ($result.result -ceq 'no_targets') $false "$case 빈 수신 성공을 반환하지 않음"
+            }
+            Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '결과'))) $false "$case 초안 및 발신 결과 없음"
+            Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '.상태/notice'))) $false "$case 공지 상태 없음"
+        }
+        New-FixtureFile $chainPath ($blankChain.Replace($header, '| 알릴 곳 | 변경 |') + "`n`n## 업무: 별도 가상 업무`n$secondTable")
+        $result = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '분반 변동' }
+        Assert-NoticeEqual $result.result 'no_targets' '다른 업무의 제목과 구식 수신 열은 정상 빈 행에 영향 없음'
+
+        New-FixtureFile $chainPath $chainText
+        $draft = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = '분반 변동' } 1
+        Update-FixtureDraft $draft '가상 조 안내가 바뀌었습니다.'
+        Update-FixtureDraft $draft '가상 기록을 갱신해 주세요.' 2
+        $null = Get-FixtureCheck $draft 0
+        New-FixtureFile $chainPath $duplicateTable
+        Assert-NoticeFinding (Get-FixtureCheck $draft 1) 'draft_basis_changed'
+        $null = Invoke-NoticeTest @{ Action = 'make-list'; Dir = $draft.dir; Items = '1' } 2 'item_blocked'
+        $null = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; RefreshBasis = $true } 2 'table_invalid'
+        Assert-NoticeEqual @([IO.Directory]::GetDirectories((Join-Path $root '결과/공지/변동'))).Count 1 '잘못된 표로 새 후보가 생기지 않음'
+    }
     N17 = {
         $result = Get-FixtureDraft '1,2,3,4,5,6'
         $arg = @{ Action = 'make-list'; Dir = $result.dir; Items = '1,99' }
@@ -1116,7 +1158,7 @@ try {
         $script:testName = $key
         $root = Join-Path $outer "합성_$key"
         $null = [IO.Directory]::CreateDirectory($root)
-        if ($key -cnotin @('N1','N2','N15','N20','N34','N35')) {
+        if ($key -cnotin @('N1','N2','N15','N20','N34','N35','N36')) {
             $fixture = New-FixtureBundle
             $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
             Set-FixtureSession

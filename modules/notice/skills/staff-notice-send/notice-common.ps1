@@ -957,14 +957,19 @@ function Get-NoticeMarkdownBody {
 function Read-NoticeTable {
     param([string[]]$Lines, [string]$Title)
     $heading = '^#{2,3} ' + [regex]::Escape($Title) + '\z'
-    $rows = [Collections.Generic.List[object]]::new()
-    $index = 0
-    while ($index -lt $Lines.Count -and $Lines[$index] -cnotmatch $heading) { $index++ }
-    $index++
-    while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*(?:>|$)') { $index++ }
-    if ($index -ge $Lines.Count -or $Lines[$index] -notmatch '^\s*\|') {
+    $index = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -cnotmatch $heading) { continue }
+        if ($index -ge 0) { Stop-Notice 'table_invalid' "연쇄순서의 같은 업무에 「$Title」 제목이 두 번 이상 있습니다." }
+        $index = $i + 1
+    }
+    if ($index -ge 0) {
+        while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*(?:>|$)') { $index++ }
+    }
+    if ($index -lt 0 -or $index -ge $Lines.Count -or $Lines[$index] -notmatch '^\s*\|') {
         Stop-Notice 'table_missing' "연쇄순서에서 「$Title」 표를 찾지 못했습니다."
     }
+    $rows = [Collections.Generic.List[object]]::new()
     while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*\|') {
         $line = $Lines[$index].Trim()
         if ($line.Contains('\|')) { Stop-Notice 'table_invalid' "「$Title」 표의 칸에 세로줄을 넣을 수 없습니다." }
@@ -1027,6 +1032,9 @@ function Get-NoticeChain {
     $changes = New-NoticeMap
     if (-not $TargetsOnly) {
         $table = Read-NoticeTable $lines '변경 종류별 알릴 곳'
+        if ($table.columns.ContainsKey('알릴 곳(차례대로)') -and $table.columns.ContainsKey('알릴 곳')) {
+            Stop-Notice 'table_invalid' '변경 표의 「알릴 곳」과 「알릴 곳(차례대로)」 중 하나만 써 주세요.'
+        }
         $targetKey = if ($table.columns.ContainsKey('알릴 곳(차례대로)')) { '알릴 곳(차례대로)' } else { '알릴 곳' }
         if (-not $table.columns.ContainsKey($targetKey) -or -not $table.columns.ContainsKey('변경')) {
             Stop-Notice 'table_invalid' '변경 표에 「변경」과 「알릴 곳(차례대로)」 칸을 넣어 주세요.'
