@@ -1034,8 +1034,14 @@ function Get-NoticeChain {
         $changeNames = @(foreach ($entry in $table.entries) {
             $name = $entry['변경']
             if (-not $name -or $changes.ContainsKey($name)) { Stop-Notice 'table_invalid' '변경 이름을 확인해 주세요. 같은 이름은 한 번만 씁니다.' }
+            $targetText = $entry[$targetKey]
+            if ($targetText -ceq '') {
+                $changes.Add($name, @())
+                $name
+                continue
+            }
             $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-            $orderedTargets = @(foreach ($target in ($entry[$targetKey] -split '[,→]')) {
+            $orderedTargets = @(foreach ($target in ($targetText -split '[,→]')) {
                 $target = $target.Trim()
                 if (-not $targets.ContainsKey($target)) { Stop-Notice 'target_unknown' "알릴 곳 표에서 「$target」을 찾지 못했습니다." }
                 if (-not $seen.Add($target)) { Stop-Notice 'table_invalid' "「$name」 변경에 같은 알릴 곳이 두 번 있습니다." }

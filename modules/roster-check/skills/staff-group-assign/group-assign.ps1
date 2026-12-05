@@ -4557,18 +4557,28 @@ function Read-Version([string]$Work, [string]$RoundName, [string]$VersionName, [
 function Assert-ConfirmationReceipt($Work, [string]$RoundName, $Confirmed, $Version) {
     $dir = Join-Path (Join-Path (Get-ResultRoundDir $Work $RoundName $false) '확정') $Version.version
     if (-not (Get-SafeItem $dir $true $true)) { Stop-Group 'version_changed' }
-    $notice = Read-LocalBytes (Join-Path $dir '알림초안_후보.md') 'version_changed'
+    $noticePath = Join-Path $dir '알림초안_후보.md'
     $path = Join-Path $dir 'confirmation.json'
     if (-not $Confirmed.receipt_sha256) {
-        # 0.6.1 확정에는 별도 확인 파일이 없으며 상태 기록의 review.json 해시가 기준입니다.
-        if (Get-SafeItem $path $false $true) { Stop-Group 'version_changed' }
+        # 0.6.1 확정은 상태에 기록된 review.json 해시를 쓰고 알림 파일의 존재만 확인합니다.
+        if ($Version.review.division -or (Get-SafeItem $path $false $true)) { Stop-Group 'version_changed' }
+        $null = Read-LocalBytes $noticePath 'version_changed'
         return
     }
     $file = Read-JsonFile $path 'version_changed'
     $receipt = $file.value
     if ($file.hash -cne $Confirmed.receipt_sha256 -or $receipt.schema -cne 'staff-group-assign-confirmation/1' -or
         $receipt.round -cne $RoundName -or $receipt.version -cne $Version.version -or $receipt.digest -cne $Version.digest -or
-        $receipt.csv_sha256 -cne $Version.csv_sha256 -or $receipt.notice_sha256 -cne $notice.hash) { Stop-Group 'version_changed' }
+        $receipt.csv_sha256 -cne $Version.csv_sha256 -or
+        $null -eq $receipt.PSObject.Properties['division'] -or $null -eq $receipt.PSObject.Properties['roster_change'] -or
+        $null -eq $receipt.PSObject.Properties['notice_sha256']) { Stop-Group 'version_changed' }
+    if ($null -eq $receipt.notice_sha256) {
+        if (Get-SafeItem $noticePath $false $true) { Stop-Group 'version_changed' }
+    }
+    else {
+        $notice = Read-LocalBytes $noticePath 'version_changed'
+        if ($receipt.notice_sha256 -isnot [string] -or $receipt.notice_sha256 -cne $notice.hash) { Stop-Group 'version_changed' }
+    }
 }
 
 function Assert-ContinuationAnchor($Review, $Previous) {
@@ -4864,7 +4874,7 @@ function Read-RoutingTable([string[]]$Lines, [string]$Title) {
 }
 
 function Get-Routing([string]$Work, $Config) {
-    $result = @{ source = 'none'; work = ''; targets = @(); steps = @(); problem = '연쇄순서를 찾지 못함' }
+    $result = @{ source = 'none'; work = ''; targets = @(); steps = @(); problem = '연쇄순서를 찾지 못함'; suppress_draft = $false }
     $path = $null
     foreach ($choice in @(@{ source = 'institution'; path = (Join-Path (Join-Path $Work '기관설정') '연쇄순서.md') },
             @{ source = 'personal'; path = (Join-Path (Join-Path $Work '내설정') '연쇄순서.md') },
@@ -4894,16 +4904,24 @@ function Get-Routing([string]$Work, $Config) {
     $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'
     $views = Read-RoutingTable $lines '변경 종류별로 보는 곳'
     $order = Read-RoutingTable $lines '고치는 순서'
-    if (-not $roles -or -not $changes) { $result.problem = '「알릴 곳」 또는 「변경 종류별 알릴 곳」 표가 없음'; return $result }
-    $roleKey = '알릴 곳'
-    if (-not $roles.columns.ContainsKey($roleKey)) { $roleKey = '받는 곳' }
     $orderKey = '알릴 곳(차례대로)'
-    if (-not $changes.columns.ContainsKey($orderKey)) { $orderKey = '알릴 곳' }
-    if (-not $roles.columns.ContainsKey($roleKey) -or -not $changes.columns.ContainsKey('변경') -or -not $changes.columns.ContainsKey($orderKey)) {
-        $result.problem = '알릴 곳 표의 칸 이름이 다름'; return $result
+    $row = @()
+    if ($changes) {
+        if (-not $changes.columns.ContainsKey($orderKey)) { $orderKey = '알릴 곳' }
+        if ($changes.columns.ContainsKey('변경') -and $changes.columns.ContainsKey($orderKey)) {
+            $row = @($changes.entries | Where-Object { $_[$changes.columns['변경']] -ceq $Config.routing_change })
+        }
+    }
+    $result.suppress_draft = $row.Count -eq 1 -and $row[0][$changes.columns[$orderKey]] -ceq ''
+    $roleKey = '알릴 곳'
+    if (-not $result.suppress_draft) {
+        if (-not $roles -or -not $changes) { $result.problem = '「알릴 곳」 또는 「변경 종류별 알릴 곳」 표가 없음'; return $result }
+        if (-not $roles.columns.ContainsKey($roleKey)) { $roleKey = '받는 곳' }
+        if (-not $roles.columns.ContainsKey($roleKey) -or -not $changes.columns.ContainsKey('변경') -or -not $changes.columns.ContainsKey($orderKey)) {
+            $result.problem = '알릴 곳 표의 칸 이름이 다름'; return $result
+        }
     }
     $wanted = $Config.routing_change
-    $row = @($changes.entries | Where-Object { $_[$changes.columns['변경']] -ceq $wanted })
     if ($row.Count -ne 1) {
         $row = @($changes.entries | Where-Object { ($_[$changes.columns['변경']] -replace '\s', '') -match '조배정' })
     }
@@ -4943,20 +4961,7 @@ function Get-Routing([string]$Work, $Config) {
     return $result
 }
 
-function Invoke-Confirm([string]$Work, [string]$RoundName) {
-    $state = Open-RoundState $Work $RoundName $false
-    if (-not $state -or -not $state.state -or $state.state.phase -cne 'pending' -or
-        $state.state.version -cne $script:Opt.Version -or $state.state.digest -cne $script:Opt.Digest) { Stop-Group 'review_not_current' }
-    $record = Get-StateRecord $state.state
-    $current = Read-Version $Work $RoundName $script:Opt.Version $script:Opt.Digest
-    if (-not (Test-Basis $Work $RoundName $record $current.review)) {
-        $null = Write-RoundEvent $state 'invalidated' $record
-        Stop-Group 'basis_changed'
-    }
-    $confirmed = Read-ConfirmedVersion $Work $RoundName $state $false
-    $null = Get-ContinuationAnchor $Work $RoundName $current $confirmed
-    $config = Read-GroupConfig $Work
-    $routing = Get-Routing $Work $config
+function New-GroupNotice([string]$RoundName, $Current, $Routing, [string]$Folder, [bool]$HasNotice) {
     $decision = $current.review.decision
     $sizes = @($decision.by_course | Where-Object { $_.groups -gt 0 } | ForEach-Object { '{0} {1}({2}, 조당 {3})' -f $_.course, $_.group_range, ('{0}명' -f $_.people), $_.sizes })
     # 조당 인원은 확정 버전의 실제 배정에서 셉니다.
@@ -4968,7 +4973,6 @@ function Invoke-Confirm([string]$Work, [string]$RoundName) {
     if (($allCaps | Measure-Object -Minimum).Minimum -ne ($allCaps | Measure-Object -Maximum).Maximum) {
         $capText = '{0}~{1}명' -f ($allCaps | Measure-Object -Minimum).Minimum, ($allCaps | Measure-Object -Maximum).Maximum
     }
-    $folder = '결과/조배정/{0}/{1}' -f $RoundName, $current.version
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add(('# {0} 조 배정 확정 — 알림 초안 후보' -f $RoundName))
     $lines.Add('')
@@ -5010,18 +5014,43 @@ function Invoke-Confirm([string]$Work, [string]$RoundName) {
         foreach ($step in $routing.steps) { $lines.Add('- ' + $step) }
         $lines.Add('')
     }
+    if ($hasNotice) { $lines.Add('공지 도우미가 설치돼 있습니다. 단톡방에 알릴 글은 공지 도우미로 이어서 검토하고, 보낼지 따로 정합니다.') }
+    return (($lines.ToArray()) -join "`r`n") + "`r`n"
+}
+
+function Invoke-Confirm([string]$Work, [string]$RoundName) {
+    $state = Open-RoundState $Work $RoundName $false
+    if (-not $state -or -not $state.state -or $state.state.phase -cne 'pending' -or
+        $state.state.version -cne $script:Opt.Version -or $state.state.digest -cne $script:Opt.Digest) { Stop-Group 'review_not_current' }
+    $record = Get-StateRecord $state.state
+    $current = Read-Version $Work $RoundName $script:Opt.Version $script:Opt.Digest
+    if (-not (Test-Basis $Work $RoundName $record $current.review)) {
+        $null = Write-RoundEvent $state 'invalidated' $record
+        Stop-Group 'basis_changed'
+    }
+    $confirmed = Read-ConfirmedVersion $Work $RoundName $state $false
+    $null = Get-ContinuationAnchor $Work $RoundName $current $confirmed
+    $config = Read-GroupConfig $Work
+    $routing = Get-Routing $Work $config
+    $folder = '결과/조배정/{0}/{1}' -f $RoundName, $current.version
     $noticeSkill = Join-Path (Split-Path -Parent $PSScriptRoot) 'staff-notice-send'
     $hasNotice = [IO.Directory]::Exists($noticeSkill)
-    if ($hasNotice) { $lines.Add('공지 도우미가 설치돼 있습니다. 단톡방에 알릴 글은 공지 도우미로 이어서 검토하고, 보낼지 따로 정합니다.') }
-    $text = (($lines.ToArray()) -join "`r`n") + "`r`n"
+    $files = [ordered]@{}
+    $noticePath = $null
+    $noticeHash = $null
+    if (-not $routing.suppress_draft) {
+        $noticeBytes = ConvertTo-TextBytes (New-GroupNotice $RoundName $current $routing $folder $hasNotice)
+        $files['알림초안_후보.md'] = $noticeBytes
+        $noticeHash = Get-Hash $noticeBytes
+        $noticePath = '결과/조배정/{0}/확정/{1}/알림초안_후보.md' -f $RoundName, $current.version
+    }
     $roundDir = Get-ResultRoundDir $Work $RoundName $false
     $confirmRoot = Get-Folder $roundDir '확정' $true
     $target = Join-Path $confirmRoot $current.version
-    $noticeBytes = ConvertTo-TextBytes $text
     $receipt = [ordered]@{
         schema = 'staff-group-assign-confirmation/1'; round = $RoundName; version = $current.version
         digest = $current.digest; csv_sha256 = $current.csv_sha256; division = $current.review.division
-        roster_change = $current.review.roster_change; notice_sha256 = (Get-Hash $noticeBytes)
+        roster_change = $current.review.roster_change; notice_sha256 = $noticeHash
     }
     $receiptBytes = ConvertTo-TextBytes ((ConvertTo-StableJson $receipt) + "`n")
     $record.confirmed = [ordered]@{ version = $current.version; digest = $current.digest; receipt_sha256 = (Get-Hash $receiptBytes) }
@@ -5030,29 +5059,20 @@ function Invoke-Confirm([string]$Work, [string]$RoundName) {
         $null = Write-RoundEvent $state 'invalidated' $record
         Stop-Group 'basis_changed'
     }
-    $stage = Join-Path $confirmRoot ('.building-' + [Guid]::NewGuid().ToString('N'))
     if (Get-SafeItem $target $true $true) {
         # 기록을 쓰기 직전에 중단되었다면 같은 내용으로 저장된 확인 폴더만 이어받습니다.
         Assert-ConfirmationReceipt $Work $RoundName $record.confirmed $current
     }
     else {
-        $null = [IO.Directory]::CreateDirectory($stage)
-        try {
-            Write-NewBytes (Join-Path $stage '알림초안_후보.md') $noticeBytes
-            Write-NewBytes (Join-Path $stage 'confirmation.json') $receiptBytes
-            [IO.Directory]::Move($stage, $target)
-        }
-        catch {
-            if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
-            throw
-        }
+        $files['confirmation.json'] = $receiptBytes
+        $null = Write-VersionFolder $confirmRoot $current.version $files
     }
     $null = Write-RoundEvent $state 'confirmed' $record
     return [ordered]@{
         state = 'confirmed'; round = $RoundName; version = $current.version; digest = $current.digest; folder = $folder
         confirmed_current = $true; confirmed = $record.confirmed; roster_change = $current.review.roster_change
         confirmation = ('결과/조배정/{0}/확정/{1}/confirmation.json' -f $RoundName, $current.version)
-        notice_draft = ('결과/조배정/{0}/확정/{1}/알림초안_후보.md' -f $RoundName, $current.version)
+        notice_draft = $noticePath
         routing = [ordered]@{ source = $routing.source; work = $routing.work; targets = (Get-Items $routing.targets); steps = (Get-Items $routing.steps); problem = $routing.problem }
         notice_module = $hasNotice; delivery = 'not_sent'
     }

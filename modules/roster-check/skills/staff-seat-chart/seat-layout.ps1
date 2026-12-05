@@ -103,6 +103,66 @@ function Get-SeatRowEdges($Slots, $Hall, [string]$Edge) {
     }
 }
 
+function Switch-SeatLineAge($From, $To, [string]$Gender) {
+    $older = $From.older[$Gender][0]
+    $other = $To.other[$Gender][-1]
+    $From.older[$Gender].RemoveAt(0)
+    $To.other[$Gender].RemoveAt($To.other[$Gender].Count - 1)
+    $To.older[$Gender].Add($older)
+    $From.other[$Gender].Add($other)
+    $From.members.Remove($older)
+    $To.members.Remove($other)
+    $To.members[$older] = $true
+    $From.members[$other] = $true
+    $From.older_count--
+    $To.older_count++
+}
+
+function Set-SeatLineAges($Lines) {
+    $genders = @('남','여')
+    $otherGender = @{ '남' = '여'; '여' = '남' }
+    # 뒤에서부터 남자, 앞에서부터 여자를 채우므로 두 성별이 함께 있는 줄은 최대 하나입니다.
+    $boundary = $null
+    foreach ($line in $Lines) {
+        if (($line.older['남'].Count + $line.other['남'].Count) -and
+            ($line.older['여'].Count + $line.other['여'].Count)) { $boundary = $line; break }
+    }
+    foreach ($line in $Lines) {
+        while ($line.older_count -lt $line.edges.Count) {
+            $donors = @{}
+            foreach ($donor in $Lines) {
+                if ($donor.older_count -le $donor.edges.Count) { continue }
+                foreach ($gender in $genders) {
+                    if (-not $donors.ContainsKey($gender) -and $donor.older[$gender].Count) { $donors[$gender] = $donor }
+                }
+            }
+            if (-not $donors.Count) { return }
+            $moved = $false
+            foreach ($gender in $genders) {
+                if (-not $line.other[$gender].Count -or -not $donors.ContainsKey($gender)) { continue }
+                Switch-SeatLineAge $donors[$gender] $line $gender
+                $moved = $true
+                break
+            }
+            if ($moved) { continue }
+            # 같은 성별을 바로 데려올 수 없다면 경계 줄에서 한 성별을 내보내고
+            # 다른 성별의 연령2를 받습니다. 성별 모름은 줄을 옮기지 않습니다.
+            if ($boundary -and $line -ne $boundary) {
+                foreach ($gender in $genders) {
+                    if (-not $line.other[$gender].Count -or -not $boundary.older[$gender].Count) { continue }
+                    $replacement = $otherGender[$gender]
+                    if (-not $boundary.other[$replacement].Count -or -not $donors.ContainsKey($replacement)) { continue }
+                    Switch-SeatLineAge $boundary $line $gender
+                    Switch-SeatLineAge $donors[$replacement] $boundary $replacement
+                    $moved = $true
+                    break
+                }
+            }
+            if (-not $moved) { break }
+        }
+    }
+}
+
 function Set-SeatEdgeOrder($Slots, $People, $Retained, $OlderRows, $Hall, [string]$Edge) {
     foreach ($group in ($People | Group-Object group)) {
         $pending = @($group.Group | Where-Object { -not $Retained.ContainsKey([int]$_.row) })
@@ -110,7 +170,13 @@ function Set-SeatEdgeOrder($Slots, $People, $Retained, $OlderRows, $Hall, [strin
         $lines = @(foreach ($line in ($Slots | Where-Object owner -eq ([int]$group.Name) | Group-Object line | Sort-Object { [int]$_.Name })) {
             $openSeats = @($line.Group | Where-Object { $_.row -and -not $Retained.ContainsKey([int]$_.row) } | Sort-Object column)
             if ($openSeats.Count) {
-                @{ slots = $line.Group; open = $openSeats; members = @{} }
+                $openColumns = @($openSeats.column)
+                @{
+                    open = $openSeats; members = @{}; older_count = 0
+                    edges = @(Get-SeatRowEdges $line.Group $Hall $Edge | Where-Object { $_.column -in $openColumns })
+                    older = @{ '남' = [Collections.Generic.List[int]]::new(); '여' = [Collections.Generic.List[int]]::new() }
+                    other = @{ '남' = [Collections.Generic.List[int]]::new(); '여' = [Collections.Generic.List[int]]::new() }
+                }
             }
         })
         $backFirst = $lines.Clone()
@@ -122,25 +188,29 @@ function Set-SeatEdgeOrder($Slots, $People, $Retained, $OlderRows, $Hall, [strin
             $placed = 0
             foreach ($line in $availableLines) {
                 while ($placed -lt $members.Count -and $line.members.Count -lt $line.open.Count) {
-                    $line.members[[int]$members[$placed].row] = $true
+                    $row = [int]$members[$placed].row
+                    $line.members[$row] = $true
+                    if ($OlderRows.ContainsKey($row)) {
+                        $line.older_count++
+                        if ($gender -cne '모름') { $line.older[$gender].Add($row) }
+                    }
+                    elseif ($gender -cne '모름') { $line.other[$gender].Add($row) }
                     $placed++
                 }
                 if ($placed -eq $members.Count) { break }
             }
         }
+        Set-SeatLineAges $lines
         foreach ($line in $lines) {
             $members = @($pending | Where-Object { $line.members.ContainsKey([int]$_.row) })
             $older = @($members | Where-Object { $OlderRows.ContainsKey([int]$_.row) })
             $usedRows = @{}
             $usedColumns = @{}
-            if ($older.Count) {
-                $openColumns = @($line.open.column)
-                foreach ($slot in @(Get-SeatRowEdges $line.slots $Hall $Edge | Where-Object { $_.column -in $openColumns })) {
-                    if ($usedRows.Count -eq $older.Count) { break }
-                    $slot.row = $older[$usedRows.Count].row
-                    $usedRows[[int]$slot.row] = $true
-                    $usedColumns[[int]$slot.column] = $true
-                }
+            foreach ($slot in $line.edges) {
+                if ($usedRows.Count -eq $older.Count) { break }
+                $slot.row = $older[$usedRows.Count].row
+                $usedRows[[int]$slot.row] = $true
+                $usedColumns[[int]$slot.column] = $true
             }
             $remaining = @($members | Where-Object { -not $usedRows.ContainsKey([int]$_.row) })
             $openSeats = @($line.open | Where-Object { -not $usedColumns.ContainsKey([int]$_.column) })

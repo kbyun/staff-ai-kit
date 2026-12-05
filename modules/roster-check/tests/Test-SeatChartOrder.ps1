@@ -108,9 +108,9 @@ try {
     $sourceHash = Get-SeatFileHash $manual
     $ownerMatrix = '1,1,1,2,2,2|1,1,1,2,2,2|3,3,1,2,4,4|3,3,3,4,4,4'
     $expected = @{
-        wall = @('4,2,7','5,6,8','9,11,10')
-        aisle = @('2,7,4','6,8,5','10,9,11')
-        both = @('4,2,7','5,8,6','10,9,11')
+        wall = @('4,2,7','5,3,8','9,11,10','6')
+        aisle = @('2,7,4','3,8,5','10,9,11','6')
+        both = @('4,2,7','5,8,6','10,9,11','3')
     }
     $work = New-OrderWork 'wall'
     foreach ($edge in @('wall','aisle','both')) {
@@ -124,7 +124,7 @@ try {
             ($chart.slots | Group-Object owner).Count -eq 4 -and $candidate.issues.Count -eq 0 -and $candidate.checks.combined_seats -eq 24) (
             "$edge 4×6과 7·7·5·5 조 모양 ($($chart.width)×$($chart.height), $owners, $($candidate.checks.combined_seats)석, $($candidate.issues.code -join ','))")
         Check ((Read-OrderLine $chart 1 1) -ceq $expected[$edge][0] -and (Read-OrderLine $chart 2 1) -ceq $expected[$edge][1] -and
-            (Read-OrderLine $chart 3 1) -ceq '3') "$edge 행 우선, 연령 우선, 한 칸 행"
+            (Read-OrderLine $chart 3 1) -ceq $expected[$edge][3]) "$edge 행 우선, 연령 우선, 한 칸 행"
         Check ((Read-OrderLine $chart 1 2) -ceq $expected[$edge][2] -and (Read-OrderLine $chart 3 2) -ceq '15') "$edge 남자 0명인 오른쪽 조"
         $mixedBack = '20,19'
         if ($edge -ceq 'aisle') { $mixedBack = '19,20' }
@@ -149,6 +149,63 @@ try {
     $uneven = Get-SeatHallGeometry @{ width = 4; offset = 0; columns = @(10,2,2,2) }
     Check ((Get-SeatRowEdges $spanning[1..2] $uneven wall).column -eq 3 -and (Get-SeatRowEdges $spanning[1..2] $uneven aisle).column -eq 2) '한쪽 폭이 큰 강의장'
     Check ((@(Get-SeatRowEdges @($spanning[2]) $hall both).column -join ',') -ceq '3') '한 칸 끝자리 중복 제거'
+
+    $leftHall = Get-SeatHallGeometry @{ width = 6; offset = 0; columns = @(1,1,1,1,1,1) }
+    foreach ($gender in @('여','남')) {
+        $people = @(1..6 | ForEach-Object { @{ group = 1; row = $_; gender = $gender } })
+        $older = @{ 4 = $true; 5 = $true; 6 = $true }
+        foreach ($edge in @('wall','aisle','both')) {
+            $slots = @(foreach ($line in 1..2) {
+                foreach ($column in 1..3) { New-SeatSlot $line $column 1 (($line - 1) * 3 + $column) }
+            })
+            Set-SeatEdgeOrder $slots $people @{} $older $leftHall $edge
+            $columns = @{ wall = @(1); aisle = @(3); both = @(1,3) }[$edge]
+            $ends = @($slots | Where-Object { $_.column -in $columns -and $older.ContainsKey([int]$_.row) })
+            $expectedCount = 2
+            if ($edge -ceq 'both') { $expectedCount = 3 }
+            Check ($ends.Count -eq $expectedCount -and @($ends.line | Select-Object -Unique).Count -eq 2 -and
+                (($slots.row | Sort-Object) -join ',') -ceq '1,2,3,4,5,6') "$gender $edge 두 줄에 몰린 연령2를 가능한 끝까지 배치"
+        }
+    }
+
+    # 경계 줄에서 연령2 여성을 앞줄과 맞바꾸고 남성 연령2를 받아 뒤도 채웁니다.
+    $mixed = @(foreach ($gender in @('여','남','모름')) {
+        foreach ($row in @{ '여' = (1..4); '남' = (5..8); '모름' = @(9) }[$gender]) {
+            @{ group = 1; row = $row; gender = $gender }
+        }
+    })
+    $older = @{ 4 = $true; 5 = $true; 6 = $true; 7 = $true }
+    foreach ($edge in @('wall','aisle','both')) {
+        $slots = @(foreach ($line in 1..3) {
+            foreach ($column in 1..3) { New-SeatSlot $line $column 1 (($line - 1) * 3 + $column) }
+        })
+        Set-SeatEdgeOrder $slots $mixed @{} $older $leftHall $edge
+        $rowsByLine = @(foreach ($line in 1..3) { ($slots | Where-Object line -eq $line).row -join ',' })
+        $expectedMixed = @{
+            wall = '4,1,2|5,3,9|6,7,8'
+            aisle = '1,2,4|3,9,5|7,8,6'
+            both = '4,1,2|5,3,9|6,8,7'
+        }
+        Check (($rowsByLine -join '|') -ceq $expectedMixed[$edge]) "$edge 경계 줄의 남녀 정원과 성별 모름 자리"
+    }
+
+    $unknown = @(1..6 | ForEach-Object { @{ group = 1; row = $_; gender = '모름' } })
+    $slots = @(foreach ($line in 1..2) {
+        foreach ($column in 1..3) { New-SeatSlot $line $column 1 (($line - 1) * 3 + $column) }
+    })
+    Set-SeatEdgeOrder $slots $unknown @{} @{ 6 = $true } $leftHall 'wall'
+    Check (($slots.row -join ',') -ceq '1,2,3,6,4,5') '성별 모름은 원래 줄에 두고 끝자리 우선 뒤 명단 순서 유지'
+
+    # 고정·보존 칸과 아직 남겨 둘 빈칸은 끝 판정에 쓰되 배치 가능한 칸에서 뺍니다.
+    $fixedRows = @{ 1 = '1:1'; 3 = $true; 5 = $true }
+    $slots = @(
+        (New-SeatSlot 1 1 1 1 $true), (New-SeatSlot 1 2 1 2), (New-SeatSlot 1 3 1 3),
+        (New-SeatSlot 2 1 1 0), (New-SeatSlot 2 2 1 4), (New-SeatSlot 2 3 1 5),
+        (New-SeatSlot 3 1 1 6)
+    )
+    $people = @(1..6 | ForEach-Object { @{ group = 1; row = $_; gender = '여' } })
+    Set-SeatEdgeOrder $slots $people $fixedRows @{ 4 = $true; 5 = $true } $leftHall 'both'
+    Check (($slots.row -join ',') -ceq '1,2,3,0,6,5,4' -and $slots[0].fixed) '고정과 확정 자리와 보존할 빈칸을 빼고 가능한 끝을 채움'
 
     $noAge = Join-Path $tempRoot 'no-age.tsv'
     Write-FakeTsv $noAge $rows @($fixtureColumns | Where-Object { $_ -cne '연령 그룹' })
@@ -196,7 +253,7 @@ try {
     $edgeRequest = @{ op = 'pin_edge'; section = '1과정'; person = @{ row = 2; group = 1 } }
     $null = Invoke-OrderEdits $work $first 'full-edge' @($edgeRequest) 'edge_seat_unavailable'
     Check ((Run-Order $work Status).digest -ceq $first.digest) '빈 끝자리 없을 때 버전 보존'
-    $fixed = Invoke-OrderEdits $work $first 'prior-pin' @(@{ op = 'pin'; person = @{ row = 3; group = 1 }; line = 3; column = 3 })
+    $fixed = Invoke-OrderEdits $work $first 'prior-pin' @(@{ op = 'pin'; person = @{ row = 6; group = 1 }; line = 3; column = 3 })
     $null = Run-Order $work Confirm @{ Version = $fixed.version; Digest = $fixed.digest; ScheduleChecked = $true }
     $survivors = @($rows[0..1] + $rows[3..23])
     Write-FakeCsv $manual $survivors $fixtureColumns
@@ -204,7 +261,7 @@ try {
     $refreshed = Read-OrderReview $work $refresh
     Check ($refresh.changes.removed -eq 1 -and $refresh.changes.added -eq 0 -and
         (Read-OrderLine $refreshed.charts[0] 1 1) -ceq '0,2,6' -and
-        @($refreshed.charts[0].slots | Where-Object { $_.row -eq 3 -and $_.fixed }).Count -eq 1) '확정 후 기존 자리와 고정을 보존하고 취소 칸을 비움'
+        @($refreshed.charts[0].slots | Where-Object { $_.row -eq 5 -and $_.fixed }).Count -eq 1) '확정 후 기존 자리와 고정을 보존하고 취소 칸을 비움'
     $edited = Copy-OrderDeck $work $refresh 'keep-empty'
     $adopt = Run-Order $work Adopt @{ Version = $refresh.version; Digest = $refresh.digest; Edited = $edited }
     $null = Invoke-OrderEdits $work $adopt 'no-aisle' @(
