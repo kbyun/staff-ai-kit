@@ -1073,5 +1073,7 @@ function Get-NoticeTargets {
             target_status = $state.status; room = $state.room; registered_members = $state.members
         }
     })
-    return [ordered]@{ source = $chain.source; changes = $chain.change_names; change = $ChangeName; targets = $targets }
+    $result = [ordered]@{ source = $chain.source; changes = $chain.change_names; change = $ChangeName; targets = $targets }
+    if ($ChangeName -and $targets.Count -eq 0) { $result.message = '이 변경은 알릴 곳이 없습니다.' }
+    return $result
 }

@@ -685,6 +685,129 @@ $tests = [ordered]@{
         $checked = Get-FixtureCheck $result 1
         Assert-NoticeEqual ($checked.items[0].findings.code -ccontains 'weekday_mismatch') $false '회차 없는 변동은 오늘 기준'
     }
+    N34 = {
+        $work = '가상 별빛 워크숍'
+        $person = '가상 인쇄 담당 하늘모형'
+        $room = '가상 조장방'
+        $chainPath = '기관설정/연쇄순서.md'
+        $chain = @"
+## 업무: $work
+
+## 알릴 곳
+
+| 알릴 곳 | 종류 | 언제 | 넣을 내용 | 넣지 않을 것 |
+|---|---|---|---|---|
+| $person | 사람 | 확정 때 | 인쇄할 자리표 | 개인정보 |
+| $room | 방 | 요청 때 | 조별 위치 | 개인정보 |
+
+## 변경 종류별 알릴 곳
+
+| 변경 | 알릴 곳(차례대로) |
+|---|---|
+| 인원 변동 | $room, $person |
+| 조 배정 확정 ||
+| 자리표 확정 | $person |
+| 자리표 조장방 안내 | $room |
+"@
+        Write-Output '빈 수신 셀과 별도 자리표 초안 합성 시험'
+        New-FixtureFile $chainPath $chain
+        $roomPath = '기관설정/카톡/방목록.json'
+        New-FixtureJson $roomPath @{
+            notice_send_enabled = $false
+            rooms = @(@{ name = '가상 조장 연습방'; members = 4; adapter = 'fake'; notice = $false; notice_name = $room })
+        }
+        $roomHash = (Get-FileHash -LiteralPath (Join-Path $root $roomPath)).Hash
+        $arg = @{ Action = 'targets'; Work = $work }
+        $overview = Invoke-NoticeTest $arg
+        Assert-NoticeEqual ($overview.changes -join ',') '인원 변동,조 배정 확정,자리표 확정,자리표 조장방 안내' '빈 행도 변경 목록에 등록'
+        $arg.Change = '조배정 확정'
+        $null = Invoke-NoticeTest $arg 2 'change_missing'
+        $arg.Change = '조 배정 확정'
+        $whitespaceChain = $chain.Replace('| 조 배정 확정 ||', "| 조 배정 확정 |`t $([char]0x3000) |")
+        foreach ($table in @($chain, $whitespaceChain)) {
+            New-FixtureFile $chainPath $table
+            $none = Invoke-NoticeTest $arg
+            Assert-NoticeEqual $none.change '조 배정 확정' '빈 행 정확 이름 조회'
+            Assert-NoticeEqual ($none.targets -is [array]) $true '조회 결과의 실제 배열 형식'
+            Assert-NoticeEqual $none.targets.Count 0 '조회 수신처 0곳'
+            Assert-NoticeEqual $none.message '이 변경은 알릴 곳이 없습니다.' '조회 안내'
+            $none = Invoke-NoticeTest @{ Action = 'change-start'; Work = $work; Change = $arg.Change }
+            Assert-NoticeEqual $none.result 'no_targets' '알릴 곳 없는 요청의 성공 결과'
+            Assert-NoticeEqual $none.message '이 변경은 알릴 곳이 없습니다.' '초안 없이 끝난 이유'
+            Assert-NoticeEqual $none.change $arg.Change '요청한 변경을 반환'
+            Assert-NoticeEqual ($none.targets -is [array]) $true '요청 결과의 실제 배열 형식'
+            Assert-NoticeEqual $none.targets.Count 0 '요청 수신처 0곳'
+            Assert-NoticeEqual $none.dir $null '초안 폴더 응답 없음'
+            Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '결과'))) $false '초안·발송 목록·영수증 폴더 없음'
+            Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '.상태/notice'))) $false '공지 상태 생성 없음'
+        }
+
+        $chainHash = (Get-FileHash -LiteralPath (Join-Path $root $chainPath)).Hash
+        $arg.Change = '인원 변동'
+        Assert-NoticeEqual ((Invoke-NoticeTest $arg).targets.name -join ',') "$room,$person" '정상 복수 수신처 그대로'
+        $multiple = Invoke-NoticeTest @{ Action = 'change-start'; Work = $work; Change = $arg.Change } 1
+        Assert-NoticeEqual ($multiple.items.target -join ',') "$room,$person" '정상 복수 초안과 순서 그대로'
+        $draftCount = 1
+        $edits = '결과/공지/가상_변동_문구.json'
+        $changes = @(
+            @{ name = '자리표 확정'; target = $person; type = 'person'; status = 'person'; body = '가상 자리표가 확정됐습니다. 인쇄용 자리표를 확인해 주세요.' }
+            @{ name = '자리표 조장방 안내'; target = $room; type = 'room'; status = 'room_not_allowed'; body = '가상 조장님께 안내드립니다. 새 자리표에서 맡은 조의 위치를 확인해 주세요.' }
+        )
+        foreach ($change in $changes) {
+            $arg.Change = $change.name
+            $route = (Invoke-NoticeTest $arg).targets
+            Assert-NoticeEqual $route.Count 1 '요청별 수신처 한 곳'
+            Assert-NoticeEqual $route[0].name $change.target '요청별 수신처'
+            Assert-NoticeEqual $route[0].target_status $change.status '사람 직접 전달 및 방 발송 꺼짐'
+            $draft = Invoke-NoticeTest @{ Action = 'change-start'; Work = $work; Change = $change.name } 1
+            Assert-NoticeFinding $draft 'empty'
+            $draftPath = Join-Path $root $draft.dir
+            $draftFile = Join-Path $draftPath $draft.items[0].file
+            $priorHash = (Get-FileHash -LiteralPath $draftFile).Hash
+            New-FixtureJson $edits @{ texts = @{ '1' = $change.body } }
+            $revised = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; Edits = $edits }
+            $draftCount += 2
+            $revisedPath = Join-Path $root $revised.dir
+            Assert-NoticeEqual @([IO.Directory]::GetFiles($draftPath, '*.txt')).Count 1 '첫 후보의 초안 파일 한 개'
+            Assert-NoticeEqual @([IO.Directory]::GetFiles($revisedPath, '*.txt')).Count 1 '새 후보의 초안 파일 한 개'
+            Assert-NoticeEqual $revised.items.Count 1 '새 후보의 항목 한 개'
+            Assert-NoticeEqual $revised.items[0].target $change.target '별도 요청에 해당하는 초안만 생성'
+            Assert-NoticeEqual $revised.items[0].target_type $change.type '초안 대상 종류'
+            Assert-NoticeEqual $revised.items[0].target_status $change.status '발송 가능 상태 아님'
+            Assert-NoticeEqual (Read-NoticeText (Join-Path $revisedPath $revised.items[0].file)) ($change.body + "`n") '완성 초안 전체'
+            Assert-NoticeEqual (Read-NoticeText $draftFile).Trim() '' '첫 후보는 빈 초안'
+            Assert-NoticeEqual (Get-FileHash -LiteralPath $draftFile).Hash $priorHash '첫 후보 보존'
+            Assert-NoticeEqual @([IO.Directory]::GetDirectories((Join-Path $root '결과/공지/변동'))).Count $draftCount '명시 요청한 후보만 추가'
+        }
+        Assert-NoticeEqual (Get-FileHash -LiteralPath (Join-Path $root $chainPath)).Hash $chainHash '합성 연쇄순서 원본 보존'
+        Assert-NoticeEqual (Get-FileHash -LiteralPath (Join-Path $root $roomPath)).Hash $roomHash '합성 방 목록 원본 보존'
+        $sendState = Join-Path $root '.상태/kakao-intake'
+        Assert-NoticeEqual (@(Get-ChildItem -LiteralPath $sendState -Force -Name) -join ',') 'lock' '발신 상태에 잠금만 있음'
+        Assert-NoticeEqual @(Get-ChildItem -LiteralPath (Join-Path $root '결과') -Recurse -File -Force |
+            Where-Object { $_.Name -match '^(보내기목록|보낸결과|직접보냄|.*영수증)' }).Count 0 '발송 목록과 영수증 없음'
+        Assert-NoticeEqual (Invoke-NoticeTest @{ Action = 'history' }).rows.Count 0 '발신 기록 없음'
+
+        New-FixtureFile $chainPath ($whitespaceChain.Replace("| 자리표 조장방 안내 | $room |", '| 자리표 조장방 안내 ||'))
+        $stale = Get-FixtureCheck $revised 1
+        Assert-NoticeFinding $stale 'draft_basis_changed'
+        $null = Invoke-NoticeTest @{ Action = 'revise'; Dir = $revised.dir; RefreshBasis = $true } 2 'draft_basis_changed'
+        Assert-NoticeEqual @([IO.Directory]::GetDirectories((Join-Path $root '결과/공지/변동'))).Count $draftCount '수신처가 없어진 앞 후보에서 새 후보 생성 금지'
+    }
+    N35 = {
+        $chainPath = '기관설정/연쇄순서.md'
+        $arg = @{ Action = 'targets'; Work = $workName; Change = '분반 변동' }
+        $row = '| 강사방, 미등록 방 | 인원 변동 |'
+        foreach ($invalid in @('등록되지 않은 곳','강사방,,미등록 방',',','강사방 →','→ 강사방')) {
+            New-FixtureFile $chainPath ($chainText.Replace($row, "| $invalid | 인원 변동 |"))
+            $null = Invoke-NoticeTest $arg 2 'target_unknown'
+        }
+        foreach ($invalid in @('| 강사방, 강사방 | 인원 변동 |','| 강사방 | 분반 변동 |','| 강사방 | |','| 강사방 | 인원 변동 | 덧칸 |')) {
+            New-FixtureFile $chainPath ($chainText.Replace($row, $invalid))
+            $null = Invoke-NoticeTest $arg 2 'table_invalid'
+        }
+        New-FixtureFile $chainPath ($chainText.Replace('| 시간 | 방 | 꺼진 방 | 바뀌면 | 연락처 |', '| 시간 | 방 | 조장방 | 바뀌면 | 연락처 |'))
+        $null = Invoke-NoticeTest $arg 2 'table_invalid'
+    }
     N17 = {
         $result = Get-FixtureDraft '1,2,3,4,5,6'
         $arg = @{ Action = 'make-list'; Dir = $result.dir; Items = '1,99' }
@@ -993,7 +1116,7 @@ try {
         $script:testName = $key
         $root = Join-Path $outer "합성_$key"
         $null = [IO.Directory]::CreateDirectory($root)
-        if ($key -cnotin @('N1','N2','N15','N20')) {
+        if ($key -cnotin @('N1','N2','N15','N20','N34','N35')) {
             $fixture = New-FixtureBundle
             $null = Invoke-NoticeTest @{ Action = 'build'; Bundle = $bundleId }
             Set-FixtureSession

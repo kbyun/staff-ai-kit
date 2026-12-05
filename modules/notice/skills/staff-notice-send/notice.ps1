@@ -365,8 +365,12 @@ function New-NoticeDrafts {
     if ($IsChange) {
         if (-not ([string]$changeName).Trim()) { Stop-Notice 'change_missing' '어떤 변경을 알릴지 골라 주세요.' }
         $targets = Get-NoticeTargets $workName $changeName
-        if ($targets.targets.Count -eq 0 -or $targets.targets.Count -gt 99) {
-            Stop-Notice 'table_invalid' '한 변경에서 알릴 곳을 1곳에서 99곳까지 적어 주세요.'
+        if ($targets.targets.Count -eq 0) {
+            if ($Prior) { Stop-Notice 'draft_basis_changed' $targets.message }
+            return [ordered]@{ result = 'no_targets'; change = $changeName; targets = @(); message = $targets.message }
+        }
+        if ($targets.targets.Count -gt 99) {
+            Stop-Notice 'table_invalid' '한 변경에서 알릴 곳은 99곳까지 적어 주세요.'
         }
         $locations = @(Get-NoticeWorkBundles $workName)
         $types = Get-NoticeWorkBlanks $locations
@@ -1680,8 +1684,11 @@ try {
                     else { New-NoticeDrafts -IsChange:($Action -ceq 'change-start') }
                 }
             }
-            if ($true -in $result.check.items.blocked) { $exitCode = 1 }
-            Get-NoticeCheckOutput $result
+            if ($result.result -ceq 'no_targets') { $result }
+            else {
+                if ($true -in $result.check.items.blocked) { $exitCode = 1 }
+                Get-NoticeCheckOutput $result
+            }
         }
         { $_ -cin @('review-content','confirm','cancel-review') } {
             $content = Invoke-NoticeSendLocked {
