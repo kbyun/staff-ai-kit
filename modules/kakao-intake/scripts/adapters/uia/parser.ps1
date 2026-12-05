@@ -1,24 +1,42 @@
 ﻿. (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'common.ps1')
 
+# 실제 화면에서 확인한 첨부 표시만 인정한다. 새 종류는 실측 뒤 여기에 더한다.
+$script:KakaoUiaAttachmentLabels = @('사진')
+
+function New-KakaoUiaUnreadable {
+    param($Item, [string]$Reason, $Minute = $null)
+    # 읽지 못한 본문과 이름을 추측하거나 결과 본문에 옮기지 않는다.
+    [pscustomobject]@{
+        kind = 'unreadable'; type = 'unreadable'; sender = '[확인 필요]'; text = '읽지 못한 글'
+        date = $null; minute = $Minute; unreadable_reason = $Reason
+        unreadable_id = Get-KakaoHash ([string]$Item.name) ([string]$Item.value) $Reason
+    }
+}
+
 function ConvertFrom-KakaoUiaItem {
     param($Item, [switch]$IncludeFoldedSelf)
-    $name = $Item.name
-    if ($name -cmatch '^(?<year>[0-9]{4})년\s*(?<month>[0-9]{1,2})월\s*(?<day>[0-9]{1,2})일\s+[월화수목금토일]요일$') {
-        $date = [datetime]::new([int]$Matches.year, [int]$Matches.month, [int]$Matches.day)
-        return [pscustomobject]@{ kind = 'date'; type = 'system'; sender = '[시스템]'; text = $name; date = $date; minute = $null }
+    $name = [string]$Item.name
+    if ((Get-KakaoField $Item 'ungrouped' $false) -eq $true) {
+        return New-KakaoUiaUnreadable $Item 'ungrouped_message'
     }
-    if ($name -cmatch '^읽지 않음\s+[0-9]+$') {
-        return [pscustomobject]@{ kind = 'unread'; type = 'system'; sender = '[시스템]'; text = $name; date = $null; minute = $null }
+    if (-not $Item.is_message) {
+        if ($name -cmatch '^(?<year>[0-9]{4})년\s*(?<month>[0-9]{1,2})월\s*(?<day>[0-9]{1,2})일\s+[월화수목금토일]요일$') {
+            $date = [datetime]::new([int]$Matches.year, [int]$Matches.month, [int]$Matches.day)
+            return [pscustomobject]@{ kind = 'date'; type = 'system'; sender = '[시스템]'; text = $name; date = $date; minute = $null }
+        }
+        if ($name -cmatch '^읽지 않음\s+[0-9]+$') {
+            return [pscustomobject]@{ kind = 'unread'; type = 'system'; sender = '[시스템]'; text = $name; date = $null; minute = $null }
+        }
+        if ($name -cmatch '^.+님이\s+.+님을\s+초대했습니다\.?$|^.+님이\s+(?:들어왔습니다|나갔습니다|퇴장했습니다)\.?$|^.+님을\s+내보냈습니다\.?$') {
+            return [pscustomobject]@{ kind = 'notice'; type = 'system'; sender = '[시스템]'; text = $name; date = $null; minute = $null }
+        }
+        return
     }
-    if ($name -cmatch '^.+님이\s+.+님을\s+초대했습니다\.?$|^.+님이\s+(?:들어왔습니다|나갔습니다|퇴장했습니다)\.?$|^.+님을\s+내보냈습니다\.?$') {
-        return [pscustomobject]@{ kind = 'notice'; type = 'system'; sender = '[시스템]'; text = $name; date = $null; minute = $null }
-    }
-    if (-not $Item.is_message) { return }
     $label = [regex]::Match($name, '(?s)^(?<label>.+), (?<period>오전|오후)\s+(?<hour>[0-9]{1,2}):(?<minute>[0-9]{2})$')
-    if (-not $label.Success) { return }
+    if (-not $label.Success) { return New-KakaoUiaUnreadable $Item 'unrecognized_label' }
     $hour = [int]$label.Groups['hour'].Value
     $minute = [int]$label.Groups['minute'].Value
-    if ($hour -lt 1 -or $hour -gt 12 -or $minute -gt 59) { return }
+    if ($hour -lt 1 -or $hour -gt 12 -or $minute -gt 59) { return New-KakaoUiaUnreadable $Item 'unrecognized_time' }
     $hour = $hour % 12
     if ([string]::Equals($label.Groups['period'].Value, '오후', [StringComparison]::Ordinal)) { $hour += 12 }
 
@@ -27,7 +45,11 @@ function ConvertFrom-KakaoUiaItem {
     $type = 'user'
     if ([string]::IsNullOrWhiteSpace($body)) {
         # 첨부는 표시 문구만 저장하고 내용을 읽거나 자동 답장하지 않는다.
-        $body = '사진'
+        $labels = @($script:KakaoUiaAttachmentLabels | Where-Object {
+            $summary -ceq $_ -or $summary.EndsWith((', ' + $_), [StringComparison]::Ordinal)
+        })
+        if ($labels.Count -ne 1) { return New-KakaoUiaUnreadable $Item 'unknown_empty_body' ($hour * 60 + $minute) }
+        $body = $labels[0]
         $type = 'attachment'
     }
     $sender = $null
@@ -56,12 +78,15 @@ function ConvertFrom-KakaoUiaItem {
         $sender = ''
         $body = $summary
     }
-    if ($null -eq $sender) { return }
+    if ($null -eq $sender) { return New-KakaoUiaUnreadable $Item 'unrecognized_body_or_sender' ($hour * 60 + $minute) }
+    if ($type -ceq 'user' -and $sender.Length -gt 0 -and (Get-KakaoField $Item 'full_view' $false) -eq $true) {
+        return New-KakaoUiaUnreadable $Item 'folded_other_message' ($hour * 60 + $minute)
+    }
     if ($sender.Length -eq 0) {
         $sender = '[나]'
         if ($type -ceq 'user') { $type = 'self' }
     }
-    if ($sender -match '[\p{C}]') { return }
+    if ($sender -match '[\p{C}]') { return New-KakaoUiaUnreadable $Item 'unrecognized_sender' ($hour * 60 + $minute) }
     return [pscustomobject]@{ kind = 'message'; type = $type; sender = $sender; text = $body; date = $null; minute = ($hour * 60 + $minute); full_view = (Get-KakaoField $Item 'full_view' $false) -eq $true }
 }
 
@@ -100,11 +125,13 @@ function ConvertFrom-KakaoUiaItems {
         $local = $rowDate.AddMinutes($previousMinute)
         $time = [DateTimeOffset]::new($local, [TimeZoneInfo]::Local.GetUtcOffset($local))
         $fingerprint = Get-KakaoHash $Room $row.sender ([string]$row.minute) $row.text $row.kind $row.type
+        if ($row.kind -ceq 'unreadable') { $fingerprint = Get-KakaoHash $Room (Get-KakaoField $row 'unreadable_id') 'unreadable' }
         if (-not $occurrences.ContainsKey($fingerprint)) { $occurrences[$fingerprint] = 0 }
         $occurrences[$fingerprint]++
         [pscustomobject]@{
             room = $Room; sender = $row.sender; time = $time.ToString('o'); text = $row.text
             raw_id = $fingerprint; message_type = $row.type; time_source = $source
+            unreadable_reason = Get-KakaoField $row 'unreadable_reason'
             occurrence = $occurrences[$fingerprint]; screen_kind = $row.kind; full_view = (Get-KakaoField $row 'full_view' $false) -eq $true
         }
     }

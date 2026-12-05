@@ -54,8 +54,19 @@ function Find-KakaoUiaAnchor {
 
 function Update-KakaoUiaRoom {
     param($State, [object[]]$Rows)
-    # 읽지 않음 표시는 앱에서 사라지거나 위치가 바뀐다. 화면 연속성 판단에 쓰지 않는다.
-    $anchors = @($Rows | Where-Object { $_.screen_kind -cne 'unread' })
+    # 읽지 못한 글과 읽지 않음 표시는 앞뒤를 연결하는 증거로 쓰지 않는다.
+    $anchors = @($Rows | Where-Object { $_.screen_kind -cnotin @('unread', 'unreadable') })
+    $lastAnchor = -1
+    if ($anchors.Count -gt 0) { $lastAnchor = [Array]::IndexOf($Rows, $anchors[-1]) }
+    $tail = @(for ($i = $lastAnchor + 1; $i -lt $Rows.Count; $i++) {
+        if ($Rows[$i].screen_kind -ceq 'unreadable') { $Rows[$i].raw_id }
+    })
+    # 마지막 정상 글 뒤의 읽지 못한 행은 재수집 때 세지 않기 위한 관찰 기록이다.
+    # 이 기록의 일치 여부로 화면 연속성이나 누락 여부를 판정하지 않는다.
+    $previousTail = Get-KakaoField $State 'unreadable_tail' @()
+    $observed = @($Rows | Where-Object { $_.screen_kind -ceq 'unreadable' } | ForEach-Object { $_.raw_id })
+    $previousObserved = Get-KakaoField $State 'unreadable_observed' $previousTail
+    $State | Add-Member -NotePropertyName unreadable_observed -NotePropertyValue $observed -Force
     $fingerprints = @($anchors | ForEach-Object { $_.raw_id })
     $latest = [DateTimeOffset]::MinValue
     if ($anchors.Count -gt 0) { $latest = ConvertTo-KakaoTime $anchors[-1].time }
@@ -64,6 +75,7 @@ function Update-KakaoUiaRoom {
         $State.started = $true
         $State.anchors = $fingerprints
         $State.latest = $latest.ToString('o')
+        $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
         return
     }
 
@@ -74,8 +86,27 @@ function Update-KakaoUiaRoom {
         (ConvertTo-KakaoTime $anchors[$index].time) -ne $oldLatest) { $missing = $true }
 
     if ($missing) {
+        # 연결을 확인할 수 없는 화면에서도 새로 보인 읽지 못한 행은 알린다.
+        # 이 차이로 본문이나 화면 연결을 추측하지 않는다.
+        $seenUnreadable = @{}
+        foreach ($key in $previousObserved) {
+            if (-not $seenUnreadable.ContainsKey($key)) { $seenUnreadable[$key] = 0 }
+            $seenUnreadable[$key]++
+        }
+        foreach ($row in $Rows) {
+            if ($row.screen_kind -cne 'unreadable') { continue }
+            if ($seenUnreadable.ContainsKey($row.raw_id) -and $seenUnreadable[$row.raw_id] -gt 0) {
+                $seenUnreadable[$row.raw_id]--
+                continue
+            }
+            $copy = $row.PSObject.Copy()
+            $copy.raw_id = [Guid]::NewGuid().ToString('N')
+            $copy | Add-Member -NotePropertyName collected_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
+            $State.pending = @($State.pending) + @($copy)
+        }
         $State.gap = $true
         $State.floor = $oldLatest.ToString('o')
+        $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
         if ($latest -gt $oldLatest) {
             $State.anchors = $fingerprints
             $State.latest = $latest.ToString('o')
@@ -91,16 +122,28 @@ function Update-KakaoUiaRoom {
     $floor = ConvertTo-KakaoTime $State.floor
     $collected = [DateTimeOffset]::UtcNow.ToString('o')
     $advanced = $anchors.Count -gt $index + 1
+    $skipUnreadable = @{}
+    foreach ($key in $previousTail) {
+        if (-not $skipUnreadable.ContainsKey($key)) { $skipUnreadable[$key] = 0 }
+        $skipUnreadable[$key]++
+    }
     $new = @(for ($i = $after + 1; $i -lt $Rows.Count; $i++) {
         $row = $Rows[$i]
         $time = ConvertTo-KakaoTime $row.time
-        if ($time -lt $oldLatest -or $time -le $floor -or ($row.screen_kind -ceq 'unread' -and -not $advanced)) { continue }
+        if ($row.screen_kind -ceq 'unreadable') {
+            if ($skipUnreadable.ContainsKey($row.raw_id) -and $skipUnreadable[$row.raw_id] -gt 0) {
+                $skipUnreadable[$row.raw_id]--
+                continue
+            }
+        } elseif ($time -lt $oldLatest -or $time -le $floor -or ($row.screen_kind -ceq 'unread' -and -not $advanced)) { continue }
         # 같은 분의 동일 문구도 보관한다. 반복 수집 시에는 화면 위치를 먼저 맞춘다.
+        $row = $row.PSObject.Copy()
         $row.raw_id = [Guid]::NewGuid().ToString('N')
         $row | Add-Member -NotePropertyName collected_at -NotePropertyValue $collected
         $row
     })
     $State.pending = @($State.pending) + $new
+    $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
     if ($latest -ge $oldLatest) {
         $State.anchors = $fingerprints
         # 날짜 구분선이 없는 오래된 화면을 다시 읽을 때 날짜를 오늘로 바꾸지 않는다.
@@ -115,7 +158,9 @@ function Receive-KakaoUiaRoom {
     $state = $null
     if ($existing.Count -eq 1 -and $existing[0].members -eq $Room.members) { $state = $existing[0] }
     $temp = Join-Path $Paths.State ("uia-read-$([Guid]::NewGuid().ToString('N')).jsonl")
-    $result = [ordered]@{ status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
+    . (Join-Path $PSScriptRoot 'adapters/uia/versions.ps1')
+    $contact = Get-KakaoContact $Paths
+    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
     try {
         $null = & (Join-Path $Adapter.Dir 'read.ps1') -Room $Room.name -ExpectMembers $Room.members -Since ([DateTimeOffset]::MinValue) -Out $temp
         if (-not [IO.File]::Exists($temp)) { throw '카카오톡 화면에서 글 목록을 읽지 못했습니다.' }
@@ -136,11 +181,22 @@ function Receive-KakaoUiaRoom {
         $result.status = 'read_error'
         $result.reason = $_.Exception.Message
     } finally {
+        if ([IO.File]::Exists(($temp + '.meta.json'))) {
+            try {
+                $result.kakao_versions = @((Read-KakaoJson ($temp + '.meta.json')).kakao_versions)
+                $result.version_notice = Get-KakaoUiaVersionNotice $result.kakao_versions $contact
+            } catch { }
+        }
+        if ($null -ne $result.state) {
+            $result.state | Add-Member -NotePropertyName kakao_versions -NotePropertyValue $result.kakao_versions -Force
+            $result.state | Add-Member -NotePropertyName version_read_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
+        }
         [IO.File]::Delete($temp)
+        [IO.File]::Delete(($temp + '.meta.json'))
     }
     if ($null -ne $result.state) { $result.gap = $result.state.gap }
     if ($result.gap) {
-        $warning = '놓친 글이 있을 수 있음. 이 구간은 방에서 직접 확인하거나 내보낸 대화 파일로 메워 주세요.'
+        $warning = "이 구간은 카톡에서 직접 확인해 주세요. 이 방의 자동 답장은 확인할 때까지 멈춥니다. 확인한 뒤 Claude에 '카톡에서 놓친 구간을 확인했어. 새 글 정리를 다시 시작해 줘'라고 요청하세요. 문의: $contact"
         if ($null -eq $result.reason) { $result.reason = $warning } else { $result.reason += " $warning" }
     } elseif ($result.baseline) {
         $result.reason = '현재 화면의 마지막 글을 기준으로 삼았습니다. 다음 새 글부터 정리합니다.'

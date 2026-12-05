@@ -100,7 +100,7 @@ function Get-KakaoUiaItems {
     while ($null -ne $child) {
         $current = $child.Current
         $message = [string]::Equals($current.ClassName, 'CommonChatItemDelegate', [StringComparison]::Ordinal)
-        if ($message -or ($current.Name -and $current.ControlType -ne [Windows.Automation.ControlType]::Edit)) {
+        if ($message -or $current.ControlType -eq [Windows.Automation.ControlType]::Edit -or $current.Name) {
             $value = $null
             $fullView = $false
             if ($message) {
@@ -119,7 +119,15 @@ function Get-KakaoUiaItems {
                 })
                 if ($values.Count -eq 1) { $value = $values[0] }
             }
-            [pscustomobject]@{ name = $current.Name; value = $value; is_message = $message; full_view = $fullView }
+            $ungrouped = $false
+            if (-not $message -and $current.ControlType -eq [Windows.Automation.ControlType]::Edit) {
+                $pattern = Get-KakaoUiaValuePattern $child
+                if ($null -ne $pattern -and $pattern.Current.IsReadOnly) {
+                    $value = $pattern.Current.Value
+                    $ungrouped = $true
+                }
+            }
+            [pscustomobject]@{ name = $current.Name; value = $value; is_message = ($message -or $ungrouped); full_view = $fullView; ungrouped = $ungrouped }
         }
         $child = $walker.GetNextSibling($child)
     }

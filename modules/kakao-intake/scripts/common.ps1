@@ -255,6 +255,19 @@ function Get-KakaoNoticeTestClock {
     return [TimeSpan]::ParseExact($text, 'hh\:mm\:ss', $script:KakaoCulture)
 }
 
+function Get-KakaoContact {
+    param($Paths)
+    $file = Join-Path (Join-Path $Paths.Root '기관설정') '기관.json'
+    try {
+        if ([IO.File]::Exists($file)) {
+            $contact = Get-KakaoField (Read-KakaoJson $file) 'contact'
+            if ($contact -is [string] -and -not [string]::IsNullOrWhiteSpace($contact) -and
+                $contact.Length -le 100 -and $contact -notmatch '[\p{C}]') { return $contact.Trim() }
+        }
+    } catch { }
+    return '키트 담당자'
+}
+
 function Read-KakaoSettings {
     param($Paths)
     if (-not [IO.File]::Exists($Paths.Settings)) {
@@ -343,7 +356,7 @@ function ConvertTo-KakaoMessage {
     $rawId = Get-KakaoField $Row 'raw_id'
     $kind = Get-KakaoField $Row 'message_type' 'user'
     $occurrence = Get-KakaoField $Row 'occurrence' 1
-    if ($kind -cnotin @('user', 'system', 'self', 'attachment') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
+    if ($kind -cnotin @('user', 'system', 'self', 'attachment', 'unreadable') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
         throw '글의 유형과 출현 순서를 확인해 주세요.'
     }
     if ($observedName -isnot [string] -or -not [string]::Equals($observedName, $Room, [StringComparison]::Ordinal) -or
@@ -371,6 +384,9 @@ function ConvertTo-KakaoMessage {
         adapter = $AdapterId
     }
     if ($AdapterId -ceq 'uia') {
+        foreach ($field in @('screen_kind', 'unreadable_reason')) {
+            $message | Add-Member -NotePropertyName $field -NotePropertyValue (Get-KakaoField $Row $field)
+        }
         $observedAt = Get-KakaoField $Row 'collected_at'
         if ($null -ne $observedAt) {
             $message | Add-Member -NotePropertyName collected_at -NotePropertyValue $observedAt
