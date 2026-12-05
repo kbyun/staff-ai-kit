@@ -702,6 +702,24 @@ try {
                 $null = Run-SeatTest $caseRoot $roundName Confirm $approve
                 Assert-SeatTest ((Get-SeatFileHash $original) -ceq $beforeHash -and (Get-SeatFileHash $leaders) -ceq $leaderHash -and
                     (Get-SeatFileHash $roster) -ceq $beforeHash) '연쇄 원본 해시 유지'
+
+                Save-TestJson (Join-Path $settingsDir '자리배치표_기준.json') @{
+                    schema = 'staff-seat-chart-config/1'; order = 'gender_back_age_edge'; after_confirm = 'compact'
+                }
+                $newOrder = Run-SeatTest $caseRoot $roundName Draft @{ Template = $templateFile; Profile = $profile }
+                $orderedReview = Read-TestCandidate $caseRoot $newOrder
+                $groupCsv = Import-Csv -LiteralPath $orderedReview.basis.source.path -Encoding UTF8
+                $older = @($groupCsv | Where-Object { $_.역할 -ceq '참가자' -and $_.연령그룹 -ceq '연령2' } | ForEach-Object { [int]$_.'명단 행' })
+                $read = Get-SeatPeople $orderedReview.basis.source $orderedReview.checks.schedule $true
+                Assert-SeatTest ($older.Count -gt 0 -and -not (Compare-Object $older @($read.older_rows.Keys))) '확정 조편성표의 연령그룹만 읽음'
+                $oldShape = @($output.charts[0].slots | ForEach-Object { "$($_.line):$($_.column):$($_.owner)" }) -join ','
+                $newShape = @($orderedReview.charts[0].slots | ForEach-Object { "$($_.line):$($_.column):$($_.owner)" }) -join ','
+                Assert-SeatTest ($newOrder.checks.seat_order -ceq 'gender_back_age_edge' -and $newShape -ceq $oldShape -and
+                    $newOrder.checks.combined_seats -eq $number -and $newOrder.issues.Count -eq 0 -and
+                    (ConvertTo-StableJson $orderedReview) -cnotmatch '연령그룹|연령[12]|older_rows|age_group') '확정 조 배정으로 새 순서를 적용하고 연령 분류를 저장하지 않음'
+                $approve = Get-TestApproval $newOrder
+                $approve.ScheduleChecked = $true
+                $null = Run-SeatTest $caseRoot $roundName Confirm $approve
                 [IO.File]::AppendAllText($roster," ")
                 Assert-SeatTest ((Run-SeatTest $caseRoot $roundName Status).basis -ceq 'changed') '확정 뒤 최종 명단 변조 감지'
                 Run-SeatTest $caseRoot $roundName CompareLecture @{ Lecture = $lectureFile } 'basis_changed'

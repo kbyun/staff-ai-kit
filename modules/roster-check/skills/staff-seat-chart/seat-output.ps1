@@ -27,7 +27,8 @@ function Read-SeatAdoption($Layouts, $Previous, $PreviousDeck, $People, $Setting
             $seen = @{}
             $groupColors = $layout.key -ceq '합반' -or $Settings.division_style -ceq 'groups' -or
                 ($Settings.division_style -ceq 'template' -and $slide.groups.Count)
-            foreach ($cell in @(Read-SeatCells $slide)) {
+            $filled = @(Read-SeatCells $slide)
+            foreach ($cell in $filled) {
                 $match = @($peopleByName[$cell.name] | Where-Object { $_ })
                 $detail = @{ slide = $slide.number; section = $layout.key; line = $cell.line; column = $cell.column; code = 'unassigned_cell' }
                 if ($match.Count -gt 1) {
@@ -67,6 +68,15 @@ function Read-SeatAdoption($Layouts, $Previous, $PreviousDeck, $People, $Setting
                 }
             }
             if ($first) {
+                # 이름 없는 칸의 소속은 PPTX에 없으므로, 앞 버전에서 확인된 빈칸만 이을 수 있습니다.
+                $occupied = @{}
+                foreach ($cell in $filled) { $occupied[(Get-SeatKey $cell.line $cell.column)] = $true }
+                foreach ($slot in $old.slots) {
+                    if (-not $layout.keep_seats -and -not $slot.row -and $slot.owner -and $slot.line -le $slide.table.height -and $slot.column -le $slide.table.width -and
+                        -not $occupied.ContainsKey((Get-SeatKey $slot.line $slot.column))) {
+                        $slots.Add((New-SeatSlot $slot.line $slot.column $slot.owner))
+                    }
+                }
                 $chart.slots = $slots.ToArray()
                 $chart.width = $slide.table.width
                 $chart.height = $slide.table.height

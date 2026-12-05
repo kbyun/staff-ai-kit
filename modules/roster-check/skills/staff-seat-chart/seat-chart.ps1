@@ -51,6 +51,7 @@ $script:SeatMessages = @{
     config_invalid = '자리배치표 기관 설정 또는 시간·강의장 값의 모양을 확인해 주세요.'
     fixed_seat_changed = '고정한 자리나 사람을 그대로 이을 수 없습니다. 표시한 행과 위치를 확인해 주세요.'
     seat_occupied = '그 자리에 다른 참가자가 있습니다. 맞바꾸거나 빈칸을 골라 주세요.'
+    edge_seat_unavailable = '끝자리 확인이 필요합니다. 자리표에서 다른 위치를 고르거나, 자리 교환 또는 기존 고정 해제를 직원이 확인해 주세요.'
     schedule_check_needed = '합반 시간과 반별 강의장을 직원이 확인한 뒤 확정해 주세요.'
     adopt_required = '기관 설정에 따라 직원이 고쳐 저장한 자리표 파일을 먼저 받아들여 주세요.'
     adopt_has_issues = '점검표에 맞지 않는 자리가 있습니다. 수정한 자리표를 다시 받아들이거나 새 후보를 만드세요.'
@@ -354,7 +355,8 @@ function Get-SeatPublic($Review, $Hash, [string]$Phase) {
 }
 
 function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $Confirmed, $RequestFile, [string]$Mode) {
-    $read = Get-SeatPeople $Inputs.source $Inputs.schedule
+    $settings = $Inputs.settings
+    $read = Get-SeatPeople $Inputs.source $Inputs.schedule ($settings.order -ceq 'gender_back_age_edge' -and $Mode -cne 'adopt')
     $people = $read.people
     $previousPeople = $Before.review.people
     $previousCharts = $Before.review.charts
@@ -363,7 +365,6 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
         $Before.review.basis.source.kind -ceq $Inputs.source.kind
     $manual = $Inputs.source.kind -ceq 'manual' -or $Before.review.basis.source.kind -ceq 'manual'
     $links = Join-SeatPeople $previousPeople $people $sameSource $manual
-    $settings = $Inputs.settings
     $schedule = $Inputs.schedule
     $adopted = $Inputs.basis.template_kind -ceq 'adopted'
     $retention = $settings.before_confirm
@@ -418,9 +419,9 @@ function New-SeatCandidate($Root, $RoundName, $Dir, $State, $Inputs, $Before, $C
                 $Before.review.checks.schedule.hall -ceq $schedule.hall
             $sameWidths = (@($layouts | ForEach-Object { $_.hall_table.table.width }) -join ',') -ceq ($previousCharts.width -join ',')
             if ($Mode -ceq 'revise' -and $sameSchedule -and $sameWidths) { $charts = Copy-SeatReviewCharts $previousCharts }
-            else { $charts = Get-SeatCharts $layouts $settings $people $previousCharts $links ($retention -ceq 'preserve') $pins }
+            else { $charts = Get-SeatCharts $layouts $settings $people $previousCharts $links ($retention -ceq 'preserve') $pins $read.older_rows }
             if ($Mode -ceq 'revise') {
-                $logs += @(Invoke-SeatEdits $charts $people $RequestFile.value.changes)
+                $logs += @(Invoke-SeatEdits $charts $people $RequestFile.value.changes $layouts $settings.outer_edge)
                 if ($RequestFile.value.schedule) { $logs += @{ op = 'schedule'; time_changed = [bool]$changeTime; halls_changed = (-not $sameSchedule) } }
             }
             $rendered = Render-SeatDeck $zip $deck $layouts $charts $people $schedule $settings $RoundName $adopted ([bool]$Inputs.parameters.adopted_time_override)

@@ -38,7 +38,7 @@ function Join-SeatPeople($Previous, $Current, [bool]$Unchanged, [bool]$Manual) {
 }
 
 function Get-SeatOrder($People, [string]$Order) {
-    if ($Order -ceq 'roster') { return $People }
+    if ($Order -cne 'alternate_gender') { return $People }
     $men = @($People | Where-Object gender -ceq '남')
     $women = @($People | Where-Object gender -ceq '여')
     # 앞쪽 성별 묶음은 명단상 처음 등장하는 알려진 성별로 시작합니다.
@@ -70,7 +70,86 @@ function Get-SeatLane($Bands, [int]$Lane) {
     return @($start..($start + $Bands[$Lane] - 1))
 }
 
-function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$Keep, [string]$Order, $Pins) {
+function Get-SeatHallGeometry($Table) {
+    # 두 배 좌표를 쓰면 좌석 가운데와 홀 가운데를 정수로 비교할 수 있습니다.
+    $centers = @{}
+    $left = 0L
+    for ($i = 1; $i -le $Table.width; $i++) {
+        $size = $Table.columns[$Table.offset + $i - 1]
+        $centers[$i] = 2 * $left + $size
+        $left += $size
+    }
+    return @{ centers = $centers; middle = $left }
+}
+
+function Get-SeatRowEdges($Slots, $Hall, [string]$Edge) {
+    $left = @($Slots | Where-Object { $Hall.centers[[int]$_.column] -le $Hall.middle } | Sort-Object column)
+    $right = @($Slots | Where-Object { $Hall.centers[[int]$_.column] -gt $Hall.middle } | Sort-Object column)
+    $ends = @(
+        if ($Edge -cne 'aisle') {
+            if ($left.Count) { @{ slot = $left[0]; distance = $Hall.centers[[int]$left[0].column] } }
+            if ($right.Count) { @{ slot = $right[-1]; distance = 2 * $Hall.middle - $Hall.centers[[int]$right[-1].column] } }
+        }
+        if ($Edge -cne 'wall') {
+            if ($left.Count) { @{ slot = $left[-1]; distance = $Hall.middle - $Hall.centers[[int]$left[-1].column] } }
+            if ($right.Count) { @{ slot = $right[0]; distance = $Hall.centers[[int]$right[0].column] - $Hall.middle } }
+        }
+    )
+    $seen = @{}
+    foreach ($end in ($ends | Sort-Object { $_.distance }, { $_.slot.column })) {
+        if ($seen.ContainsKey([int]$end.slot.column)) { continue }
+        $seen[[int]$end.slot.column] = $true
+        $end.slot
+    }
+}
+
+function Set-SeatEdgeOrder($Slots, $People, $Retained, $OlderRows, $Hall, [string]$Edge) {
+    foreach ($group in ($People | Group-Object group)) {
+        $pending = @($group.Group | Where-Object { -not $Retained.ContainsKey([int]$_.row) })
+        if (-not $pending.Count) { continue }
+        $lines = @(foreach ($line in ($Slots | Where-Object owner -eq ([int]$group.Name) | Group-Object line | Sort-Object { [int]$_.Name })) {
+            $openSeats = @($line.Group | Where-Object { $_.row -and -not $Retained.ContainsKey([int]$_.row) } | Sort-Object column)
+            if ($openSeats.Count) {
+                @{ slots = $line.Group; open = $openSeats; members = @{} }
+            }
+        })
+        $backFirst = $lines.Clone()
+        [Array]::Reverse($backFirst)
+        foreach ($gender in @('남','여','모름')) {
+            $members = @($pending | Where-Object gender -ceq $gender)
+            $availableLines = $lines
+            if ($gender -ceq '남') { $availableLines = $backFirst }
+            $placed = 0
+            foreach ($line in $availableLines) {
+                while ($placed -lt $members.Count -and $line.members.Count -lt $line.open.Count) {
+                    $line.members[[int]$members[$placed].row] = $true
+                    $placed++
+                }
+                if ($placed -eq $members.Count) { break }
+            }
+        }
+        foreach ($line in $lines) {
+            $members = @($pending | Where-Object { $line.members.ContainsKey([int]$_.row) })
+            $older = @($members | Where-Object { $OlderRows.ContainsKey([int]$_.row) })
+            $usedRows = @{}
+            $usedColumns = @{}
+            if ($older.Count) {
+                $openColumns = @($line.open.column)
+                foreach ($slot in @(Get-SeatRowEdges $line.slots $Hall $Edge | Where-Object { $_.column -in $openColumns })) {
+                    if ($usedRows.Count -eq $older.Count) { break }
+                    $slot.row = $older[$usedRows.Count].row
+                    $usedRows[[int]$slot.row] = $true
+                    $usedColumns[[int]$slot.column] = $true
+                }
+            }
+            $remaining = @($members | Where-Object { -not $usedRows.ContainsKey([int]$_.row) })
+            $openSeats = @($line.open | Where-Object { -not $usedColumns.ContainsKey([int]$_.column) })
+            for ($i = 0; $i -lt $openSeats.Count; $i++) { $openSeats[$i].row = $remaining[$i].row }
+        }
+    }
+}
+
+function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$Keep, $Settings, $Pins, $OlderRows, $Table) {
     $positions = @{}
     $retained = @{}
     $valid = @{}
@@ -109,7 +188,7 @@ function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$
     $laneStarts = @{}
     for ($g = 0; $g -lt $groups.Count; $g++) {
         $group = [int]$groups[$g].Name
-        $pending = @(Get-SeatOrder @($groups[$g].Group | Where-Object { -not $retained.ContainsKey([int]$_.row) }) $Order)
+        $pending = @(Get-SeatOrder @($groups[$g].Group | Where-Object { -not $retained.ContainsKey([int]$_.row) }) $Settings.order)
         if (-not $pending.Count) { continue }
         $lane = $g % $Bands.Count
         $cols = Get-SeatLane $Bands $lane
@@ -148,7 +227,11 @@ function New-SeatArrangement($People, $Previous, $Links, $Width, $Bands, [bool]$
             $line++
         }
     }
-    return @{ slots = @($positions.Values | Sort-Object line,column); height = [Math]::Max(1, $height); width = $Width; bands = $Bands }
+    $slots = @($positions.Values | Sort-Object line,column)
+    if ($Settings.order -ceq 'gender_back_age_edge') {
+        Set-SeatEdgeOrder $slots $People $retained $OlderRows (Get-SeatHallGeometry $Table) $Settings.outer_edge
+    }
+    return @{ slots = $slots; height = [Math]::Max(1, $height); width = $Width; bands = $Bands }
 }
 
 function Get-SeatFixedPlacements($Schedule, $Previous, $Links) {
@@ -175,7 +258,7 @@ function Get-SeatFixedPlacements($Schedule, $Previous, $Links) {
     return $placements
 }
 
-function Get-SeatCharts($Layouts, $Settings, $People, $Previous, $Links, [bool]$Keep, $Pins) {
+function Get-SeatCharts($Layouts, $Settings, $People, $Previous, $Links, [bool]$Keep, $Pins, $OlderRows) {
     $results = [Collections.Generic.List[object]]::new()
     foreach ($layout in $Layouts) {
         $base = @($Previous | Where-Object { $_.key -ceq $layout.key -and $_.hall -ceq $layout.hall })[0]
@@ -199,7 +282,7 @@ function Get-SeatCharts($Layouts, $Settings, $People, $Previous, $Links, [bool]$
             $bands = @(Get-SeatBands $layout.hall_table @($subset | Group-Object group).Count)
             if ($base -and $Keep -and $base.width -eq $layout.hall_table.table.width) { $bands = $base.bands }
             $width = [int]($bands | Measure-Object -Sum).Sum
-            $arrangement = New-SeatArrangement $subset $base $Links $width $bands $Keep $Settings.order $Pins[$layout.key]
+            $arrangement = New-SeatArrangement $subset $base $Links $width $bands $Keep $Settings $Pins[$layout.key] $OlderRows $layout.hall_table.table
         }
         $arrangement.key = $layout.key
         $arrangement.hall = $layout.hall
@@ -250,7 +333,21 @@ function Sync-SeatSameHall($Charts, $People) {
     }
 }
 
-function Invoke-SeatEdits($Charts, $People, $Changes) {
+function Find-SeatEdgeTarget($Chart, $Person, $Seat, $Table, [string]$Edge) {
+    $hall = Get-SeatHallGeometry $Table
+    $zone = @($Chart.slots | Where-Object owner -eq $Person.group | Group-Object line |
+        Sort-Object { [int]$_.Name -ne $Seat.line }, { [int]$_.Name })
+    foreach ($line in $zone) {
+        $ends = @(Get-SeatRowEdges $line.Group $hall $Edge)
+        foreach ($end in $ends) { if ($end.row -eq $Seat.row) { return $end } }
+        if (-not $Seat.fixed) {
+            foreach ($end in $ends) { if (-not $end.row -and -not $end.fixed) { return $end } }
+        }
+    }
+    Stop-Group 'edge_seat_unavailable' @{ section = $Chart.key; group = $Person.group }
+}
+
+function Invoke-SeatEdits($Charts, $People, $Changes, $Layouts, [string]$OuterEdge) {
     foreach ($change in $Changes) {
         $key = $change.section
         if (-not $key) { $key = '합반' }
@@ -271,7 +368,7 @@ function Invoke-SeatEdits($Charts, $People, $Changes) {
             $b.owner = $person.group
             [pscustomobject]@{ op = 'swap'; section = $chart.key; rows = @($person.row, $other.row) }
         }
-        elseif ($change.op -cin @('pin','unpin')) {
+        elseif ($change.op -cin @('pin','pin_edge','unpin')) {
             $person = Resolve-SeatPerson $People $change.person
             if ($chartMatch[0].keep_seats -and $person.division -cne $key) { Stop-Group 'request_invalid' }
             $seat = Get-SeatAt $chart $person
@@ -280,25 +377,41 @@ function Invoke-SeatEdits($Charts, $People, $Changes) {
                 [pscustomobject]@{ op = 'unpin'; section = $chart.key; row = $person.row }
                 continue
             }
-            if ([string]$change.line -notmatch '^[1-9][0-9]{0,2}$' -or [string]$change.column -notmatch '^[1-9][0-9]?$' -or
-                [int]$change.line -gt $chart.height -or [int]$change.column -gt $chart.width) { Stop-Group 'request_invalid' }
-            $target = @($chart.slots | Where-Object { $_.line -eq $change.line -and $_.column -eq $change.column })
+            if ($change.op -ceq 'pin_edge') {
+                $edge = $OuterEdge
+                if ($change.PSObject.Properties['edge']) {
+                    if ($change.edge -isnot [string] -or $change.edge -cnotin @('wall','aisle','both')) { Stop-Group 'request_invalid' }
+                    $edge = $change.edge
+                }
+                if ($change.PSObject.Properties['line'] -or $change.PSObject.Properties['column']) { Stop-Group 'request_invalid' }
+                $layout = @($Layouts | Where-Object key -ceq $chart.key)[0]
+                $target = @(Find-SeatEdgeTarget $chart $person $seat $layout.hall_table.table $edge)
+                $line = $target[0].line
+                $column = $target[0].column
+            }
+            else {
+                if ([string]$change.line -notmatch '^[1-9][0-9]{0,2}$' -or [string]$change.column -notmatch '^[1-9][0-9]?$' -or
+                    [int]$change.line -gt $chart.height -or [int]$change.column -gt $chart.width) { Stop-Group 'request_invalid' }
+                $line = [int]$change.line
+                $column = [int]$change.column
+                $target = @($chart.slots | Where-Object { $_.line -eq $line -and $_.column -eq $column })
+            }
             if ($target.Count -and $target[0].row -and $target[0].row -ne $seat.row) { Stop-Group 'seat_occupied' @{ row = $target[0].row } }
-            if ($seat.fixed -and ($seat.line -ne $change.line -or $seat.column -ne $change.column)) {
+            if ($seat.fixed -and ($seat.line -ne $line -or $seat.column -ne $column)) {
                 Stop-Group 'fixed_seat_changed' @{ row = $person.row }
             }
-            if ($seat.line -eq $change.line -and $seat.column -eq $change.column) { $seat.fixed = $true }
+            if ($seat.line -eq $line -and $seat.column -eq $column) { $seat.fixed = $true }
             else {
                 if ($target.Count) {
                     $target[0].row = $person.row
                     $target[0].owner = $person.group
                     $target[0].fixed = $true
                 }
-                else { $chart.slots += New-SeatSlot $change.line $change.column $person.group $person.row $true }
+                else { $chart.slots += New-SeatSlot $line $column $person.group $person.row $true }
                 $seat.row = 0
                 $seat.fixed = $false
             }
-            [pscustomobject]@{ op = 'pin'; section = $chart.key; row = $person.row; line = [int]$change.line; column = [int]$change.column }
+            [pscustomobject]@{ op = 'pin'; section = $chart.key; row = $person.row; line = $line; column = $column }
         }
         else { Stop-Group 'request_invalid' }
     }

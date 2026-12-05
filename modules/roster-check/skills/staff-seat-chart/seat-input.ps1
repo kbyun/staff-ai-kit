@@ -60,7 +60,7 @@ function Get-SeatSettings($Root, $RequestedProfile) {
     $selection = $profiles[$profile]
     $settings = [ordered]@{
         profile = $profile; hall = '큰 강의장'; time = ''; divisions = @()
-        order = 'alternate_gender'; final_file = 'standalone'
+        order = 'alternate_gender'; outer_edge = 'wall'; final_file = 'standalone'
         before_confirm = 'compact'; after_confirm = 'preserve'
         print_roster = $true; division_style = 'plain'; routing_work = ''; routing_change = '자리표 확정'
         notice_keys = [pscustomobject]@{ hall = '합반 강의장'; time = '합반 시간'; division_halls = @{} }
@@ -72,7 +72,8 @@ function Get-SeatSettings($Root, $RequestedProfile) {
             if ($key -notin @('hash','profile') -and $obj.PSObject.Properties[$key]) { $settings[$key] = $obj.$key }
         }
     }
-    $null = Get-SeatChoice $settings.order @('alternate_gender','roster')
+    $null = Get-SeatChoice $settings.order @('alternate_gender','roster','gender_back_age_edge')
+    $null = Get-SeatChoice $settings.outer_edge @('wall','aisle','both')
     $null = Get-SeatChoice $settings.final_file @('standalone','adopt_required')
     $null = Get-SeatChoice $settings.before_confirm @('compact','preserve')
     $null = Get-SeatChoice $settings.after_confirm @('compact','preserve')
@@ -160,7 +161,7 @@ function Get-SeatGroupSource($Root, $RoundName) {
     }
 }
 
-function Get-SeatHeaders($Cells, [bool]$FromKit, [string]$Columns, $Divisions) {
+function Get-SeatHeaders($Cells, [bool]$FromKit, [string]$Columns, $Divisions, [bool]$ReadAgeGroup) {
     $aliases = @{
         name = @('이름','성명'); gender = @('성별'); group = @('합반 조','조')
         division = @('참가자1: 과정 선택','과정 선택','분반'); leader = @('합반 조장')
@@ -174,6 +175,7 @@ function Get-SeatHeaders($Cells, [bool]$FromKit, [string]$Columns, $Divisions) {
         $aliases.center = @('센터')
         $aliases.row = @('명단 행')
     }
+    if ($ReadAgeGroup) { $aliases.age_group = @('연령그룹') }
     $custom = $null
     if ($Columns) {
         if ($FromKit -or $Columns -notmatch '^분반\s*=\s*([^;=]+)$') { Stop-Group 'invalid_arguments' }
@@ -191,7 +193,7 @@ function Get-SeatHeaders($Cells, [bool]$FromKit, [string]$Columns, $Divisions) {
             else { $found = @($Cells.Keys | Where-Object { (ConvertTo-HeaderKey $Cells[$_]) -ceq (ConvertTo-HeaderKey $custom) }) }
             if ($found.Count -eq 1) {
                 $title = ConvertTo-HeaderKey $Cells[$found[0]]
-                if ($title -match '상담|나이|호수|연락|전화|메일|주소|참고|생년|과정$' -and $title -notin @('분반과정','분반선택과정')) {
+                if ($title -match '상담|나이|연령|호수|연락|전화|메일|주소|참고|생년|생일|출생|과정$|^(age|dob|birthdate|dateofbirth)$' -and $title -notin @('분반과정','분반선택과정')) {
                     Stop-Group 'sensitive_column'
                 }
             }
@@ -280,6 +282,8 @@ function Read-SeatXlsx($Path, $Sheet, $HeaderOptions) {
                     if ($col -le $previous -or $col -ge 16384) { Stop-Group 'unreadable_file' }
                     $previous = $col
                     if (-not $fields -or $col -in $fields.Values) {
+                        if ($fields -and $col -eq $fields.age_group -and
+                            ($cell.SelectSingleNode("./*[local-name()='f']") -or $cell.GetAttribute('t') -ceq 'e')) { continue }
                         $value = Read-SeatXlsxCell $cell $shared $rowNumber (-not $fields)
                         if ($value) { $cells[$col] = $value }
                     }
@@ -295,15 +299,16 @@ function Read-SeatXlsx($Path, $Sheet, $HeaderOptions) {
     finally { $zip.Dispose() }
 }
 
-function Get-SeatPeople($Source, $Schedule) {
+function Get-SeatPeople($Source, $Schedule, [bool]$ReadAgeGroup) {
     $kit = $Source.kind -ceq 'group'
     $extension = [IO.Path]::GetExtension($Source.path).ToLowerInvariant()
     if ($extension -notin @('.csv','.tsv','.xlsx','.xlsm') -or ($Source.sheet -and $extension -notin @('.xlsx','.xlsm'))) { Stop-Group 'invalid_arguments' }
-    $headerOptions = @{ FromKit = $kit; Columns = $Source.columns; Divisions = $Schedule.divisions }
+    $headerOptions = @{ FromKit = $kit; Columns = $Source.columns; Divisions = $Schedule.divisions; ReadAgeGroup = $ReadAgeGroup }
     $fields = $null
     $people = [Collections.Generic.List[object]]::new()
     $excluded = 0
     $seenRows = @{}
+    $olderRows = @{}
     $read = {
         if ($extension -in @('.csv','.tsv')) { Read-SeatDelimited $Source.path $headerOptions }
         else { Read-SeatXlsx $Source.path $Source.sheet $headerOptions }
@@ -312,8 +317,15 @@ function Get-SeatPeople($Source, $Schedule) {
         $item = $_
         if ($item.fields) { $fields = $item.fields }
         else {
+            $older = $fields.ContainsKey('age_group') -and $item.cells[$fields.age_group] -ceq '연령2'
+            if ($fields.ContainsKey('age_group')) {
+                $item.cells.Remove($fields.age_group)
+                if (-not $item.cells.Count) { return }
+            }
             $values = @{}
-            foreach ($field in $fields.Keys) { $values[$field] = [string]$item.cells[$fields[$field]] }
+            foreach ($field in $fields.Keys) {
+                if ($field -cne 'age_group') { $values[$field] = [string]$item.cells[$fields[$field]] }
+            }
             $row = [int]$item.row
             if ($kit -and $values.role -ceq '조장') { $excluded++ }
             elseif (-not $kit -and $values.leader -ceq '조장') { $excluded++ }
@@ -337,6 +349,7 @@ function Get-SeatPeople($Source, $Schedule) {
                 $person = [pscustomobject]@{ row = $row; name = $values.name; group = $group; division = $division; gender = $gender
                     center = [string]$values.center; course = [string]$values.course }
                 $seenRows[$row] = $true
+                if ($older) { $olderRows[$row] = $true }
                 $people.Add($person)
                 if ($people.Count -gt 500) { Stop-Group 'too_many_people' }
             }
@@ -344,7 +357,7 @@ function Get-SeatPeople($Source, $Schedule) {
     }
     if (-not $people.Count) { Stop-Group 'no_participants' }
     if ((Get-SeatFileHash $Source.path) -cne $Source.hash) { Stop-Group 'source_changed_during_run' }
-    return @{ people = $people.ToArray(); excluded = $excluded; gender_available = $fields.ContainsKey('gender') }
+    return @{ people = $people.ToArray(); excluded = $excluded; gender_available = $fields.ContainsKey('gender'); older_rows = $olderRows }
 }
 
 function Read-SeatRouting($Root, $Settings) {

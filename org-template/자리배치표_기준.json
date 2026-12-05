@@ -2,6 +2,7 @@
   "schema": "staff-seat-chart-config/1",
   "default_profile": "1-2",
   "order": "alternate_gender",
+  "outer_edge": "wall",
   "final_file": "standalone",
   "before_confirm": "compact",
   "after_confirm": "preserve",
