@@ -293,6 +293,30 @@ try {
     Save-TestText $changedFile ($contents + '가상추가가나,여,2,가상조장,2과정,EXCLUDED-NOTE,EXCLUDED-ORDER' + "`n")
     $compactMutable = Join-Path $tempRoot 'manual-mutable.csv'
     [IO.File]::Copy($manualFile,$compactMutable)
+    $routePath = Join-Path $cfgDir '연쇄순서.md'
+    $variedRouting = $literalRouting.Replace('## 업무: 모의 행사', "   ##`t업무: 모의 행사 ##`t")
+    $variedRouting = $variedRouting.Replace('## 변경 종류별 알릴 곳', "  ###`t변경 종류별 알릴 곳 ##`t")
+    $seatRouteSettings = @{ routing_work = '모의 행사'; routing_change = '자리표 확정' }
+    $otherRouting = $variedRouting.Replace('업무: 모의 행사', '업무: 다른 모의 행사')
+    $routeCases = @(
+        @{ body = $variedRouting; valid = $true }
+        @{ body = "$variedRouting`n`n$otherRouting"; valid = $true }
+        @{ body = "$variedRouting`n`n<div hidden>`n$literalRouting`n</div>"; valid = $true }
+        @{ body = "$variedRouting`n`n" + ($literalRouting -replace '(?m)^', '> '); valid = $true }
+        @{ body = "$literalRouting`n`n$variedRouting"; valid = $false }
+        @{ body = "$literalRouting`n`n  ###`t변경 종류별 알릴 곳 ##"; valid = $false }
+        @{ body = "$literalRouting`n`n ####`t변경 종류별 알릴 곳 ##"; valid = $false }
+    )
+    foreach ($case in $routeCases) {
+        Save-TestText $routePath $case.body
+        $route = Read-SeatRouting $compact $seatRouteSettings
+        if ($case.valid) {
+            Assert-SeatTest (-not $route.warning -and $route.targets.Count -eq 1 -and
+                $route.targets[0] -ceq '모의 인쇄 담당') '자리표 제목 변형과 별도 업무·숨은 예시의 구별'
+        } else {
+            Assert-SeatTest ($route.warning -and $route.targets.Count -eq 0) '자리표 업무·표 중복과 표 수준 오류는 확인 필요'
+        }
+    }
     $compact2 = New-TestWork 'compact2'
     $v1 = Run-SeatTest $compact2 $roundName Draft @{ Template = $templateFile; Manual = $compactMutable; ManualDigest = Get-SeatFileHash $compactMutable }
     Save-TestText $compactMutable $contents

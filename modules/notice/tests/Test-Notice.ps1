@@ -850,6 +850,60 @@ $tests = [ordered]@{
         $null = Invoke-NoticeTest @{ Action = 'revise'; Dir = $draft.dir; RefreshBasis = $true } 2 'table_invalid'
         Assert-NoticeEqual @([IO.Directory]::GetDirectories((Join-Path $root '결과/공지/변동'))).Count 1 '잘못된 표로 새 후보가 생기지 않음'
     }
+    N37 = {
+        $chainPath = '기관설정/연쇄순서.md'
+        $workHeading = "## 업무: $workName"
+        $changeHeading = '## 변경 종류별 알릴 곳'
+        $variedWork = "   ##`t업무: $workName `t####`t"
+        $variedChange = "  ###`t변경 종류별 알릴 곳 `t##`t"
+        $blankChain = $chainText.Replace('| 조장방 → 행정 담당 | 분반 변동 |', '| | 분반 변동 |')
+        $secondTable = [regex]::Match($chainText, '(?s)## 변경 종류별 알릴 곳.*').Value
+        $varied = $blankChain.Replace($workHeading, $variedWork).Replace($changeHeading, $variedChange)
+        $varied = $varied.Replace('### 알릴 곳', " ###`t알릴 곳 ###`t")
+        $arg = @{ Action = 'targets'; Work = $workName; Change = '분반 변동' }
+
+        foreach ($newline in @("`n","`r`n","`r")) {
+            New-FixtureFile $chainPath ($varied -replace '\r\n|\r|\n', $newline)
+            Assert-NoticeEqual (Invoke-NoticeTest $arg).targets.Count 0 '제목 변형과 줄바꿈이 다른 정상 빈 행'
+        }
+        New-FixtureFile $chainPath ("<div>예시</div>`n# 예시 설명`n`n" + $varied)
+        Assert-NoticeEqual (Invoke-NoticeTest $arg).targets.Count 0 '원시 HTML 블록을 끝낸 빈 줄 뒤 정상 업무'
+        foreach ($heading in @("$changeHeading ", "$changeHeading ##", $variedChange, ' #### 변경 종류별 알릴 곳 #')) {
+            New-FixtureFile $chainPath ($blankChain + "`n`n" + $secondTable.Replace($changeHeading, $heading))
+            $null = Invoke-NoticeTest $arg 2 'table_invalid'
+            $null = Invoke-NoticeTest @{ Action = 'change-start'; Work = $workName; Change = $arg.Change } 2 'table_invalid'
+        }
+        New-FixtureFile $chainPath ($blankChain.Replace($changeHeading, '###### 변경 종류별 알릴 곳'))
+        $null = Invoke-NoticeTest $arg 2 'table_invalid'
+        New-FixtureFile $chainPath ($blankChain + "`n`n  ####`t알릴 곳 #")
+        $null = Invoke-NoticeTest $arg 2 'table_invalid'
+        foreach ($heading in @("$workHeading ", "$workHeading ##", $variedWork, " ###`t업무: $workName ##")) {
+            New-FixtureFile $chainPath ($blankChain + "`n`n" + $chainText.Replace($workHeading, $heading))
+            $null = Invoke-NoticeTest $arg 2 'work_duplicate'
+        }
+        New-FixtureFile $chainPath ($blankChain.Replace($workHeading, " ###`t업무: $workName ##"))
+        $null = Invoke-NoticeTest $arg 2 'table_invalid'
+
+        $hidden = $chainText.Replace($workHeading, $variedWork).Replace($changeHeading, $variedChange)
+        $otherWork = $hidden.Replace("업무: $workName", '업무: 다른 모의 업무')
+        $arg.Action = 'change-start'
+        foreach ($example in @(
+            $otherWork
+            "<!-- 예시`n$hidden`n-->"
+            "<div hidden>`n$hidden`n</div>"
+            "~~~md`n$hidden`n~~~"
+            ($hidden -replace '(?m)^', '> ')
+            ($hidden -replace '(?m)^', '    ')
+            ($hidden -replace '(?m)^', "`t")
+            ($secondTable.Replace($changeHeading, '  ###<!-- 숨은 예시 --> 변경 종류별 알릴 곳 ##'))
+            ($secondTable.Replace($changeHeading, '## 변경 종류별 알릴 곳#'))
+            ($secondTable.Replace($changeHeading, '## 변경 종류별 알릴 곳 #<!-- 예시 -->'))
+        )) {
+            New-FixtureFile $chainPath ("$varied`n`n$example")
+            Assert-NoticeEqual (Invoke-NoticeTest $arg).result 'no_targets' '별도 업무와 본문 밖 예시는 정상 빈 행과 구별'
+        }
+        Assert-NoticeEqual ([IO.Directory]::Exists((Join-Path $root '결과'))) $false '표 검증에서 초안 및 발신 결과 없음'
+    }
     N17 = {
         $result = Get-FixtureDraft '1,2,3,4,5,6'
         $arg = @{ Action = 'make-list'; Dir = $result.dir; Items = '1,99' }

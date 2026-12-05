@@ -199,6 +199,13 @@ try {
     $roles = $routing.Substring(0, $routing.IndexOf($changeHeading, [StringComparison]::Ordinal))
     $blankTable = "$changeHeading`n$header`n$separator`n$line"
     $threeColumnTable = "$changeHeading`n{0}`n| --- | --- | --- |`n| 조 배정 확정 | 모의 인쇄 담당 |  |"
+    $workHeading = '## 업무: 모의 행사'
+    $variedWork = "   ##`t업무: 모의 행사 `t####`t"
+    $variedChange = "  ###`t변경 종류별 알릴 곳 `t##`t"
+    $targetTable = $blankTable.Replace($line, '| 조 배정 확정 | 모의 인쇄 담당 |')
+    $otherWork = $roles.Replace($workHeading, $variedWork.Replace('모의 행사', '다른 모의 업무')) +
+        $targetTable.Replace($changeHeading, $variedChange)
+    $hiddenExample = $roles.Replace($workHeading, $variedWork) + $targetTable.Replace($changeHeading, $variedChange)
     $cases = [ordered]@{
         targeted = $routing.Replace($line, '| 조 배정 확정 | 모의 인쇄 담당, 모의 조장용 방 |')
         missing = $routing.Replace($line, '')
@@ -216,14 +223,36 @@ try {
         'missing-change-column' = $roles + $blankTable.Replace($header, '| 잘못된 변경 이름 | 알릴 곳(차례대로) |')
         'missing-target-column' = $roles + $blankTable.Replace($header, '| 변경 | 잘못된 머리글 |')
         'duplicate-table' = $roles + $blankTable + "`n`n#" + $blankTable.Replace($line, '| 조 배정 확정 | 모의 인쇄 담당 |')
+        'heading-duplicate-trailing-space' = $roles + $blankTable + "`n`n" + $targetTable.Replace($changeHeading, "$changeHeading ")
+        'heading-duplicate-closing-mark' = $roles + $blankTable + "`n`n" + $targetTable.Replace($changeHeading, "$changeHeading ##")
+        'heading-duplicate-tab-indent' = $roles + $blankTable + "`n`n" + $targetTable.Replace($changeHeading, $variedChange)
+        'heading-wrong-table-level' = $roles + $blankTable + "`n`n" + $targetTable.Replace($changeHeading, "  ####`t변경 종류별 알릴 곳 ##")
+        'heading-wrong-single-level' = $roles + $blankTable.Replace($changeHeading, '# 변경 종류별 알릴 곳')
+        'heading-duplicate-roles' = $roles + $blankTable + "`n`n  ###`t알릴 곳 ##"
+        'heading-duplicate-work-trailing-space' = $routing + "`n`n" + $roles.Replace($workHeading, "$workHeading ") + $targetTable
+        'heading-duplicate-work-closing-mark' = $routing + "`n`n" + $roles.Replace($workHeading, "$workHeading ##") + $targetTable
+        'heading-duplicate-work-tab-indent' = $routing + "`n`n" + $roles.Replace($workHeading, $variedWork) + $targetTable
+        'heading-wrong-work-level' = $routing.Replace($workHeading, " ###`t업무: 모의 행사 ##")
+        'heading-single-variant' = $routing.Replace($workHeading, $variedWork).Replace($changeHeading, $variedChange)
+        'heading-separate-work' = $routing + "`n`n$otherWork"
+        'heading-hidden-examples' = "<div hidden>`n$hiddenExample`n</div>`n`n" + $routing + "`n`n~~~md`n$hiddenExample`n~~~"
+        'duplicate-other-change' = $routing + "`n| 자리표 확정 | 모의 조장용 방 |"
+        'empty-change-name' = $routing + "`n| `t | 모의 인쇄 담당 |"
     }
     foreach ($mode in $cases.Keys) {
         $work = New-Work $mode
+        if ($mode -clike 'heading-*') {
+            Write-FakeText (Join-Path $work '기관설정/조배정_기준.json') '{"require_division":true,"routing_work":"모의 행사"}' 'utf8'
+        }
         $text = $cases[$mode]
         Write-FakeText (Join-Path $work '기관설정/연쇄순서.md') $text 'utf8'
         $candidate = Run-Workflow $groupTool $work Draft (New-GroupOptions $work)
         $confirmation = Run-Workflow $groupTool $work Confirm (New-Approval $candidate)
         if ($mode -cin @('blank-without-roles','blank-legacy-header')) { Check-NewReceipt $work $confirmation $candidate; continue }
+        if ($mode -cin @('heading-single-variant','heading-separate-work','heading-hidden-examples')) {
+            Check-NewReceipt $work $confirmation $candidate
+            continue
+        }
         Check ([bool]$confirmation.notice_draft) "$mode 알림 후보 파일 경로"
         $notice = Join-Path $work $confirmation.notice_draft
         $draft = [IO.File]::ReadAllText($notice)

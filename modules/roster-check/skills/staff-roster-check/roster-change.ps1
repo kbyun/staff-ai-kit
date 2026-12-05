@@ -309,7 +309,7 @@ function Read-Request($RequestFile, $Scope, [string]$BasisHash) {
     return $plan
 }
 
-function Get-RoutingBody([string]$Text) {
+function Get-RosterChangeWorkSections([string]$Text) {
     $shared = Join-Path (Split-Path -Parent $PSScriptRoot) 'staff-knowledge/route-markdown.ps1'
     if (![IO.File]::Exists($shared)) {
         $shared = Join-Path $PSScriptRoot '../../../work-folder/skills/staff-knowledge/route-markdown.ps1'
@@ -318,15 +318,18 @@ function Get-RoutingBody([string]$Text) {
         Stop-Change 'routing_basis_changed' '기본 업무 폴더 모듈을 최신 버전으로 설치해 주세요.'
     }
     . $shared
-    (Get-StaffRoutingMarkdownBody $Text) -join "`n"
+    if (-not (Test-Path Function:\Get-StaffRoutingWorkSections)) {
+        Stop-Change 'routing_basis_changed' '기본 업무 폴더 모듈을 최신 버전으로 설치해 주세요.'
+    }
+    Get-StaffRoutingWorkSections $Text
 }
 
 function Read-RoutingTable([string[]]$Lines, [string]$Title) {
-    $heading = '\A#{2,3} ' + [regex]::Escape($Title) + '\z'
+    $heading = '\A#{1,6} ' + [regex]::Escape($Title) + '\z'
     $index = -1
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         if ($Lines[$i] -cnotmatch $heading) { continue }
-        if ($index -ge 0) { return }
+        if ($index -ge 0 -or $Lines[$i] -cnotmatch '\A#{2,3} ') { return }
         $index = $i + 1
     }
     if ($index -lt 0) { return }
@@ -356,10 +359,9 @@ function Test-RoutingTargets($Plan, $Basis) {
     if (-not $Basis -or -not $Plan.routing_work -or -not $Plan.targets.Count) { return $false }
     try { $decoded = Read-Utf8 $Basis.bytes }
     catch { return $false }
-    $body = Get-RoutingBody $decoded.text
-    $blocks = [regex]::Matches($body, '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+    $blocks = @(Get-RosterChangeWorkSections $decoded.text)
     $workBlock = @($blocks | Where-Object { $_.Groups['name'].Value.Trim() -ceq $Plan.routing_work })
-    if ($workBlock.Count -ne 1) { return $false }
+    if ($workBlock.Count -ne 1 -or $workBlock[0].Groups['marks'].Value -cne '##') { return $false }
     $lines = $workBlock[0].Groups['body'].Value.Split([char]10)
     $roles = Read-RoutingTable $lines '알릴 곳'
     $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'

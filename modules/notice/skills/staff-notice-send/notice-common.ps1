@@ -941,7 +941,7 @@ function Get-NoticeTargetState {
     return @{ type = $TargetType; status = $status; room = $room; members = $members }
 }
 
-function Get-NoticeMarkdownBody {
+function Get-NoticeWorkSections {
     param([string]$Text)
     $shared = Join-Path (Split-Path -Parent $PSScriptRoot) 'staff-knowledge/route-markdown.ps1'
     if (![IO.File]::Exists($shared)) {
@@ -951,15 +951,21 @@ function Get-NoticeMarkdownBody {
         Stop-Notice 'chain_missing' '기본 업무 폴더 모듈을 최신 버전으로 설치해 주세요.'
     }
     . $shared
-    Get-StaffRoutingMarkdownBody $Text
+    if (-not (Test-Path Function:\Get-StaffRoutingWorkSections)) {
+        Stop-Notice 'chain_missing' '기본 업무 폴더 모듈을 최신 버전으로 설치해 주세요.'
+    }
+    Get-StaffRoutingWorkSections $Text
 }
 
 function Read-NoticeTable {
     param([string[]]$Lines, [string]$Title)
-    $heading = '^#{2,3} ' + [regex]::Escape($Title) + '\z'
+    $heading = '^#{1,6} ' + [regex]::Escape($Title) + '\z'
     $index = -1
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         if ($Lines[$i] -cnotmatch $heading) { continue }
+        if ($Lines[$i] -cnotmatch '^#{2,3} ') {
+            Stop-Notice 'table_invalid' "연쇄순서의 「$Title」 제목은 ## 또는 ###으로 써 주세요."
+        }
         if ($index -ge 0) { Stop-Notice 'table_invalid' "연쇄순서의 같은 업무에 「$Title」 제목이 두 번 이상 있습니다." }
         $index = $i + 1
     }
@@ -1008,11 +1014,13 @@ function Get-NoticeChain {
     }
     if (-not [IO.File]::Exists($path)) { Stop-Notice 'chain_missing' '업무 폴더에서 연쇄순서 파일을 찾지 못했습니다.' }
     $bytes = [IO.File]::ReadAllBytes($path)
-    $body = (Get-NoticeMarkdownBody (ConvertFrom-NoticeBytes $bytes)) -join "`n"
-    $blocks = [regex]::Matches($body, '(?m)^## 업무:[ \t]*(?<name>[^\n]*)\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+    $blocks = @(Get-NoticeWorkSections (ConvertFrom-NoticeBytes $bytes))
     $selected = @($blocks | Where-Object { [string]::Equals($_.Groups['name'].Value.Trim(), $WorkName, [StringComparison]::Ordinal) })
     if ($selected.Count -eq 0) { Stop-Notice 'work_missing' '연쇄순서 파일에서 이 업무를 찾지 못했습니다.' }
     if ($selected.Count -ne 1) { Stop-Notice 'work_duplicate' '연쇄순서 파일에 같은 업무 제목이 여러 번 있습니다.' }
+    if ($selected[0].Groups['marks'].Value -cne '##') {
+        Stop-Notice 'table_invalid' '연쇄순서의 업무 제목은 ##으로 써 주세요.'
+    }
 
     $lines = $selected[0].Groups['body'].Value.Split([char]10)
     $table = Read-NoticeTable $lines '알릴 곳'

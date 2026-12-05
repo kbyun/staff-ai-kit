@@ -4846,15 +4846,27 @@ function Invoke-Cancel([string]$Work, [string]$RoundName) {
 
 # ---------- 확정과 알림 초안 ----------
 
-function Read-RoutingTable([string[]]$Lines, [string]$Title) {
-    $heading = '\A#{2,3} ' + [regex]::Escape($Title) + '\z'
-    $index = -1
+function Get-RoutingWorkSections([string]$Text) {
+    $helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'staff-knowledge/route-markdown.ps1'
+    if (-not [IO.File]::Exists($helper)) { $helper = Join-Path $PSScriptRoot '../../../work-folder/skills/staff-knowledge/route-markdown.ps1' }
+    if (-not [IO.File]::Exists($helper)) { return }
+    . $helper
+    if (Test-Path Function:\Get-StaffRoutingWorkSections) { Get-StaffRoutingWorkSections $Text }
+}
+
+function Find-RoutingTableHeading([string[]]$Lines, [string]$Title) {
+    $heading = '\A(?<marks>#{1,6}) ' + [regex]::Escape($Title) + '\z'
     for ($i = 0; $i -lt $Lines.Count; $i++) {
-        if ($Lines[$i] -cnotmatch $heading) { continue }
-        if ($index -ge 0) { return $null }
-        $index = $i + 1
+        if ($Lines[$i] -cmatch $heading) {
+            @{ index = $i; valid = $Matches.marks.Length -in @(2,3) }
+        }
     }
-    if ($index -lt 0) { return $null }
+}
+
+function Read-RoutingTable([string[]]$Lines, [string]$Title) {
+    $headings = @(Find-RoutingTableHeading $Lines $Title)
+    if ($headings.Count -ne 1 -or -not $headings[0].valid) { return $null }
+    $index = $headings[0].index + 1
     while ($index -lt $Lines.Count -and $Lines[$index] -match '^\s*(?:>|$)') { $index++ }
     $rows = New-Object System.Collections.Generic.List[object]
     while ($index -lt $Lines.Count -and $Lines[$index] -match '^ {0,3}\|') {
@@ -4890,24 +4902,18 @@ function Get-Routing([string]$Work, $Config) {
         try { if (Get-SafeItem $choice.path $false $true) { $path = $choice.path; $result.source = $choice.source; break } } catch { }
     }
     if (-not $path) { return $result }
-    $helper = Join-Path (Split-Path -Parent $PSScriptRoot) 'staff-knowledge/route-markdown.ps1'
-    if (-not [IO.File]::Exists($helper)) { $helper = Join-Path $PSScriptRoot '../../../work-folder/skills/staff-knowledge/route-markdown.ps1' }
-    $text = Read-TextFile $path
-    if ([IO.File]::Exists($helper)) {
-        . $helper
-        $text = (Get-StaffRoutingMarkdownBody $text) -join "`n"
-    }
-    $blocks = [regex]::Matches($text, '(?m)^## 업무:[ \t]*(?<name>[^\r\n]*)\r?\n?(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+    $blocks = @(Get-RoutingWorkSections (Read-TextFile $path))
     $chosen = @($blocks | Where-Object { $Config.routing_work -and $_.Groups['name'].Value.Trim() -ceq $Config.routing_work })
     if ($chosen.Count -eq 0 -and -not $Config.routing_work -and $blocks.Count -eq 1) { $chosen = @($blocks[0]) }
     if ($chosen.Count -ne 1) { $result.problem = '연쇄순서에서 업무를 하나로 고르지 못함(기관 설정 routing_work 확인)'; return $result }
+    if ($chosen[0].Groups['marks'].Value -cne '##') { $result.problem = '연쇄순서의 업무 제목은 ##으로 써 주세요'; return $result }
     $result.work = $chosen[0].Groups['name'].Value.Trim()
-    # 업무 덩어리 안의 표만 봅니다. 표 제목(##)이 업무 제목과 같은 단계라 덩어리 끝을 다음 「## 업무:」로 잡습니다.
-    $start = $chosen[0].Index
-    $nextWork = [regex]::Match($text.Substring($start + 1), '(?m)^## 업무:')
-    $end = $text.Length
-    if ($nextWork.Success) { $end = $start + 1 + $nextWork.Index }
-    $lines = $text.Substring($start, $end - $start) -split "\r?\n"
+    $lines = $chosen[0].Groups['body'].Value.Split([char]10)
+    $roleHeadings = @(Find-RoutingTableHeading $lines '알릴 곳')
+    if ($roleHeadings.Count -gt 1 -or ($roleHeadings.Count -eq 1 -and -not $roleHeadings[0].valid)) {
+        $result.problem = '「알릴 곳」 표의 제목을 확인해 주세요'
+        return $result
+    }
     $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'
     if (-not $changes) { $result.problem = '「변경 종류별 알릴 곳」 표가 없거나 형식이 다름'; return $result }
     $orderKey = '알릴 곳(차례대로)'
@@ -4924,11 +4930,15 @@ function Get-Routing([string]$Work, $Config) {
     $wanted = $Config.routing_change
     $missingRow = '「변경 종류별 알릴 곳」에 「{0}」 줄이 없음' -f $wanted
     $changeColumn = $changes.columns['변경']
-    $row = @($changes.entries | Where-Object { $_[$changeColumn] -ceq $wanted })
-    if ($row.Count -gt 1) {
-        $result.problem = '「변경 종류별 알릴 곳」에 「{0}」 줄이 두 개 이상 있음' -f $wanted
-        return $result
+    $changeNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $changes.entries) {
+        $name = $entry[$changeColumn]
+        if (-not $name -or -not $changeNames.Add($name)) {
+            $result.problem = '「변경 종류별 알릴 곳」의 각 줄에 서로 다른 변경 이름을 써 주세요'
+            return $result
+        }
     }
+    $row = @($changes.entries | Where-Object { [string]::Equals($_[$changeColumn], $wanted, [StringComparison]::Ordinal) })
     $exact = $row.Count -eq 1
     if (-not $exact) {
         $row = @($changes.entries | Where-Object { ($_[$changeColumn] -replace '\s', '') -match '조배정' })

@@ -367,18 +367,16 @@ function Read-SeatRouting($Root, $Settings) {
         $path = Find-SeatFile $Root $parts
         if (-not $path) { continue }
         $stamp = Get-SeatFileHash $path
-        $raw = Read-TextFile $path
-        $raw = [regex]::Replace($raw, '(?s)<!--.*?(?:-->|\z)', '')
-        $raw = [regex]::Replace($raw, '(?ms)^ {0,3}(```+|~~~+)[^\n]*\n.*?(?:^ {0,3}\1[^\n]*|\z)', '')
-        $raw = [regex]::Replace($raw, '(?s)<[^>]+>.*?</[^>]+>', '')
-        $works = [regex]::Matches($raw, '(?m)^## 업무:[ \t]*(?<name>[^\r\n]*)\r?\n(?<body>[\s\S]*?)(?=^## 업무:|\z)')
+        $works = @(Get-RoutingWorkSections (Read-TextFile $path))
         $work = @($works | Where-Object { -not $Settings.routing_work -or $_.Groups['name'].Value.Trim() -ceq $Settings.routing_work })
         $targets = @()
-        if ($work.Count -eq 1) {
-            $lines = $work[0].Groups['body'].Value -split '\r?\n'
+        if ($work.Count -eq 1 -and $work[0].Groups['marks'].Value -ceq '##') {
+            $lines = $work[0].Groups['body'].Value.Split([char]10)
+            $roleHeadings = @(Find-RoutingTableHeading $lines '알릴 곳')
+            $validRolesHeading = $roleHeadings.Count -eq 0 -or ($roleHeadings.Count -eq 1 -and $roleHeadings[0].valid)
             $changes = Read-RoutingTable $lines '변경 종류별 알릴 곳'
             $roles = Read-RoutingTable $lines '알릴 곳'
-            if ($changes -and $changes.columns.ContainsKey('변경') -and $changes.columns.ContainsKey('알릴 곳(차례대로)')) {
+            if ($validRolesHeading -and $changes -and $changes.columns.ContainsKey('변경') -and $changes.columns.ContainsKey('알릴 곳(차례대로)')) {
                 $rows = @($changes.entries | Where-Object { $_[$changes.columns['변경']] -ceq $Settings.routing_change })
                 if ($rows.Count -eq 1) {
                     $warning = ''

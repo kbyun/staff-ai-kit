@@ -9,7 +9,8 @@ function Get-StaffRoutingMarkdownBody {
     $inline = @('code','samp','kbd','em','strong','span','b','i','u','small','mark','sub','sup','abbr')
     $blocks = 'address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul'
     $blockStart = [regex]('(?i:\A {0,3}</?(?:' + $blocks + ')(?=[ \t]|/?>|\z))')
-    $structure = '\A(?:#{2,3}[ \t]| {0,3}\|)'
+    $atx = [regex]'\A {0,3}(?<marks>#{1,6})[ \t]+(?<title>.*)\z'
+    $structure = '\A {0,3}(?:#{1,6}[ \t]|\|)'
     $markupPattern = '<!--|<!\[CDATA\[|<\?|<![A-Z]|<(?<closing>/)?(?<name>[A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|\z)'
     $token = [regex]('\\.|(?<!`)(?<ticks>`+)(?!`)' + '|' + $markupPattern)
     $rawToken = [regex]$markupPattern
@@ -39,7 +40,7 @@ function Get-StaffRoutingMarkdownBody {
                 continue
             }
             # A structural line inside the raw block cannot begin a routing section.
-            if ($line -cmatch $structure) {
+            if ($line -cmatch '\A {0,3}(?:#{2,3}[ \t]|\|)') {
                 $blocked = $true
                 $lines.Add('')
                 continue
@@ -139,7 +140,26 @@ function Get-StaffRoutingMarkdownBody {
         }
         $visible = $body.ToString()
         if ($hidden -or $blocked -or $fragmentEnd -or $tags.Count -or ($visible -cmatch $structure -and $line -cnotmatch $structure)) { $lines.Add('') }
-        else { $lines.Add($visible) }
+        else {
+            $heading = $atx.Match($visible)
+            if ($heading.Success) {
+                $title = $heading.Groups['title'].Value
+                # An HTML fragment removed above must not turn a literal # into a closing marker.
+                if ($line -cmatch '[ \t]+#+[ \t]*\z') {
+                    $title = $title -creplace '(?:\A|[ \t]+)#+[ \t]*\z', ''
+                }
+                $title = $title -creplace '[ \t]+\z', ''
+                $visible = $heading.Groups['marks'].Value + ' ' + $title
+            }
+            $lines.Add($visible)
+        }
     }
     $lines
+}
+
+function Get-StaffRoutingWorkSections {
+    param([string]$Text)
+    $body = (Get-StaffRoutingMarkdownBody $Text) -join "`n"
+    # A work heading at the wrong level still separates sections. Callers reject it if selected.
+    [regex]::Matches($body, '(?m)^(?<marks>#{1,6}) 업무:[ \t]*(?<name>[^\n]*)(?:\n|\z)(?<body>[\s\S]*?)(?=^#{1,6} 업무:|\z)')
 }

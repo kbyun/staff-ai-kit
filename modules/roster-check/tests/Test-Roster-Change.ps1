@@ -423,6 +423,13 @@ try {
         @{ label = '인용 안내 아래 정상 표'; body = $chainText.Replace('## 알릴 곳', "## 알릴 곳`n`n> 참고 안내`n"); verify = $true }
         @{ label = '본문에 인용한 주석 표식'; body = $chainText.Replace('## 알릴 곳', ('`<!--`는 예시 표식입니다.' + "`n`n## 알릴 곳")); verify = $true }
     )
+    $variedRouting = $chainText.Replace('## 업무: 연습 행사', "   ##`t업무: 연습 행사 ##`t")
+    $variedRouting = $variedRouting.Replace('## 변경 종류별 알릴 곳', '  ### 변경 종류별 알릴 곳 #')
+    $routingCases += @(
+        @{ label = '업무와 표 제목의 Markdown 변형'; body = $variedRouting; verify = $true }
+        @{ label = '제목 변형의 중복 업무'; body = "$chainText`n`n$variedRouting"; verify = $false }
+        @{ label = '제목 변형의 중복 표'; body = "$chainText`n`n  ###`t변경 종류별 알릴 곳 ##"; verify = $false }
+    )
     foreach ($scenario in $routingCases) {
         [IO.File]::WriteAllText($chain, $scenario.body, $plain)
         $request = New-Request @((New-Patch 'roster' '1조' '2조'))
