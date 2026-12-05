@@ -325,7 +325,36 @@ try {
     $newReference = Join-Path $package 'modules/sample-addon/skills/staff-sample-addon/참고.md'
     Write-TestFile $newReference '압축에서 받은 참고 파일'
     $zip = Join-Path $temp '시험.zip'
-    Compress-Archive -LiteralPath $package -DestinationPath $zip
+    # GitHub ZIP entries always use "/" separators. Windows PowerShell 5.1's
+    # Compress-Archive can write backslash entries, unlike the real download.
+    # Build the same package with canonical ZIP member names on both engines.
+    Add-Type -AssemblyName System.IO.Compression
+    $packageFiles = @(Get-ChildItem -LiteralPath $package -Recurse -File -Force | Sort-Object FullName)
+    $zipStream = [IO.File]::Open($zip, [IO.FileMode]::CreateNew)
+    try {
+        $archive = New-Object IO.Compression.ZipArchive($zipStream, [IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($file in $packageFiles) {
+                $relative = $file.FullName.Substring($package.Length + 1).Replace([char]92, [char]47)
+                $member = $archive.CreateEntry('staff-ai-kit-main/' + $relative)
+                $entryStream = $member.Open()
+                try {
+                    $sourceStream = [IO.File]::OpenRead($file.FullName)
+                    try { $sourceStream.CopyTo($entryStream) } finally { $sourceStream.Dispose() }
+                } finally { $entryStream.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+    } finally { $zipStream.Dispose() }
+    $checkStream = [IO.File]::OpenRead($zip)
+    try {
+        $checkZip = New-Object IO.Compression.ZipArchive($checkStream, [IO.Compression.ZipArchiveMode]::Read, $true)
+        try {
+            $memberNames = @($checkZip.Entries | ForEach-Object { $_.FullName })
+            Assert-True ($memberNames.Count -eq $packageFiles.Count -and
+                'staff-ai-kit-main/bundles/sample.json' -in $memberNames -and
+                @($memberNames | Where-Object { $_.Contains([char]92) }).Count -eq 0) '목록과 다른 합성 ZIP 항목입니다.'
+        } finally { $checkZip.Dispose() }
+    } finally { $checkStream.Dispose() }
     function Invoke-WebRequest { throw '시험용 내려받기 실패' }
     $recordBeforeDownloadFailure = Read-TestFile $record
     $downloadFailure = Invoke-StaffKit 1 @('-Action', 'update')

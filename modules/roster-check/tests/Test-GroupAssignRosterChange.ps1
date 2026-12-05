@@ -1,5 +1,7 @@
 ﻿# 합성 명단으로 현재과정과 분반 선택, 앞 확정에서 이어 쓰기, 확정 파일 검사를 확인합니다.
 $ErrorActionPreference = 'Stop'
+# Child group-assign emits UTF-8 JSON; match its encoding even in a CP949 host.
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
 . (Join-Path $PSScriptRoot 'New-GroupFixtures.ps1')
 $tool = Join-Path (Split-Path $PSScriptRoot) 'skills/staff-group-assign/group-assign.ps1'
 $engine = (Get-Process -Id $PID).Path
