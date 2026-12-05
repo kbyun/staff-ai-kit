@@ -1,4 +1,4 @@
-﻿# 합성 명단으로 분반 입력, 앞 확정에서 이어 쓰기, 확정 파일 검사를 확인합니다.
+﻿# 합성 명단으로 현재과정과 분반 선택, 앞 확정에서 이어 쓰기, 확정 파일 검사를 확인합니다.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'New-GroupFixtures.ps1')
 $tool = Join-Path (Split-Path $PSScriptRoot) 'skills/staff-group-assign/group-assign.ps1'
@@ -111,6 +111,85 @@ try {
     Check ($xlsxPlan.roster.columns.'분반'.column -ceq 'J') '엑셀 분반 열'
     $leaders = New-FakeLeaders @(@{ course = '가과정'; center = '라온센터' }, @{ course = '가과정'; center = '나래센터' }, @{ course = '나과정'; center = '하람센터' })
     Write-FakeCsv $leadersPath $leaders $script:FakeLeaderColumns
+
+    # 최고과정과 분반에도 과정 값이 들어 있어도 기관 명단의 현재과정으로 대신 쓰지 않습니다.
+    $strictConfig = '{"require_division":true,"roster_course_header":"현재과정","columns":{"course":["과정","대상과정"]}}'
+    Write-FakeText $institution $strictConfig 'utf8'
+    $coursePath = Join-Path $work '현재과정.csv'
+    $courseArgs = @('-Round', '현재과정', '-Roster', $coursePath, '-EventDate', '2027-03-06')
+    $courseBase = @($columns | Where-Object { $_ -cne '과정' }) + @('최고과정', '참가자1: 과정 선택')
+    $courseHeaders = $courseBase + @('현재과정 안내', '진행단계', '현 재 과 정')
+    foreach ($person in $people) {
+        $person['최고과정'] = '9과정'
+        $person['참가자1: 과정 선택'] = '2과정'
+        $person['현재과정 안내'] = '9과정'
+        $person['진행단계'] = $person['과정']
+        $person['현 재 과 정'] = $person['과정']
+        $person['현재과정'] = $person['과정']
+    }
+    Write-FakeCsv $coursePath $people $courseHeaders
+    $exact = Run-Group 'Plan' $courseArgs
+    Check ($exact.roster.columns.'과정'.column -ceq 'M' -and $exact.roster.columns.'분반'.column -ceq 'J' -and
+        ($exact.courses.people -join ',') -ceq '8,4') '최고과정과 분반과 구별하여 현재과정만 사용'
+    Write-FakeCsv $coursePath $people $courseBase
+    $missing = Run-Group 'Plan' $courseArgs 'needs_column'
+    Check ($missing.detail.field -ceq '과정' -and $missing.detail.columns -ccontains 'I' -and
+        -not $missing.recommendation) '현재과정이 빠지면 최고과정이 있어도 조 수를 추천하지 않음'
+    $null = Run-Group 'Draft' ($courseArgs + @('-Groups', '3')) 'needs_column'
+    $legacyPlan = Run-Group 'Plan' $courseArgs '' $legacyRoot
+    Check ($legacyPlan.roster.columns.'과정'.column -ceq 'I' -and $legacyPlan.courses[0].course -ceq '9과정') '비설정 일반 업무는 기존 포함 일치'
+    Write-FakeText (Join-Path $legacyRoot '내설정/조배정_기준.json') '{"roster_course_header":"현재과정"}' 'utf8'
+    Check ((Run-Group 'Plan' $courseArgs '' $legacyRoot).roster.columns.'과정'.column -ceq 'I') '내 설정의 키는 일반 업무에 적용하지 않음'
+
+    $alternateHeaders = $courseBase + @('현재과정 안내', '진행단계')
+    Write-FakeCsv $coursePath $people $alternateHeaders
+    $null = Run-Group 'Plan' $courseArgs 'needs_column'
+    foreach ($spec in @('과정=L', '과정=진행 단계', '과정=L;머리글=1')) {
+        $manual = Run-Group 'Plan' ($courseArgs + @('-Columns', $spec))
+        Check ($manual.roster.columns.'과정'.column -ceq 'L' -and ($manual.courses.people -join ',') -ceq '8,4') '직원이 확인한 현재과정 대체 열'
+    }
+    foreach ($spec in @('과정=최고과정', '과정=I', '과정=J', '과정=A', '과정=F', '과정=L;분반=L', '센터=L;과정=L', '과정=L;과정=I')) {
+        $null = Run-Group 'Plan' ($courseArgs + @('-Columns', $spec)) 'invalid_arguments'
+    }
+    foreach ($spec in @('과정=연락처', '과정=상담메모', '과정=C')) {
+        $null = Run-Group 'Plan' ($courseArgs + @('-Columns', $spec)) 'sensitive_column'
+    }
+    foreach ($spec in @('과정=단계', '과정=ZZZ', '이름=A;과정=L;머리글=0')) {
+        $null = Run-Group 'Plan' ($courseArgs + @('-Columns', $spec)) 'needs_column'
+    }
+    $people[0]['진행단계'] = 'fake@example.com'
+    Write-FakeCsv $coursePath $people $alternateHeaders
+    $sensitive = Run-Group 'Plan' ($courseArgs + @('-Columns', '과정=L')) 'sensitive_column'
+    Check (-not (($sensitive | ConvertTo-Json -Depth 10).Contains('fake@example.com'))) '대체 열의 민감한 값 가림'
+    $people[0]['진행단계'] = $people[0]['과정']
+
+    Write-FakeCsv $coursePath $people ($courseHeaders + '현재과정')
+    $duplicate = Run-Group 'Plan' $courseArgs 'needs_column'
+    Check ($duplicate.detail.field -ceq '과정' -and ($duplicate.detail.columns -join ',') -ceq 'M,N') '정규화 후 복수 과정 후보는 열 문자만 반환'
+    $null = Run-Group 'Plan' ($courseArgs + @('-Columns', '과정=현재과정')) 'needs_column'
+    Check ((Run-Group 'Plan' ($courseArgs + @('-Columns', '과정=N'))).roster.columns.'과정'.column -ceq 'N') '복수 후보에서 직원이 열 문자로 선택'
+    Write-FakeCsv $coursePath $people $courseHeaders
+    $null = Run-Group 'Plan' ($courseArgs + @('-Columns', '센터=M')) 'invalid_arguments'
+
+    $courseXlsx = Join-Path $work '현재과정.xlsx'
+    foreach ($person in $people) { $person['cUrReNt CoUrSe'] = $person['과정'] }
+    Write-FakeText $institution '{"require_division":true,"roster_course_header":"Current Course"}' 'utf8'
+    Write-FakeXlsx $courseXlsx $people ($courseBase + 'cUrReNt CoUrSe')
+    $xlsxPlan = Run-Group 'Plan' @('-Round', '현재과정엑셀', '-Roster', $courseXlsx)
+    Check ($xlsxPlan.roster.columns.'과정'.column -ceq 'K' -and $xlsxPlan.roster.columns.'분반'.column -ceq 'J') '엑셀 과정 머리글의 공백과 대소문자 정규화'
+    foreach ($value in @('""', 'null', 'true', '["현재과정"]', '"최고과정"', '"과정 선택"', '"연락처"')) {
+        Write-FakeText $institution ('{"roster_course_header":' + $value + '}') 'utf8'
+        $null = Run-Group 'Plan' $courseArgs 'config_invalid'
+    }
+    Write-FakeText $institution $strictConfig 'utf8'
+
+    $leaderAlias = Join-Path $work '별도조장.csv'
+    foreach ($leader in $leaders) { $leader['대상과정 안내'] = $leader['과정'] }
+    Write-FakeCsv $leaderAlias $leaders @('이름', '센터', '대상과정 안내', '연락처', '조')
+    $leaderPlan = Run-Group 'Plan' ($courseArgs + @('-Leaders', $leaderAlias))
+    Check ($leaderPlan.leaders.columns.'과정'.column -ceq 'C' -and ($leaderPlan.courses.leaders -join ',') -ceq '2,1') '별도 조장 목록은 설정 별칭과 포함 일치를 계속 사용'
+
+    $columns = @($columns | ForEach-Object { if ($_ -ceq '과정') { '현재과정' } else { $_ } })
     Write-FakeCsv $path $people ($columns + '분반')
     $initialHash = Get-GroupHash $path
     $initialLeaderHash = Get-GroupHash $leadersPath
@@ -140,11 +219,11 @@ try {
     $receipts1 = Get-GroupFiles $receiptDir1
 
     # 한번 필수로 확정한 회차는 설정을 내리더라도 분반 없이 새 판을 만들 수 없습니다.
-    Write-FakeText $institution '{"require_division":false}' 'utf8'
+    Write-FakeText $institution ($strictConfig.Replace('"require_division":true', '"require_division":false')) 'utf8'
     $null = Run-Group 'Draft' $baseArgs 'config_invalid'
     $downgraded = Run-Group 'Status' @('-Round', $round)
     Check (-not $downgraded.confirmed_current -and $downgraded.code -ceq 'basis_changed') '분반 의무를 내린 설정으로 확정을 사용할 수 없음'
-    Write-FakeText $institution '{"require_division":true}' 'utf8'
+    Write-FakeText $institution $strictConfig 'utf8'
 
     $people[0]['분반'] = '시험나분반'
     $reversed = $people.ToArray()
@@ -189,6 +268,7 @@ try {
     $deletedCenter = $drop[1].'센터'
     $newPerson = (New-FakePeople @(@{ course = '나과정'; count = 1 }) 200)[0]
     $newPerson['분반'] = '시험가분반'
+    $newPerson['현재과정'] = $newPerson['과정']
     $updated = @($newPerson) + @($reversed | Where-Object { $_['이름'] -cne $deletedName -or $_['센터'] -cne $deletedCenter })
     Write-FakeCsv $path2 $updated ($columns + '분반')
     $updatedHash = Get-GroupHash $path2

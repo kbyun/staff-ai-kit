@@ -432,6 +432,16 @@ function Read-GroupConfig([string]$Work) {
         if ($loaded.require_division -isnot [bool]) { Stop-Group 'config_invalid' }
         $config.require_division = $loaded.require_division
     }
+    $config.roster_course_header = ''
+    if ($source -ceq 'institution' -and $loaded -and $loaded.PSObject.Properties['roster_course_header']) {
+        $value = $loaded.roster_course_header
+        if ($value -isnot [string] -or $value.Length -gt 60) { Stop-Group 'config_invalid' }
+        $key = ConvertTo-HeaderKey $value
+        if (-not $key -or (Test-HighestOrDivisionHeader $key) -or (Test-SensitiveHeader $key) -or (Test-BirthHeader $key)) {
+            Stop-Group 'config_invalid'
+        }
+        $config.roster_course_header = $key
+    }
     if ($loaded -and $loaded.columns -and $loaded.columns.PSObject.Properties['division']) {
         Stop-Group 'config_invalid'
     }
@@ -610,7 +620,7 @@ function Get-AgeInfo($Record, [datetime]$Event) {
 
 # ---------- 표 읽기 (지정한 칸만 꺼냄) ----------
 
-function ConvertFrom-ColumnSpec([string]$Spec) {
+function ConvertFrom-ColumnSpec([string]$Spec, [bool]$StrictCourse = $false) {
     $map = [ordered]@{}
     if (-not $Spec) { return $map }
     foreach ($part in ($Spec -split '[;|]')) {
@@ -628,7 +638,9 @@ function ConvertFrom-ColumnSpec([string]$Spec) {
         if ($script:FieldAlias.ContainsKey($label)) { $field = $script:FieldAlias[$label] }
         elseif ($script:FieldOrder -ccontains $label) { $field = $label }
         if (-not $field) { Stop-Group 'invalid_arguments' }
-        if ($field -eq 'division' -and $map.Contains($field)) { Stop-Group 'invalid_arguments' }
+        if (($field -eq 'division' -or ($StrictCourse -and $field -eq 'course')) -and $map.Contains($field)) {
+            Stop-Group 'invalid_arguments'
+        }
         $map[$field] = $pair[1].Trim()
     }
     return $map
@@ -641,6 +653,10 @@ function Test-SensitiveHeader([string]$Key) {
 
 function Test-BirthHeader([string]$Key) {
     return ($Key -match '생년|생일|출생|나이|연령|태어난|birth|dob|born|^age')
+}
+
+function Test-HighestOrDivisionHeader([string]$Key) {
+    return ($Key -cmatch '최고.*과정|과정.*최고|분반|과정선택')
 }
 
 # 셀 값처럼 보이는 글자(전화번호, 메일, 날짜, 긴 숫자, 주소)인지 봅니다. 머리글로 잘못 잡힌 데이터 줄을 가릴 때 씁니다.
@@ -689,7 +705,8 @@ function Get-ColumnOutline($Block) {
 
 function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]$Role, $Config, [string[]]$Fields) {
     $before = Get-FileStamp $File
-    $overrides = ConvertFrom-ColumnSpec $Spec
+    $strictCourse = $Role -ceq '명단' -and [bool]$Config.roster_course_header
+    $overrides = ConvertFrom-ColumnSpec $Spec $strictCourse
     try { $blocks = Read-Blocks $File $Sheet }
     catch { Stop-Group 'unreadable_file' @{ role = $Role } }
     try { $block = Select-Block $blocks $Sheet $Role }
@@ -698,6 +715,7 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     foreach ($field in $Fields) {
         $candidates[$field] = @($Config.columns[$field] | ForEach-Object { ConvertTo-HeaderKey $_ })
     }
+    if ($strictCourse) { $candidates['course'] += $Config.roster_course_header }
     # 직원이 지정한 칸: A, B, AB 처럼 열 문자 모양이면 열 문자로 먼저 봅니다. 아니면 머리글 이름이 똑같은 칸만 찾습니다.
     $letterOf = [ordered]@{}
     $titleOf = [ordered]@{}
@@ -804,15 +822,30 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
     if ($Fields -ccontains 'division') { $divisionCandidates = $candidates['division'] }
     $map = [ordered]@{}
     $used = @{}
-    foreach ($field in $overrides.Keys) {
+    # 기관 참가자 명단의 과정은 일반 포함 일치 전에 정확한 머리글 또는 직원이 확인한 열로 확정합니다.
+    $firstFields = @($overrides.Keys)
+    if ($strictCourse -and -not $overrides.Contains('course')) { $firstFields += 'course' }
+    foreach ($field in $firstFields) {
+        $isStrictCourse = $strictCourse -and $field -eq 'course'
         $col = -1
         if ($letterOf.Contains($field)) { $col = $letterOf[$field] }
         else {
-            $hits = @($headerCols | Where-Object { (ConvertTo-HeaderKey ([string]$header.Cells[$_])) -ceq $titleOf[$field] })
-            if ($field -eq 'division' -and $hits.Count -gt 1) {
-                Stop-Group 'needs_column' @{ role = $Role; field = '분반'; columns = @($hits | ForEach-Object { Get-ColumnLetter $_ }) }
+            $wantedTitle = $titleOf[$field]
+            if ($isStrictCourse -and -not $overrides.Contains('course')) { $wantedTitle = $Config.roster_course_header }
+            $hits = @($headerCols | Where-Object { (ConvertTo-HeaderKey ([string]$header.Cells[$_])) -ceq $wantedTitle })
+            if (($field -eq 'division' -or $isStrictCourse) -and $hits.Count -gt 1) {
+                Stop-Group 'needs_column' @{ role = $Role; field = $script:FieldLabel[$field]; columns = @($hits | ForEach-Object { Get-ColumnLetter $_ }) }
             }
             if ($hits.Count -gt 0) { $col = $hits[0] }
+        }
+        if ($isStrictCourse) {
+            $hasHeader = $null -ne $header -and -not $headerGuessed
+            if (-not $hasHeader -or $col -lt 0 -or -not (ConvertTo-HeaderKey ([string]$header.Cells[$col]))) {
+                $choices = $headerCols
+                if (-not $hasHeader) { $choices = (Get-ColumnOutline $block).columns }
+                else { $choices = @($headerCols | ForEach-Object { Get-ColumnLetter $_ }) }
+                Stop-Group 'needs_column' @{ role = $Role; field = '과정'; header_found = $hasHeader; columns = $choices }
+            }
         }
         if ($col -lt 0) {
             if (-not $headerTrusted) { $outline = Get-ColumnOutline $block; $outline['role'] = $Role; $outline['field'] = $script:FieldLabel[$field]; Stop-Group 'needs_column' $outline }
@@ -832,6 +865,16 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
             }
             if (-not $isBirthField -and (Test-BirthHeader $title)) {
                 Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $col) }
+            }
+            if ($isStrictCourse) {
+                if ((Test-HighestOrDivisionHeader $title) -or $title -match $namePattern) {
+                    Stop-Group 'invalid_arguments' @{ role = $Role; field = '과정'; column = (Get-ColumnLetter $col) }
+                }
+                foreach ($other in $Fields) {
+                    if ($other -ne 'course' -and $candidates[$other] -ccontains $title) {
+                        Stop-Group 'invalid_arguments' @{ role = $Role; field = '과정'; column = (Get-ColumnLetter $col) }
+                    }
+                }
             }
             if ($field -ne 'division' -and -not $overrides.Contains('division') -and $divisionCandidates -ccontains $title) {
                 Stop-Group 'invalid_arguments' @{ role = $Role; field = '분반'; column = (Get-ColumnLetter $col) }
@@ -918,7 +961,7 @@ function Read-SourceTable([string]$File, [string]$Sheet, [string]$Spec, [string]
             $noAddress = $field -eq 'center' -and ($centerByTitle -or $value.Trim() -match '(?:센터|지부|모임|지회|본부|지소|지국|분원|분회|지역|교회|성당|회관)\z')
             if (Test-ValueLike $value $noAddress) { $odd++ }
         }
-        if ($odd -ge 2 -and $odd * 10 -ge $filled * 3) {
+        if (($strictCourse -and $field -eq 'course' -and $odd -gt 0) -or ($odd -ge 2 -and $odd * 10 -ge $filled * 3)) {
             Stop-Group 'sensitive_column' @{ role = $Role; field = $script:FieldLabel[$field]; column = (Get-ColumnLetter $map[$field]) }
         }
     }
