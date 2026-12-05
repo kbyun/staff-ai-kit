@@ -11,10 +11,28 @@
 
 function Save-KakaoUiaInbox {
     param($Paths, $Inbox)
+    # 앞서 읽은 글이 고쳐지거나 지워진 방은 그 전 회차의 발신 후보를 먼저 무효로 한다.
+    foreach ($room in $Inbox.rooms) {
+        if ((Get-KakaoField $room 'changed' $false) -eq $true) {
+            Invalidate-KakaoRoomCandidates $Paths $room.room
+            $room.changed = $false
+        }
+    }
     Write-KakaoAtomic (Join-Path $Paths.State 'uia-inbox.json') (ConvertTo-Json -InputObject $Inbox -Depth 8 -Compress)
     foreach ($room in $Inbox.rooms) {
         if ($room.gap) { Invalidate-KakaoRoomCandidates $Paths $room.room }
     }
+}
+
+function Test-KakaoUiaStrongRow {
+    param($Row, [object[]]$PreviousIds, [object[]]$Current)
+    # 짧은 맞장구와 인사, 첨부 표시처럼 같은 모양이 흔한 글만으로는 자리를 확정하지 않는다.
+    $body = [regex]::Replace($Row.text, '[\p{P}\p{S}\s]', '')
+    $repeats = @($PreviousIds | Where-Object { [string]::Equals($_, $Row.raw_id, [StringComparison]::Ordinal) }).Count -gt 1 -or
+        @($Current | Where-Object { [string]::Equals($_.raw_id, $Row.raw_id, [StringComparison]::Ordinal) }).Count -gt 1
+    return ($Row.screen_kind -ceq 'message' -and $Row.message_type -cne 'attachment' -and $body.Length -gt 2 -and
+        $body -cnotmatch '^(?i:감사합니다|고맙습니다|감사해요|고마워요|알겠습니다|확인했습니다|확인했어요|좋아요|네+|예+|넵+|넹+|응+|ㅇ+|ㅎ+|ㅋ+)$' -and
+        -not ($repeats -and ($body.Length -le 12 -or (Get-KakaoField $Row 'truncated' $false) -eq $true)))
 }
 
 function Find-KakaoUiaAnchor {
@@ -35,15 +53,7 @@ function Find-KakaoUiaAnchor {
             $end = $ends[0]
             # 같은 화면은 그대로 둔다. 바뀐 화면은 짧은 맞장구와 인사만으로 이어졌다고 확정하지 않는다.
             if ($length -eq $Previous.Count -and $length -eq $Current.Count) { return $end }
-            $context = @($Current[($end - $length + 1)..$end] | Where-Object {
-                $row = $_
-                $body = [regex]::Replace($row.text, '[\p{P}\p{S}\s]', '')
-                $repeats = @($Previous | Where-Object { [string]::Equals($_, $row.raw_id, [StringComparison]::Ordinal) }).Count -gt 1 -or
-                    @($Current | Where-Object { [string]::Equals($_.raw_id, $row.raw_id, [StringComparison]::Ordinal) }).Count -gt 1
-                $row.screen_kind -ceq 'message' -and $row.message_type -cne 'attachment' -and $body.Length -gt 2 -and
-                    $body -cnotmatch '^(?i:감사합니다|고맙습니다|감사해요|고마워요|알겠습니다|확인했습니다|확인했어요|좋아요|네+|예+|넵+|넹+|응+|ㅇ+|ㅎ+|ㅋ+)$' -and
-                    -not ($repeats -and $body.Length -le 12)
-            })
+            $context = @($Current[($end - $length + 1)..$end] | Where-Object { Test-KakaoUiaStrongRow $_ $Previous $Current })
             if ($context.Count -eq 0) { return -1 }
             return $end
         }
@@ -52,10 +62,83 @@ function Find-KakaoUiaAnchor {
     return -1
 }
 
+# 다음 읽기에서 수정과 삭제를 확인할 수 있도록 글의 자리를 기억한다. 본문과 이름은 해시로만 둔다.
+function ConvertTo-KakaoUiaPlace {
+    param($Row)
+    [pscustomobject]@{
+        id = $Row.raw_id; kind = $Row.screen_kind; type = $Row.message_type; time = $Row.time
+        slot = Get-KakaoHash $Row.room $Row.sender '' '' 'uia-place' $Row.message_type
+    }
+}
+
+# 앞서 본 자리의 글과 지금 글의 관계. 실측한 수정·삭제 표시로 설명되지 않으면 아무것도 돌려주지 않는다.
+function Get-KakaoUiaPair {
+    param($Before, $Row)
+    if ($Row.screen_kind -ceq 'deleted') {
+        if ($Before.kind -ceq 'deleted') { return 'same' }
+        if ($Before.kind -ceq 'message') { return 'deleted' }
+        return
+    }
+    $sameTime = (ConvertTo-KakaoTime $Before.time) -eq (ConvertTo-KakaoTime $Row.time)
+    if ([string]::Equals($Before.id, $Row.raw_id, [StringComparison]::Ordinal)) {
+        if ($Row.time_source -cin @('observed', 'uia_inferred_date') -and -not $sameTime) { return }
+        return 'same'
+    }
+    if ($sameTime -and $Before.kind -ceq 'message' -and $Row.screen_kind -ceq 'message' -and
+        $Before.type -cin @('user', 'self') -and $Row.message_type -ceq $Before.type -and
+        (Get-KakaoField $Row 'edit_confirmed' $false) -eq $true -and
+        [string]::Equals($Before.slot, (ConvertTo-KakaoUiaPlace $Row).slot, [StringComparison]::Ordinal)) { return 'edited' }
+}
+
+# 두 자리에서 위로 한 글씩 맞춰 간다. recent는 그대로인 기준 글보다 아래에서 바뀐 글이다.
+function Get-KakaoUiaAlignment {
+    param([object[]]$Places, [int]$PlaceEnd, [object[]]$Rows, [int]$RowEnd)
+    $ids = @($Places | ForEach-Object { $_.id })
+    $changes = @()
+    $anchored = $false
+    for ($step = 0; $step -le $PlaceEnd -and $step -le $RowEnd; $step++) {
+        $before = $Places[$PlaceEnd - $step]
+        $row = $Rows[$RowEnd - $step]
+        $pair = Get-KakaoUiaPair $before $row
+        if ($null -eq $pair) { break }
+        if ($pair -cne 'same') {
+            $changes = @([pscustomobject]@{ before = $before; row = $row; action = $pair; recent = (-not $anchored) }) + $changes
+        } elseif ($changes.Count -gt 0 -and (Test-KakaoUiaStrongRow $row $ids $Rows)) {
+            $anchored = $true
+        }
+    }
+    [pscustomobject]@{ changes = $changes; anchored = $anchored }
+}
+
+function Find-KakaoUiaChange {
+    param([object[]]$Places, [object[]]$Rows)
+    # 앞선 마지막 자리까지가 수정·삭제만으로 설명되고, 바뀐 글 위에 그대로인 기준 글이 있어야 한다.
+    # 설명할 수 있는 자리가 둘 이상이면 확정하지 않는다.
+    if ($Places.Count -eq 0) { return }
+    $found = @(for ($end = 0; $end -lt $Rows.Count; $end++) {
+        $alignment = Get-KakaoUiaAlignment $Places ($Places.Count - 1) $Rows $end
+        if ($alignment.anchored) { [pscustomobject]@{ end = $end; changes = $alignment.changes } }
+    })
+    if ($found.Count -eq 1) { return $found[0] }
+}
+
+function New-KakaoUiaPending {
+    param($Row, [string]$Collected, [bool]$OrderUnverified)
+    # 같은 분의 동일 문구도 보관한다. 반복 수집 시에는 화면 위치를 먼저 맞춘다.
+    $copy = $Row.PSObject.Copy()
+    $copy | Add-Member -NotePropertyName screen_id -NotePropertyValue $Row.raw_id -Force
+    $copy.raw_id = [Guid]::NewGuid().ToString('N')
+    $copy | Add-Member -NotePropertyName collected_at -NotePropertyValue $Collected -Force
+    if ($OrderUnverified) { $copy | Add-Member -NotePropertyName order_unverified -NotePropertyValue $true -Force }
+    return $copy
+}
+
 function Update-KakaoUiaRoom {
     param($State, [object[]]$Rows)
     # 읽지 못한 글과 읽지 않음 표시는 앞뒤를 연결하는 증거로 쓰지 않는다.
-    $anchors = @($Rows | Where-Object { $_.screen_kind -cnotin @('unread', 'unreadable') })
+    $readable = @($Rows | Where-Object { $_.screen_kind -cnotin @('unread', 'unreadable') })
+    # 삭제 표시는 시각과 보낸 사람이 없어 기준 글로 쓰지 않고 자리만 기억한다.
+    $anchors = @($readable | Where-Object { $_.screen_kind -cne 'deleted' })
     $lastAnchor = -1
     if ($anchors.Count -gt 0) { $lastAnchor = [Array]::IndexOf($Rows, $anchors[-1]) }
     $tail = @(for ($i = $lastAnchor + 1; $i -lt $Rows.Count; $i++) {
@@ -68,20 +151,34 @@ function Update-KakaoUiaRoom {
     $previousObserved = Get-KakaoField $State 'unreadable_observed' $previousTail
     $State | Add-Member -NotePropertyName unreadable_observed -NotePropertyValue $observed -Force
     $fingerprints = @($anchors | ForEach-Object { $_.raw_id })
+    $places = @($readable | ForEach-Object { ConvertTo-KakaoUiaPlace $_ })
+    $savedPlaces = Get-KakaoField $State 'places'
+    $previousPlaces = @()
+    if ($null -ne $savedPlaces) { $previousPlaces = @($savedPlaces) }
     $latest = [DateTimeOffset]::MinValue
     if ($anchors.Count -gt 0) { $latest = ConvertTo-KakaoTime $anchors[-1].time }
+
+    # 좌표를 확인하지 못한 읽기와 그 직후 좌표로 돌아온 읽기는 순서가 달라질 수 있어 새 글을 초안으로만 쓴다.
+    $order = $null
+    $sources = @($Rows | ForEach-Object { Get-KakaoField $_ 'order_source' })
+    if ($sources -ccontains 'tree') { $order = 'tree' } elseif ($sources -ccontains 'screen') { $order = 'screen' }
+    $unverified = $order -ceq 'tree' -or ($order -ceq 'screen' -and (Get-KakaoField $State 'screen_order') -ceq 'tree')
+    if ($null -ne $order) { $State | Add-Member -NotePropertyName screen_order -NotePropertyValue $order -Force }
 
     if (-not $State.started) {
         $State.started = $true
         $State.anchors = $fingerprints
         $State.latest = $latest.ToString('o')
+        $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
         $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
         return
     }
 
     $index = Find-KakaoUiaAnchor $State.anchors $anchors
+    $change = $null
+    if ($State.anchors.Count -gt 0 -and $index -lt 0) { $change = Find-KakaoUiaChange $previousPlaces $readable }
     $oldLatest = ConvertTo-KakaoTime $State.latest
-    $missing = $State.anchors.Count -gt 0 -and $index -lt 0
+    $missing = $State.anchors.Count -gt 0 -and $index -lt 0 -and $null -eq $change
     if ($index -ge 0 -and $anchors[$index].time_source -cin @('observed', 'uia_inferred_date') -and
         (ConvertTo-KakaoTime $anchors[$index].time) -ne $oldLatest) { $missing = $true }
 
@@ -110,18 +207,52 @@ function Update-KakaoUiaRoom {
         if ($latest -gt $oldLatest) {
             $State.anchors = $fingerprints
             $State.latest = $latest.ToString('o')
+            $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
         }
         return
     }
 
+    # 이미 센 마지막 기준 글 뒤의 삭제 표시는 다시 세지 않는다.
+    $deletedTail = 0
+    for ($i = $previousPlaces.Count - 1; $i -ge 0 -and $previousPlaces[$i].kind -ceq 'deleted'; $i--) { $deletedTail++ }
     $after = -1
-    if ($index -ge 0) {
+    $changes = @()
+    $advanced = $anchors.Count -gt $index + 1
+    if ($null -ne $change) {
+        $after = [Array]::IndexOf($Rows, $readable[$change.end])
+        $changes = @($change.changes)
+        $deletedTail = 0
+        $advanced = @($anchors | Where-Object { [Array]::IndexOf($Rows, $_) -gt $after }).Count -gt 0
+    } elseif ($index -ge 0) {
         $after = [Array]::IndexOf($Rows, $anchors[$index])
         if ($after -lt 0) { throw '카카오톡 화면의 글 순서를 확인할 수 없습니다.' }
+        $placeEnd = $previousPlaces.Count - 1 - $deletedTail
+        if ($placeEnd -ge 0) {
+            # 기준 글 위의 오래된 글은 기존 규칙대로 다시 넣지 않는다. 바뀐 사실만 반영한다.
+            $alignment = Get-KakaoUiaAlignment $previousPlaces $placeEnd $readable ([Array]::IndexOf($readable, $anchors[$index]))
+            $changes = @($alignment.changes)
+            foreach ($item in $changes) { $item.recent = $false }
+        }
     }
     $floor = ConvertTo-KakaoTime $State.floor
     $collected = [DateTimeOffset]::UtcNow.ToString('o')
-    $advanced = $anchors.Count -gt $index + 1
+    $pending = @($State.pending)
+    $replaced = @(foreach ($item in $changes) {
+        $at = -1
+        for ($i = $pending.Count - 1; $i -ge 0; $i--) {
+            if ([string]::Equals([string](Get-KakaoField $pending[$i] 'screen_id'), $item.before.id, [StringComparison]::Ordinal)) { $at = $i; break }
+        }
+        # 아직 정리하지 않은 옛 모양이 있으면 지운 글의 원문은 빼고, 고친 글은 새 모양으로 바꾼다.
+        if ($at -ge 0) {
+            if ($item.action -ceq 'deleted' -or $item.recent) {
+                $pending = @(for ($i = 0; $i -lt $pending.Count; $i++) { if ($i -ne $at) { $pending[$i] } })
+            } else {
+                $pending[$at] | Add-Member -NotePropertyName changed_later -NotePropertyValue $true -Force
+            }
+        }
+        $State | Add-Member -NotePropertyName changed -NotePropertyValue $true -Force
+        if ($item.action -ceq 'deleted' -or $item.recent) { New-KakaoUiaPending $item.row $collected $unverified }
+    })
     $skipUnreadable = @{}
     foreach ($key in $previousTail) {
         if (-not $skipUnreadable.ContainsKey($key)) { $skipUnreadable[$key] = 0 }
@@ -135,19 +266,18 @@ function Update-KakaoUiaRoom {
                 $skipUnreadable[$row.raw_id]--
                 continue
             }
+        } elseif ($row.screen_kind -ceq 'deleted') {
+            if ($deletedTail -gt 0) { $deletedTail--; continue }
         } elseif ($time -lt $oldLatest -or $time -le $floor -or ($row.screen_kind -ceq 'unread' -and -not $advanced)) { continue }
-        # 같은 분의 동일 문구도 보관한다. 반복 수집 시에는 화면 위치를 먼저 맞춘다.
-        $row = $row.PSObject.Copy()
-        $row.raw_id = [Guid]::NewGuid().ToString('N')
-        $row | Add-Member -NotePropertyName collected_at -NotePropertyValue $collected
-        $row
+        New-KakaoUiaPending $row $collected $unverified
     })
-    $State.pending = @($State.pending) + $new
+    $State.pending = @($pending) + $replaced + $new
     $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
-    if ($latest -ge $oldLatest) {
+    if ($null -ne $change -or $latest -ge $oldLatest) {
         $State.anchors = $fingerprints
+        $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
         # 날짜 구분선이 없는 오래된 화면을 다시 읽을 때 날짜를 오늘로 바꾸지 않는다.
-        if ($advanced) { $State.latest = $latest.ToString('o') }
+        if ($advanced -or $null -ne $change) { $State.latest = $latest.ToString('o') }
     }
 }
 
@@ -160,7 +290,7 @@ function Receive-KakaoUiaRoom {
     $temp = Join-Path $Paths.State ("uia-read-$([Guid]::NewGuid().ToString('N')).jsonl")
     . (Join-Path $PSScriptRoot 'adapters/uia/versions.ps1')
     $contact = Get-KakaoContact $Paths
-    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
+    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; screen_order = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
     try {
         $null = & (Join-Path $Adapter.Dir 'read.ps1') -Room $Room.name -ExpectMembers $Room.members -Since ([DateTimeOffset]::MinValue) -Out $temp
         if (-not [IO.File]::Exists($temp)) { throw '카카오톡 화면에서 글 목록을 읽지 못했습니다.' }
@@ -170,10 +300,12 @@ function Receive-KakaoUiaRoom {
             $state = [pscustomobject]@{
                 room = $Room.name; members = $Room.members; started = $false; anchors = @(); pending = @()
                 latest = [DateTimeOffset]::MinValue.ToString('o'); floor = [DateTimeOffset]::MinValue.ToString('o'); gap = ($existing.Count -gt 0)
+                places = @(); changed = $false
             }
         }
         $result.baseline = -not $state.started
         Update-KakaoUiaRoom $state $rows
+        if ($rows.Count -gt 0) { $result.screen_order = Get-KakaoField $state 'screen_order' }
         $Inbox.rooms = @($Inbox.rooms | Where-Object { -not [string]::Equals($_.room, $Room.name, [StringComparison]::Ordinal) }) + @($state)
         $result.members_verified = $true
         $result.state = $state

@@ -80,7 +80,7 @@ try {
     }
     $intakeRooms = @($settings.rooms | Where-Object { Get-KakaoFlag $_ 'intake' $true })
     $progress = foreach ($room in $intakeRooms) {
-        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false; gap = $false; unreadable_count = 0; unreadable_notice = $null; kakao_versions = @(); version_notice = $null }
+        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false; gap = $false; unreadable_count = 0; unreadable_notice = $null; deleted_count = 0; deleted_notice = $null; edited_count = 0; screen_order = $null; order_notice = $null; kakao_versions = @(); version_notice = $null }
         $id = $null
         $temp = Join-Path $paths.State ("read-$([Guid]::NewGuid().ToString('N')).jsonl")
         try {
@@ -106,6 +106,7 @@ try {
                 $record.kakao_versions = $roomProgress.kakao_versions
                 $record.version_notice = $roomProgress.version_notice
                 $record.members_verified = $roomProgress.members_verified
+                $record.screen_order = $roomProgress.screen_order
                 if ($roomProgress.members_verified) { $record.target_verification = 'name_and_members' }
                 if ($record.gap -or -not $record.members_verified) { $null = $blockedUia.Add($room.name) }
                 if ($null -ne $roomProgress.state) {
@@ -113,7 +114,7 @@ try {
                     foreach ($msg in $collected) {
                         if (-not $hashes.Contains($msg.message_hash) -and $batchHashes.Add($msg.message_hash)) {
                             $messages.Add($msg)
-                            $record.new++
+                            if ((Get-KakaoField $msg 'screen_kind') -cne 'deleted') { $record.new++ }
                         }
                     }
                     $consumedUia.Add($roomProgress.state)
@@ -121,6 +122,13 @@ try {
                 $record.unreadable_count = @($messages | Where-Object { $_.message_type -ceq 'unreadable' -and [string]::Equals($_.room, $room.name, [StringComparison]::Ordinal) }).Count
                 if ($record.unreadable_count -gt 0) {
                     $record.unreadable_notice = "읽지 못한 글 $($record.unreadable_count)건 — 카톡에서 직접 확인해 주세요"
+                }
+                $mine = @($messages | Where-Object { [string]::Equals($_.room, $room.name, [StringComparison]::Ordinal) })
+                $record.deleted_count = @($mine | Where-Object { (Get-KakaoField $_ 'screen_kind') -ceq 'deleted' }).Count
+                if ($record.deleted_count -gt 0) { $record.deleted_notice = "삭제된 글 $($record.deleted_count)건" }
+                $record.edited_count = @($mine | Where-Object { (Get-KakaoField $_ 'edited' $false) -eq $true }).Count
+                if ($record.screen_order -ceq 'tree' -or @($mine | Where-Object { (Get-KakaoField $_ 'order_unverified' $false) -eq $true }).Count -gt 0) {
+                    $record.order_notice = '화면 위치를 확인하지 못한 읽기가 있습니다. 글 순서와 시각을 카톡에서 확인해 주세요. 이때 읽은 글은 초안까지만 만듭니다.'
                 }
                 [pscustomobject]$record
                 continue
@@ -178,8 +186,10 @@ try {
     $newPath = Save-IntakeBatch $paths ([pscustomobject]$batch) $hashes $seenPath
     $receipt = [ordered]@{
         batch_id = $batchId; day = $day; created_at = [DateTimeOffset]::UtcNow.ToString('o', $script:KakaoCulture)
-        new_hashes = @($messages | Where-Object { $_.message_type -cne 'unreadable' -and ($_.adapter -cne 'uia' -or -not $blockedUia.Contains($_.room)) } |
-            ForEach-Object { $_.message_hash })
+        new_hashes = @($messages | Where-Object {
+                $_.message_type -cne 'unreadable' -and -not (Test-KakaoDraftOnly $_) -and
+                ($_.adapter -cne 'uia' -or -not $blockedUia.Contains($_.room))
+            } | ForEach-Object { $_.message_hash })
     }
     Write-KakaoAtomic (Join-Path $paths.State 'current-intake.json') (ConvertTo-Json -InputObject $receipt -Depth 5 -Compress)
     if ($consumedUia.Count -gt 0) {
@@ -205,7 +215,8 @@ try {
         batch_id = $batchId
         recovered_count = $recovered
         unreadable_count = @($messages | Where-Object { $_.message_type -ceq 'unreadable' }).Count
-        new_count = $messages.Count
+        deleted_count = @($messages | Where-Object { (Get-KakaoField $_ 'screen_kind') -ceq 'deleted' }).Count
+        new_count = @($messages | Where-Object { (Get-KakaoField $_ 'screen_kind') -cne 'deleted' }).Count
         new_hashes = @($messages | ForEach-Object { $_.message_hash })
         messages_path = $newPath
         rooms = @($progress | Where-Object { $null -ne $_ })

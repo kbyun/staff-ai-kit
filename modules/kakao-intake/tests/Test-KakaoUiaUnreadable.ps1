@@ -36,7 +36,7 @@ $cases = @(
     $folded,
     (New-F16Item '홍길동, 파일, 오전 9:00'),
     (New-F16Item '홍길동, 동영상, 오전 9:00'),
-    (New-F16Item '홍길동, 이모티콘, 오전 9:00'),
+    (New-F16Item '홍길동, 음성메시지, 오전 9:00'),
     (New-F16Item '홍길동, 알 수 없음, 오전 0:99')
 )
 foreach ($case in $cases) {
@@ -187,7 +187,9 @@ if ([IO.File]::Exists((Join-Path $PSScriptRoot 'fail'))) { throw '합성 화면 
     Assert-F16 (Get-KakaoContact $paths) '교육 운영팀' '기존 contact 사용'
     function Write-F16View {
         param([object[]]$View)
-        $rows = @(ConvertFrom-KakaoUiaItems $room $View $now | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
+        # 실제 화면처럼 글마다 위쪽 좌표를 준다.
+        $placed = @(for ($n = 0; $n -lt $View.Count; $n++) { $copy = $View[$n].PSObject.Copy(); $copy | Add-Member -NotePropertyName top -NotePropertyValue ($n * 40) -Force; $copy })
+        $rows = @(ConvertFrom-KakaoUiaItems $room $placed $now | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
         [IO.File]::WriteAllLines((Join-Path $adapter 'fixture.jsonl'), [string[]]$rows, $script:KakaoUtf8)
     }
     function Invoke-F16Intake { ConvertFrom-KakaoJson (& (Join-Path $scripts 'intake.ps1') -WorkDir $root) }

@@ -387,12 +387,26 @@ function ConvertTo-KakaoMessage {
         foreach ($field in @('screen_kind', 'unreadable_reason')) {
             $message | Add-Member -NotePropertyName $field -NotePropertyValue (Get-KakaoField $Row $field)
         }
+        # 잘림, 수정, 링크와 순서 표시는 해당할 때만 남긴다.
+        foreach ($field in @('truncated', 'edited', 'changed_later', 'link_card', 'order_unverified')) {
+            if ((Get-KakaoField $Row $field $false) -eq $true) { $message | Add-Member -NotePropertyName $field -NotePropertyValue $true }
+        }
         $observedAt = Get-KakaoField $Row 'collected_at'
         if ($null -ne $observedAt) {
             $message | Add-Member -NotePropertyName collected_at -NotePropertyValue $observedAt
         }
     }
     return $message
+}
+
+# 삭제 표시, 고쳐진 글과 화면 순서를 확인하지 못한 글은 사람이 확인할 초안까지만 쓴다.
+function Test-KakaoDraftOnly {
+    param($Message)
+    if ((Get-KakaoField $Message 'screen_kind') -ceq 'deleted') { return $true }
+    foreach ($field in @('edited', 'changed_later', 'order_unverified')) {
+        if ((Get-KakaoField $Message $field $false) -eq $true) { return $true }
+    }
+    return $false
 }
 
 # 파일의 유실과 잘림을 확인하는 표식이다. 공격자의 파일 재작성까지 막는 서명은 아니다.

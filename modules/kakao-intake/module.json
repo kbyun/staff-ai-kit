@@ -2,7 +2,7 @@
   "id": "kakao-intake",
   "name": "카카오톡 새 글 정리",
   "summary": "등록한 카카오톡 방의 새 글을 할 일과 질문으로 정리하고, 답장 초안과 자동 답장 시험 결과를 보여 줍니다.",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "requires": ["work-folder"],
   "needs": ["Windows PowerShell 5.1", "Claude 앱 Code 화면", "카카오톡 PC 버전"],
   "skills": ["staff-kakao-intake"],
