@@ -130,6 +130,96 @@ function Get-SeatColor($Cell, $Ns) {
     return $color.LocalName + ':' + $color.GetAttribute('val')
 }
 
+function Get-SeatColorMap($Override, $Master, $Inherited, $Ns) {
+    $mapping = $Override.SelectSingleNode('./a:overrideClrMapping', $Ns)
+    if ($mapping) { return $mapping }
+    if ($Override.SelectSingleNode('./a:masterClrMapping', $Ns)) { return $Master }
+    return $Inherited
+}
+
+function Read-SeatColorContext($Zip, $Slide, $Cache) {
+    try {
+        $rels = Get-SeatRelationships $Zip (Get-SeatPartRelsPath $Slide.path) $Slide.path -Optional
+        if (@($rels.Values | Where-Object type -ceq "$script:OfficeRelations/themeOverride").Count) { return }
+        $layout = @($rels.Values | Where-Object type -ceq "$script:OfficeRelations/slideLayout")
+        if ($layout.Count -ne 1 -or $layout[0].path -cnotmatch '^ppt/slideLayouts/[^/]+\.xml$') { return }
+        $layoutPath = $layout[0].path
+        if (-not $Cache.ContainsKey($layoutPath)) {
+            $rels = Get-SeatRelationships $Zip (Get-SeatPartRelsPath $layoutPath) $layoutPath -Optional
+            if (@($rels.Values | Where-Object type -ceq "$script:OfficeRelations/themeOverride").Count) { return }
+            $master = @($rels.Values | Where-Object type -ceq "$script:OfficeRelations/slideMaster")
+            if ($master.Count -ne 1 -or $master[0].path -cnotmatch '^ppt/slideMasters/[^/]+\.xml$') { return }
+            $masterPath = $master[0].path
+            if (-not $Cache.ContainsKey($masterPath)) {
+                $doc = Read-SeatXml $Zip $masterPath
+                $map = $doc.SelectSingleNode('/p:sldMaster/p:clrMap', (Get-SeatNamespaces $doc))
+                if (-not $map) { return }
+                $rels = Get-SeatRelationships $Zip (Get-SeatPartRelsPath $masterPath) $masterPath -Optional
+                $theme = @($rels.Values | Where-Object type -ceq "$script:OfficeRelations/theme")
+                $palette = $null
+                if ($theme.Count) {
+                    if ($theme.Count -ne 1 -or $theme[0].path -cnotmatch '^ppt/theme/[^/]+\.xml$') { return }
+                    $doc = Read-SeatXml $Zip $theme[0].path
+                    $palette = $doc.SelectSingleNode('/a:theme/a:themeElements/a:clrScheme', (Get-SeatNamespaces $doc))
+                    if (-not $palette) { return }
+                }
+                $Cache[$masterPath] = @{ map = $map; palette = $palette }
+            }
+            $masterContext = $Cache[$masterPath]
+            $doc = Read-SeatXml $Zip $layoutPath
+            $ns = Get-SeatNamespaces $doc
+            $override = $doc.SelectSingleNode('/p:sldLayout/p:clrMapOvr', $ns)
+            $map = $masterContext.map
+            if ($override) { $map = Get-SeatColorMap $override $map $map $ns }
+            $Cache[$layoutPath] = @{ map = $map; master = $masterContext.map; palette = $masterContext.palette }
+        }
+        $layoutContext = $Cache[$layoutPath]
+        $map = $layoutContext.map
+        $override = $Slide.doc.SelectSingleNode('/p:sld/p:clrMapOvr', $Slide.ns)
+        if ($override) { $map = Get-SeatColorMap $override $layoutContext.master $map $Slide.ns }
+        return @{ map = $map; palette = $layoutContext.palette }
+    }
+    catch {
+        # 색 테마만 읽지 못한 경우 인원과 자리 비교는 계속합니다.
+        return
+    }
+}
+
+function Get-SeatVisibleFill($Cell, $Slide) {
+    $ns = $Slide.ns
+    if ($Cell.SelectSingleNode('./a:tcPr/a:noFill', $ns)) { return 'transparent' }
+    $color = $Cell.SelectSingleNode('./a:tcPr/a:solidFill/*', $ns)
+    if (-not $color) { return }
+    $opacity = 100000
+    $transforms = @($color.SelectNodes('./*', $ns))
+    if ($transforms.Count) {
+        if ($transforms.Count -ne 1 -or
+            $transforms[0].NamespaceURI -cne $script:Drawing -or $transforms[0].LocalName -cne 'alpha' -or
+            $transforms[0].GetAttribute('val') -notmatch '^\d{1,6}$') { return }
+        $opacity = [int]$transforms[0].GetAttribute('val')
+        if ($opacity -gt 100000) { return }
+        if (-not $opacity) { return 'transparent' }
+    }
+    if ($color.NamespaceURI -cne $script:Drawing) { return }
+    if ($color.LocalName -ceq 'schemeClr') {
+        $context = $Slide.colors
+        if (-not $context) { return }
+        $role = $color.GetAttribute('val')
+        if ($role -cnotmatch '^(?:accent[1-6]|bg[12]|lt[12]|dk[12]|tx[12]|hlink|folHlink)$') { return }
+        $mapped = $context.map.GetAttribute($role)
+        if ($mapped) { $role = $mapped }
+        elseif ($role -cnotmatch '^(?:dk|lt)[12]$') { return }
+        if ($role -cnotmatch '^(?:accent[1-6]|lt[12]|dk[12]|hlink|folHlink)$') { return }
+        if (-not $context.palette) { return "scheme:$role/$opacity" }
+        $color = $context.palette.SelectSingleNode("./a:$role/*", $ns)
+        if (-not $color -or $color.SelectSingleNode('./*', $ns)) { return }
+    }
+    $rgb = ''
+    if ($color.LocalName -ceq 'srgbClr') { $rgb = $color.GetAttribute('val') }
+    elseif ($color.LocalName -ceq 'sysClr') { $rgb = $color.GetAttribute('lastClr') }
+    if ($rgb -match '^[0-9a-f]{6}$') { return "rgb:$($rgb.ToUpperInvariant())/$opacity" }
+}
+
 function Set-SeatColor($Cell, $Ns, [string]$Color) {
     if (-not $Color) { return }
     $p = $Cell.SelectSingleNode('./a:tcPr', $Ns)
@@ -242,7 +332,7 @@ function Get-SeatSlideInfo($Slide, [bool]$Lecture, $Expected = $null) {
     return $Slide
 }
 
-function Read-SeatDeck($Zip, [bool]$Lecture = $false, $KnownCharts = $null) {
+function Read-SeatDeck($Zip, [bool]$Lecture = $false, $KnownCharts = $null, [switch]$ReadColors) {
     if ($Zip.Entries.Count -gt 30000) { Stop-Group 'unreadable_file' }
     $parts = @{}
     foreach ($entry in $Zip.Entries) {
@@ -261,6 +351,7 @@ function Read-SeatDeck($Zip, [bool]$Lecture = $false, $KnownCharts = $null) {
     $rels = Get-SeatRelationships $Zip 'ppt/_rels/presentation.xml.rels' 'ppt/presentation.xml'
     $slides = [Collections.Generic.List[object]]::new()
     $seen = @{}
+    $colorCache = @{}
     $number = 0
     $known = @{}
     foreach ($chart in $KnownCharts) {
@@ -280,6 +371,7 @@ function Read-SeatDeck($Zip, [bool]$Lecture = $false, $KnownCharts = $null) {
             relation = $relation; hidden = $slideDoc.DocumentElement.GetAttribute('show') -in @('0','false') }
         $slide.expected = $known[$number]
         $info = Get-SeatSlideInfo $slide $Lecture $slide.expected
+        if ($ReadColors -and $info.kind -ceq 'table') { $info.colors = Read-SeatColorContext $Zip $info $colorCache }
         if (-not $Lecture -or $info.kind -cin @('table','unreadable')) { $slides.Add($info) }
     }
     if ($known.Count -and $known.Count -ne $number) { Stop-Group 'template_mismatch' }
@@ -385,14 +477,16 @@ function Get-SeatGroupColor([int]$Group, $Palette) {
     return ('schemeClr:accent{0}' -f @(6,5,3,4,2,1)[($Group - 1) % 6])
 }
 
-function Read-SeatCells($Slide) {
+function Read-SeatCells($Slide, [switch]$VisibleColors) {
     $t = $Slide.table
     if (-not $t) { return }
     for ($r = $t.offset; $r -lt $t.rows.Count; $r++) {
         for ($c = $t.offset; $c -lt $t.columns.Count; $c++) {
             $cell = $t.cells[$r][$c]
             $name = Get-SeatText $cell $Slide.ns
-            if ($name) { [pscustomobject]@{ line = ($r - $t.offset + 1); column = ($c - $t.offset + 1); name = $name; color = (Get-SeatColor $cell $Slide.ns) } }
+            if (-not $name) { continue }
+            $color = if ($VisibleColors) { Get-SeatVisibleFill $cell $Slide } else { Get-SeatColor $cell $Slide.ns }
+            [pscustomobject]@{ line = ($r - $t.offset + 1); column = ($c - $t.offset + 1); name = $name; color = $color }
         }
     }
 }
@@ -690,8 +784,9 @@ function Update-SeatHeadings($Slide, $Layout, $Schedule, $RoundName, [bool]$Adop
     $null = $sample.ParentNode.AppendChild($node)
 }
 
-function Get-SeatSlideRelsPath([string]$SlidePath) {
-    return 'ppt/slides/_rels/' + [IO.Path]::GetFileName($SlidePath) + '.rels'
+function Get-SeatPartRelsPath([string]$Part) {
+    $split = $Part.LastIndexOf('/')
+    return $Part.Insert($split + 1, '_rels/') + '.rels'
 }
 
 function Render-SeatDeck($Zip, $Deck, $Layouts, $Charts, $People, $Schedule, $Settings, $RoundName, [bool]$Adopted, [bool]$ChangeTime) {
@@ -750,14 +845,14 @@ function Render-SeatDeck($Zip, $Deck, $Layouts, $Charts, $People, $Schedule, $Se
             $type = $type.CloneNode($true)
             $type.SetAttribute('PartName', '/' + $path)
             $null = $types.DocumentElement.AppendChild($type)
-            $oldRelationsPath = Get-SeatSlideRelsPath $originalName
+            $oldRelationsPath = Get-SeatPartRelsPath $originalName
             $slideRels = Read-SeatXml $Zip $oldRelationsPath -Optional
             if ($slideRels) {
                 foreach ($rel in $slideRels.DocumentElement.SelectNodes("./*[local-name()='Relationship']")) {
                     if ($rel.GetAttribute('Type') -match '/(?:notesSlide|comments)$') { $null = $rel.ParentNode.RemoveChild($rel) }
                     elseif ($rel.GetAttribute('Type') -match '/slide$') { Stop-Group 'template_mismatch' @{ slide = $source.number } }
                 }
-                $package[(Get-SeatSlideRelsPath $path)] = Write-SeatXmlBytes $slideRels
+                $package[(Get-SeatPartRelsPath $path)] = Write-SeatXmlBytes $slideRels
             }
             Update-SeatHeadings $slide $layout $Schedule $RoundName $Adopted $ChangeTime
             if ($slide.kind -ceq 'table') {

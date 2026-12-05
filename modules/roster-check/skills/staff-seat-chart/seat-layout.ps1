@@ -159,10 +159,14 @@ function Get-SeatFixedPlacements($Schedule, $Previous, $Links) {
         foreach ($slot in $old.slots) {
             if (-not $slot.fixed) { continue }
             $person = $Links[[int]$slot.row]
-            if (-not $person -or $halls[$old.key] -cne $old.hall -or
-                ($old.key -cne '합반' -and $person.division -cne $old.key)) {
+            $destination = $old.key
+            if ($old.keep_seats -and $person) { $destination = [string]$person.division }
+            if (-not $person -or $halls[$destination] -cne $old.hall -or
+                (-not $old.keep_seats -and $old.key -cne '합반' -and $person.division -cne $old.key)) {
                 Stop-Group 'fixed_seat_changed' @{ section = $old.key; previous_row = $slot.row; line = $slot.line; column = $slot.column }
             }
+            # 공유 분반은 실제 강의장만 확인합니다. 고정 좌표는 합반에서 한 번 가져옵니다.
+            if ($old.keep_seats) { continue }
             $key = $old.key
             if ($old.hall -ceq $Schedule.hall) { $key = '합반' }
             $placements[$key] += @(@{ section = $old.key; line = $slot.line; column = $slot.column; previous_row = $slot.row; person = $person })

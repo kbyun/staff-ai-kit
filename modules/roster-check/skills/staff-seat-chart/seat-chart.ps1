@@ -601,7 +601,11 @@ function Invoke-SeatLecture($Root, $RoundName, $Dir, $State, $Path) {
     $lectureZip = Open-Zip $lecturePath
     try {
         $finalZip = Open-Zip $reference.pptx
-        try { $pages = @(Compare-SeatLectureDeck (Read-SeatDeck $lectureZip $true) (Read-SeatDeck $finalZip $false $reference.review.charts) $reference.review) }
+        try {
+            $lectureDeck = Read-SeatDeck $lectureZip $true -ReadColors
+            $finalDeck = Read-SeatDeck $finalZip $false $reference.review.charts -ReadColors
+            $pages = @(Compare-SeatLectureDeck $lectureDeck $finalDeck $reference.review)
+        }
         finally { $finalZip.Dispose() }
     }
     finally { $lectureZip.Dispose() }

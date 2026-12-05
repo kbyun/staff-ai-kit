@@ -63,12 +63,12 @@ function Get-TestSeat($Review, [int]$Row, [string]$Section = '합반') {
     return @($chart.slots | Where-Object row -eq $Row)[0]
 }
 
-function Change-TestDeck($Source, $Target, [scriptblock]$Edit) {
+function Change-TestDeck($Source, $Target, [scriptblock]$Edit, [string]$PartPattern = '^ppt/slides/slide[0-9]+\.xml$') {
     [IO.File]::Copy($Source, $Target, $false)
     $file = [IO.File]::Open($Target, 'Open', 'ReadWrite')
     $zip = [IO.Compression.ZipArchive]::new($file, 'Update', $false)
     try {
-        foreach ($entry in @($zip.Entries | Where-Object FullName -match '^ppt/slides/slide[0-9]+\.xml$')) {
+        foreach ($entry in @($zip.Entries | Where-Object FullName -match $PartPattern)) {
             $name = $entry.FullName
             $doc = Read-SeatXml $zip $name
             if (& $Edit $doc $name) {
@@ -440,8 +440,63 @@ try {
     Assert-SeatTest ($pins.Count -eq 2) '같은 칸을 쓰는 독립 분반 재현'
     $edit = Save-TestRequest $collisionRoot $collision 'pin-both' @{ changes = $pins }
     $collision = Run-SeatTest $collisionRoot $roundName Revise $edit
+    $approve = Get-TestApproval $collision
+    $approve.ScheduleChecked = $true
+    $null = Run-SeatTest $collisionRoot $roundName Confirm $approve
     $edit = Save-TestRequest $collisionRoot $collision 'collide' @{ schedule = @{ hall = '작은 강의장' } }
     Run-SeatTest $collisionRoot $roundName Revise $edit 'fixed_seat_changed'
+
+    $sharedRoot = New-TestWork 'shared-division-pin'
+    $sharedSchedule = Join-Path $tempRoot 'shared-hall.json'
+    Save-TestJson $sharedSchedule @{ divisions = @(
+        @{ course = '1과정'; hall = '큰 강의장' }, @{ course = '2과정'; hall = '큰 강의장' }
+    ) }
+    $shared = Run-SeatTest $sharedRoot $roundName Draft @{
+        Template = $hallTemplate; Manual = $manualFile; ManualDigest = $initialHashes[$manualFile]; Schedule = $sharedSchedule
+    }
+    $sharedSeat = Get-TestSeat (Read-TestCandidate $sharedRoot $shared) 2
+    $edit = Save-TestRequest $sharedRoot $shared 'pin-shared' @{ changes = @(@{
+        op = 'pin'; section = '합반'; person = @{ row = 2 }; line = $sharedSeat.line; column = $sharedSeat.column
+    }) }
+    $shared = Run-SeatTest $sharedRoot $roundName Revise $edit
+    $approve = Get-TestApproval $shared
+    $approve.ScheduleChecked = $true
+    $null = Run-SeatTest $sharedRoot $roundName Confirm $approve
+    $oldChart = Join-Path (Join-Path $sharedRoot $shared.folder) "$roundName 자리배치표.pptx"
+    $oldReceipt = Join-Path $sharedRoot "결과/자리배치표/$roundName/확정/$($shared.version)/confirmation.json"
+    $oldChartHash = Get-SeatFileHash $oldChart
+    $oldReceiptHash = Get-SeatFileHash $oldReceipt
+    Assert-SeatTest ((Get-TestSeat (Read-TestCandidate $sharedRoot $shared) 2 '1과정').fixed) '이전 분반에 합반 고정 반영'
+    $movedDivision = Join-Path $tempRoot 'moved-division.csv'
+    Save-TestText $movedDivision ($contents.Replace('가상01,남,1,가상조장,1과정', '가상01,남,1,가상조장,2과정'))
+    $plan = Run-SeatTest $sharedRoot $roundName Plan @{ Manual = $movedDivision }
+    $movedOptions = @{ Manual = $movedDivision; ManualDigest = $plan.manual_digest }
+    $movedOptions.Schedule = Join-Path $tempRoot 'moved-division-hall.json'
+    Save-TestJson $movedOptions.Schedule @{ divisions = @(
+        @{ course = '1과정'; hall = '큰 강의장' }, @{ course = '2과정'; hall = '작은 강의장' }
+    ) }
+    Run-SeatTest $sharedRoot $roundName Draft $movedOptions 'fixed_seat_changed'
+    $removedPin = Join-Path $tempRoot 'removed-pin.csv'
+    Save-TestText $removedPin ([regex]::Replace($contents, '(?m)^가상01,[^\r\n]+\r?\n', ''))
+    Run-SeatTest $sharedRoot $roundName Draft @{ Manual = $removedPin; ManualDigest = Get-SeatFileHash $removedPin } 'fixed_seat_changed'
+    $movedOptions.Remove('Schedule')
+    $sharedMoved = Run-SeatTest $sharedRoot $roundName Draft $movedOptions
+    $sharedReview = Read-TestCandidate $sharedRoot $sharedMoved
+    foreach ($section in @('합반','2과정')) {
+        $seat = Get-TestSeat $sharedReview 2 $section
+        Assert-SeatTest ($seat.fixed -and $seat.line -eq $sharedSeat.line -and $seat.column -eq $sharedSeat.column) '같은 강의장 안에서 옮긴 분반에 합반 고정 유지'
+    }
+    Assert-SeatTest (-not (Get-TestSeat $sharedReview 2 '1과정') -and $sharedMoved.changes.division_changed -eq 1 -and
+        (Get-SeatFileHash $oldChart) -ceq $oldChartHash -and (Get-SeatFileHash $oldReceipt) -ceq $oldReceiptHash -and
+        (Get-SeatFileHash $movedDivision) -ceq $plan.manual_digest) '이전 분반의 투영 제거와 원본 및 확정 보존'
+    $approve = Get-TestApproval $sharedMoved
+    $approve.ScheduleChecked = $true
+    $null = Run-SeatTest $sharedRoot $roundName Confirm $approve
+    $independentMove = Join-Path $tempRoot 'moved-independent-division.csv'
+    $independentName = '가상{0:D2}' -f ($pins[0].person.row - 1)
+    $movePattern = '(?m)^(' + $independentName + ',[^\r\n]+),1과정,EXCLUDED'
+    Save-TestText $independentMove ([regex]::Replace($contents, $movePattern, '$1,2과정,EXCLUDED'))
+    Run-SeatTest $collisionRoot $roundName Draft @{ Manual = $independentMove; ManualDigest = Get-SeatFileHash $independentMove } 'fixed_seat_changed'
 
     $styleRoot = New-TestWork 'division-style'
     $styleDir = [IO.Directory]::CreateDirectory((Join-Path $styleRoot '기관설정')).FullName
@@ -469,6 +524,71 @@ try {
     $approve = Get-TestApproval $groupStyle
     $approve.ScheduleChecked = $true
     $null = Run-SeatTest $styleRoot $roundName Confirm $approve
+    $groupsPptx = Join-Path (Join-Path $styleRoot $groupStyle.folder) "$roundName 자리배치표.pptx"
+    $groupsHash = Get-SeatFileHash $groupsPptx
+    $compare = Run-SeatTest $styleRoot $roundName CompareLecture @{ Lecture = $plainPptx }
+    $changedPages = @($compare.slides | Where-Object result -ceq '표시 다름')
+    Assert-SeatTest (($changedPages.slide -join ',') -ceq '5,7' -and ($compare.replacements.seat_slide -join ',') -ceq '5,7' -and
+        @($compare.slides | Where-Object { $_.slide -in @(2,3) -and $_.result -ceq '같음' }).Count -eq 2 -and
+        -not $changedPages.different_cells.Count) '확정된 조 표시와 이전 강의를 대조하면 해당 분반 장만 교체'
+    $compare = Run-SeatTest $styleRoot $roundName CompareLecture @{ Lecture = $groupsPptx }
+    Assert-SeatTest (-not $compare.replacements.Count -and @($compare.slides | Where-Object result -cne '같음').Count -eq 0) '같은 조 색과 이름표는 같은 장'
+
+    $labelsOnly = Join-Path $tempRoot 'lecture-labels-only.pptx'
+    Change-TestDeck $groupsPptx $labelsOnly {
+        param($Doc,$Part)
+        if ($Part -cnotmatch '/slide[57]\.xml$') { return $false }
+        $label = @((Get-SeatSlideShapes @{ doc = $Doc; ns = Get-SeatNamespaces $Doc }) | Where-Object text -match '^\d+조$')[0]
+        if ($Part -clike '*/slide5.xml') {
+            $off = $label.node.SelectSingleNode(".//*[local-name()='off']")
+            $off.SetAttribute('x', [string]([long]$off.GetAttribute('x') + 10000))
+        }
+        else { $label.node.SelectSingleNode(".//*[local-name()='t']").InnerText = '99조' }
+        return $true
+    }
+    $compare = Run-SeatTest $styleRoot $roundName CompareLecture @{ Lecture = $labelsOnly }
+    Assert-SeatTest (($compare.replacements.lecture_slide -join ',') -ceq '5,7' -and ($compare.replacements.seat_slide -join ',') -ceq '5,7') '조 이름표 위치와 글만 고쳐도 해당 장 교체'
+
+    $equivalent = Join-Path $tempRoot 'lecture-equivalent-rgb.pptx'
+    Change-TestDeck $groupsPptx $equivalent {
+        param($Doc,$Part)
+        if ($Part -cnotlike '*/slide5.xml') { return $false }
+        $ns = Get-SeatNamespaces $Doc
+        $scheme = $Doc.SelectSingleNode("//a:tcPr/a:solidFill/a:schemeClr[@val='accent6']", $ns)
+        $direct = $Doc.CreateElement('a','srgbClr',$script:Drawing)
+        $direct.SetAttribute('val','70ad47')
+        $null = $scheme.ParentNode.ReplaceChild($direct,$scheme)
+        return $true
+    }
+    $compare = Run-SeatTest $styleRoot $roundName CompareLecture @{ Lecture = $equivalent }
+    Assert-SeatTest (-not $compare.replacements.Count -and @($compare.slides | Where-Object result -cne '같음').Count -eq 0) '테마 색과 같은 RGB는 같은 장'
+    $differentTheme = Join-Path $tempRoot 'lecture-different-theme.pptx'
+    Change-TestDeck $groupsPptx $differentTheme {
+        param($Doc,$Part)
+        $Doc.SelectSingleNode('//a:accent6/a:srgbClr', (Get-SeatNamespaces $Doc)).SetAttribute('val','CC0022')
+        return $true
+    } '^ppt/theme/theme1\.xml$'
+    $compare = Run-SeatTest $styleRoot $roundName CompareLecture @{ Lecture = $differentTheme }
+    $page = @($compare.slides | Where-Object slide -eq 5)[0]
+    Assert-SeatTest ($page.result -ceq '표시 다름' -and $page.replacement_slide -eq 5) '슬라이드 XML이 같아도 테마에서 조 색이 달라지면 교체'
+    $unclearFill = Join-Path $tempRoot 'lecture-unclear-fill.pptx'
+    Change-TestDeck $groupsPptx $unclearFill {
+        param($Doc,$Part)
+        if ($Part -cnotlike '*/slide5.xml') { return $false }
+        $ns = Get-SeatNamespaces $Doc
+        $scheme = $Doc.SelectSingleNode("//a:tcPr/a:solidFill/a:schemeClr[@val='accent6']", $ns)
+        $tint = $Doc.CreateElement('a','tint',$script:Drawing)
+        $tint.SetAttribute('val','70000')
+        $null = $scheme.AppendChild($tint)
+        return $true
+    }
+    $unclearHash = Get-SeatFileHash $unclearFill
+    $compare = Run-SeatTest $styleRoot $roundName CompareLecture @{ Lecture = $unclearFill }
+    $page = @($compare.slides | Where-Object slide -eq 5)[0]
+    Assert-SeatTest ($page.result -ceq '확인 필요(표시)' -and -not $page.replacement_slide -and
+        (Get-SeatFileHash $unclearFill) -ceq $unclearHash -and (Get-SeatFileHash $groupsPptx) -ceq $groupsHash -and
+        (Get-SeatFileHash $plainPptx) -ceq $plainHash) '해석할 수 없는 색은 확인 필요로 표시하고 PPTX 해시 보존'
+
     $styleSettings.print_roster = $false
     Save-TestJson $styleConfig $styleSettings
     $unchangedStyle = Run-SeatTest $styleRoot $roundName Draft

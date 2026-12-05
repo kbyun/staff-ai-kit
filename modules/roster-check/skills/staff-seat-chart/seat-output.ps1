@@ -248,14 +248,56 @@ function Get-SeatChartAppearance($Deck, $Chart) {
     return Get-Hash (ConvertTo-TextBytes ($parts -join "`n"))
 }
 
+function Get-SeatLabelPlacement($Label, $Ns) {
+    if ($Label.node.ParentNode.LocalName -cne 'spTree') { return }
+    $transform = $Label.node.SelectSingleNode('./p:spPr/a:xfrm', $Ns)
+    if (-not $transform) { return }
+    $coordinates = @($transform.SelectNodes('./a:off/@x|./a:off/@y|./a:ext/@cx|./a:ext/@cy', $Ns))
+    if ($coordinates.Count -ne 4 -or @($coordinates | Where-Object Value -notmatch '^-?\d{1,15}$').Count) { return }
+    $offset = $transform.SelectSingleNode('./a:off', $Ns)
+    $extent = $transform.SelectSingleNode('./a:ext', $Ns)
+    $angle = $transform.GetAttribute('rot')
+    if ($angle -and $angle -notmatch '^-?\d{1,10}$') { return }
+    $rotation = (([long]$angle % 21600000) + 21600000) % 21600000
+    return @($Label.text, [long]$offset.GetAttribute('x'), [long]$offset.GetAttribute('y'),
+        [long]$extent.GetAttribute('cx'), [long]$extent.GetAttribute('cy'), $rotation,
+        ($transform.GetAttribute('flipH') -in @('1','true')), ($transform.GetAttribute('flipV') -in @('1','true'))) -join "`t"
+}
+
+function Compare-SeatDisplay($Actual, $Expected) {
+    $shown = @($Actual.groups | Where-Object { -not $_.node.SelectSingleNode("./p:nvSpPr/p:cNvPr[@hidden='1' or @hidden='true']", $Actual.ns) })
+    $wanted = @($Expected.groups | Where-Object { -not $_.node.SelectSingleNode("./p:nvSpPr/p:cNvPr[@hidden='1' or @hidden='true']", $Expected.ns) })
+    if ((($shown.text | Sort-Object -CaseSensitive) -join "`n") -cne (($wanted.text | Sort-Object -CaseSensitive) -join "`n")) { return 'different' }
+    $shownAt = @($shown | ForEach-Object { Get-SeatLabelPlacement $_ $Actual.ns })
+    $wantedAt = @($wanted | ForEach-Object { Get-SeatLabelPlacement $_ $Expected.ns })
+    $unknown = $shownAt.Count -ne $shown.Count -or $wantedAt.Count -ne $wanted.Count
+    if (-not $unknown -and (($shownAt | Sort-Object -CaseSensitive) -join "`n") -cne (($wantedAt | Sort-Object -CaseSensitive) -join "`n")) {
+        return 'different'
+    }
+    $a = $Actual.table
+    $b = $Expected.table
+    if ($a.height -ne $b.height -or $a.width -ne $b.width) { return 'different' }
+    for ($row = 0; $row -lt $a.height; $row++) {
+        for ($col = 0; $col -lt $a.width; $col++) {
+            $left = Get-SeatVisibleFill $a.cells[$row + $a.offset][$col + $a.offset] $Actual
+            $right = Get-SeatVisibleFill $b.cells[$row + $b.offset][$col + $b.offset] $Expected
+            if ($left -and $right -and $left -ceq $right) { continue }
+            if ($left -and $right -and $left -cnotlike 'scheme:*' -and $right -cnotlike 'scheme:*') { return 'different' }
+            $unknown = $true
+        }
+    }
+    if ($unknown) { return 'unknown' }
+    return 'same'
+}
+
 function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
     $expected = @{}
     foreach ($chart in $Review.charts) {
         $list = [Collections.Generic.List[object]]::new()
         foreach ($number in $chart.slides) {
             $slide = $Final.slides[$number - 1]
-            $cells = @(Read-SeatCells $slide)
-            $list.Add(@{ number = $number; cells = $cells; signature = (Get-SeatSignature $cells); labelled = [bool]$slide.groups.Count; hidden = $slide.hidden })
+            $cells = @(Read-SeatCells $slide -VisibleColors)
+            $list.Add(@{ slide = $slide; cells = $cells; signature = (Get-SeatSignature $cells); labelled = [bool]$slide.groups.Count })
         }
         $expected[$chart.key] = $list.ToArray()
     }
@@ -275,7 +317,7 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
         $entry = [ordered]@{ slide = $slide.number; hidden = $slide.hidden; section = $section; count = 0; expected_count = $null
             result = '확인 필요(반)'; replacement_slide = $null; different_cells = @() }
         if ($slide.kind -ceq 'unreadable') { $entry.result = '확인 필요(표)'; $entry; continue }
-        $cells = @(Read-SeatCells $slide)
+        $cells = @(Read-SeatCells $slide -VisibleColors)
         $entry.count = $cells.Count
         $signature = Get-SeatSignature $cells
         $previous = @($Review.prior | Where-Object { $_.signature -ceq $signature -and $_.count -gt 0 })
@@ -298,10 +340,12 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
         }
         $variant = @($expected[$section] | Where-Object labelled -eq ([bool]$slide.groups.Count))
         if (-not $variant.Count) { $variant = $expected[$section] }
-        $target = @($variant | Where-Object hidden -eq $slide.hidden | Select-Object -First 1)[0]
+        $sameVisibility = @($variant | Where-Object { $_.slide.hidden -eq $slide.hidden })
+        if ($sameVisibility.Count) { $variant = $sameVisibility }
+        $target = @($variant | Where-Object { $_.slide.table.offset -eq $slide.table.offset } | Select-Object -First 1)[0]
         if (-not $target) { $target = $variant[0] }
         $entry.expected_count = $target.cells.Count
-        $entry.replacement_slide = $target.number
+        $entry.replacement_slide = $target.slide.number
         $positions = @{}
         $actual = @{}
         foreach ($cell in $target.cells) { $positions[(Get-SeatKey $cell.line $cell.column)] = $cell }
@@ -313,11 +357,11 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
             $wanted = $positions[$key]
             $seen = $actual[$key]
             $duplicate = $wanted.name -in $duplicates -or $seen.name -in $duplicates
-            $sameCell = $wanted.name -ceq $seen.name -and ($wanted.color -ceq $seen.color -or $section -cne '합반')
-            if ($duplicate -and ($inferred -or -not $sameCell)) {
+            $sameCell = $wanted.name -ceq $seen.name
+            if ($duplicate -and ($inferred -or -not $sameCell -or ($section -ceq '합반' -and $wanted.color -cne $seen.color))) {
                 $matching = @($target.cells | Where-Object { $_.name -ceq $seen.name -and $_.color -ceq $seen.color })
-                if ($matching.Count -ne 1 -or ($inferred -and -not $seen.color)) { $ambiguous = $true }
-                if ($inferred -and $wanted.color -cne $seen.color) { $sameCell = $false }
+                if ($matching.Count -ne 1 -or -not $seen.color) { $ambiguous = $true }
+                if (($inferred -or $section -ceq '합반') -and $wanted.color -cne $seen.color) { $sameCell = $false }
             }
             if ($sameCell) { continue }
             $coords = $key.Split(':')
@@ -336,7 +380,14 @@ function Compare-SeatLectureDeck($Lecture, $Final, $Review) {
         elseif ($ambiguous) { $entry.result = '확인 필요(동명이인)'; $entry.replacement_slide = $null }
         elseif ($signature -cne $target.signature) { $entry.result = '인원 다름' }
         elseif ($entry.different_cells.Count) { $entry.result = '자리 다름' }
-        else { $entry.result = '같음'; $entry.replacement_slide = $null }
+        else {
+            $display = Compare-SeatDisplay $slide $target.slide
+            if ($display -ceq 'different') { $entry.result = '표시 다름' }
+            else {
+                $entry.result = if ($display -ceq 'same') { '같음' } else { '확인 필요(표시)' }
+                $entry.replacement_slide = $null
+            }
+        }
         $entry
     }
 }

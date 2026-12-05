@@ -93,6 +93,19 @@ function New-Table($Text, $Matrix, [bool]$Header, [bool]$Labels, [bool]$Groups, 
     return $body
 }
 
+function New-Theme {
+    $palette = [ordered]@{ dk1 = '000000'; lt1 = 'FFFFFF'; dk2 = '203864'; lt2 = 'E7E6E6'; accent1 = '4472C4'; accent2 = 'ED7D31'
+        accent3 = 'A5A5A5'; accent4 = 'FFC000'; accent5 = '5B9BD5'; accent6 = '70AD47'; hlink = '0563C1'; folHlink = '954F72' }
+    $colors = $(foreach ($key in $palette.Keys) { '<a:{0}><a:srgbClr val="{1}"/></a:{0}>' -f $key,$palette[$key] }) -join ''
+    $font = '<a:latin typeface="Calibri"/><a:ea typeface="맑은 고딕"/><a:cs typeface=""/>'
+    $fill = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    return ('<a:theme xmlns:a="{0}" name="합성"><a:themeElements><a:clrScheme name="합성">{1}</a:clrScheme>' +
+        '<a:fontScheme name="합성"><a:majorFont>{2}</a:majorFont><a:minorFont>{2}</a:minorFont></a:fontScheme>' +
+        '<a:fmtScheme name="합성"><a:fillStyleLst>{3}</a:fillStyleLst><a:lnStyleLst>{4}</a:lnStyleLst>' +
+        '<a:effectStyleLst>{5}</a:effectStyleLst><a:bgFillStyleLst>{3}</a:bgFillStyleLst></a:fmtScheme>' +
+        '</a:themeElements></a:theme>') -f $a,$colors,$font,($fill * 3),(("<a:ln w=`"12700`">$fill</a:ln>") * 3),('<a:effectStyle><a:effectLst/></a:effectStyle>' * 3)
+}
+
 $matrix = @(@(1,1,1,2,2,2),@(1,1,1,2,2,2),@(3,3,1,2,4,4),@(3,3,3,4,4,4))
 function Save-Deck([string]$Name, [bool]$Headers, [bool]$Hidden, [int]$Width = 1500000, [int]$SmallWidth = $Width) {
     $slides = @(
@@ -117,6 +130,7 @@ function Save-Deck([string]$Name, [bool]$Headers, [bool]$Hidden, [int]$Width = 1
             Save-Part $zip "ppt/slides/slide$i.xml" ('<p:sld xmlns:p="{0}" xmlns:a="{1}"{2}><p:cSld>{3}{4}</p:spTree></p:cSld></p:sld>' -f $p,$a,$show,$treeStart,$slides[$i-1])
             Save-Part $zip "ppt/slides/_rels/slide$i.xml.rels" ('<Relationships xmlns="{0}"><Relationship Id="rId1" Type="{1}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>' -f $rel,$r)
         }
+        $types += '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
         Save-Part $zip '[Content_Types].xml' ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{0}</Types>' -f $types)
         Save-Part $zip '_rels/.rels' ('<Relationships xmlns="{0}"><Relationship Id="rId1" Type="{1}/officeDocument" Target="ppt/presentation.xml"/></Relationships>' -f $rel,$r)
         Save-Part $zip 'ppt/presentation.xml' ('<p:presentation xmlns:p="{0}" xmlns:r="{1}"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster"/></p:sldMasterIdLst><p:sldIdLst>{2}</p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>' -f $p,$r,$ids)
@@ -124,7 +138,8 @@ function Save-Deck([string]$Name, [bool]$Headers, [bool]$Hidden, [int]$Width = 1
         Save-Part $zip 'ppt/slideLayouts/slideLayout1.xml' ('<p:sldLayout xmlns:p="{0}" xmlns:a="{1}" type="blank"><p:cSld>{2}</p:cSld></p:sldLayout>' -f $p,$a,$tree)
         Save-Part $zip 'ppt/slideLayouts/_rels/slideLayout1.xml.rels' ('<Relationships xmlns="{0}"><Relationship Id="rId1" Type="{1}/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>' -f $rel,$r)
         Save-Part $zip 'ppt/slideMasters/slideMaster1.xml' ('<p:sldMaster xmlns:p="{0}" xmlns:a="{1}" xmlns:r="{2}"><p:cSld>{3}</p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>' -f $p,$a,$r,$tree)
-        Save-Part $zip 'ppt/slideMasters/_rels/slideMaster1.xml.rels' ('<Relationships xmlns="{0}"><Relationship Id="rId1" Type="{1}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>' -f $rel,$r)
+        Save-Part $zip 'ppt/slideMasters/_rels/slideMaster1.xml.rels' ('<Relationships xmlns="{0}"><Relationship Id="rId1" Type="{1}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="{1}/theme" Target="../theme/theme1.xml"/></Relationships>' -f $rel,$r)
+        Save-Part $zip 'ppt/theme/theme1.xml' (New-Theme)
     }
     finally { $zip.Dispose() }
 }
