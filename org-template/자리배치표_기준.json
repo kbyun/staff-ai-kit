@@ -1,0 +1,38 @@
+{
+  "schema": "staff-seat-chart-config/1",
+  "default_profile": "1-2",
+  "order": "alternate_gender",
+  "final_file": "standalone",
+  "before_confirm": "compact",
+  "after_confirm": "preserve",
+  "print_roster": true,
+  "division_style": "plain",
+  "routing_work": "교육 행사",
+  "routing_change": "자리표 확정",
+  "profiles": {
+    "1-2": {
+      "divisions": [
+        {
+          "course": "1과정",
+          "hall": "큰 강의장"
+        },
+        {
+          "course": "2과정",
+          "hall": "작은 강의장"
+        }
+      ]
+    },
+    "3-4": {
+      "divisions": [
+        {
+          "course": "4과정",
+          "hall": "큰 강의장"
+        },
+        {
+          "course": "3과정",
+          "hall": "작은 강의장"
+        }
+      ]
+    }
+  }
+}

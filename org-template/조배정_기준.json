@@ -1,16 +1,41 @@
 {
   "_설명": "조 배정이 읽는 기준 값입니다. 지어낸 예시이니 우리 기관 것으로 고치세요. 형식은 저장소 docs/조배정_명세.md 10절.",
   "courses": [
-    {"name": "과정생", "match": ["과정"]},
-    {"name": "희망반", "match": ["희망"]},
-    {"name": "행복반", "match": ["행복"]}
+    {
+      "name": "과정생",
+      "match": [
+        "과정"
+      ]
+    },
+    {
+      "name": "희망반",
+      "match": [
+        "희망"
+      ]
+    },
+    {
+      "name": "행복반",
+      "match": [
+        "행복"
+      ]
+    }
   ],
   "center_groups": {
-    "가람센터": ["가람센터", "가람지부", "가람모임"]
+    "가람센터": [
+      "가람센터",
+      "가람지부",
+      "가람모임"
+    ]
   },
-  "exclude_status": ["취소", "대기", "불참", "환불"],
+  "exclude_status": [
+    "취소",
+    "대기",
+    "불참",
+    "환불"
+  ],
   "age_split": "median",
   "default_group_size": 8,
   "routing_work": "○○센터 직원 캠프(예시업무)",
-  "routing_change": "조 배정 확정"
+  "routing_change": "조 배정 확정",
+  "require_division": false
 }
