@@ -16,7 +16,14 @@ function Check($Condition, [string]$Label) {
 }
 
 function Run-Workflow($Tool, $Work, $Action, $Arguments = @{}, [string]$Expected = '') {
-    $out = & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Tool -Action $Action -WorkDir $Work -Round $round @Arguments
+    # Windows PowerShell 5.1의 native -File 인자에서는 bool 문자열을 switch로 받지 못합니다.
+    $forward = @{} + $Arguments
+    $switchArgs = @()
+    if ($forward.ContainsKey('ScheduleChecked')) {
+        if ($forward.ScheduleChecked) { $switchArgs += '-ScheduleChecked' }
+        $forward.Remove('ScheduleChecked')
+    }
+    $out = & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Tool -Action $Action -WorkDir $Work -Round $round @forward @switchArgs
     $code = $LASTEXITCODE
     $result = ($out -join "`n") | ConvertFrom-Json
     if ($Expected) { Check ($code -eq 2 -and $result.code -ceq $Expected) "$Action (기대 $Expected, 응답 $($result.code))" }

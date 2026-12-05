@@ -16,7 +16,14 @@ function Check($Condition, [string]$Label) {
 }
 
 function Run-Order($Work, $Operation, $Options = @{}, [string]$Expected = '') {
-    $output = & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $tool -Action $Operation -WorkDir $Work -Round $roundName @Options
+    # Windows PowerShell 5.1의 native -File 인자에서는 bool 문자열을 switch로 받지 못합니다.
+    $forward = @{} + $Options
+    $switchArgs = @()
+    if ($forward.ContainsKey('ScheduleChecked')) {
+        if ($forward.ScheduleChecked) { $switchArgs += '-ScheduleChecked' }
+        $forward.Remove('ScheduleChecked')
+    }
+    $output = & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $tool -Action $Operation -WorkDir $Work -Round $roundName @forward @switchArgs
     $code = $LASTEXITCODE
     $json = $output -join "`n"
     $result = $json | ConvertFrom-Json
@@ -152,7 +159,7 @@ try {
 
     $leftHall = Get-SeatHallGeometry @{ width = 6; offset = 0; columns = @(1,1,1,1,1,1) }
     foreach ($gender in @('여','남')) {
-        $people = @(1..6 | ForEach-Object { @{ group = 1; row = $_; gender = $gender } })
+        $people = @(1..6 | ForEach-Object { [pscustomobject]@{ group = 1; row = $_; gender = $gender } })
         $older = @{ 4 = $true; 5 = $true; 6 = $true }
         foreach ($edge in @('wall','aisle','both')) {
             $slots = @(foreach ($line in 1..2) {
@@ -171,7 +178,7 @@ try {
     # 경계 줄에서 연령2 여성을 앞줄과 맞바꾸고 남성 연령2를 받아 뒤도 채웁니다.
     $mixed = @(foreach ($gender in @('여','남','모름')) {
         foreach ($row in @{ '여' = (1..4); '남' = (5..8); '모름' = @(9) }[$gender]) {
-            @{ group = 1; row = $row; gender = $gender }
+            [pscustomobject]@{ group = 1; row = $row; gender = $gender }
         }
     })
     $older = @{ 4 = $true; 5 = $true; 6 = $true; 7 = $true }
@@ -189,7 +196,7 @@ try {
         Check (($rowsByLine -join '|') -ceq $expectedMixed[$edge]) "$edge 경계 줄의 남녀 정원과 성별 모름 자리"
     }
 
-    $unknown = @(1..6 | ForEach-Object { @{ group = 1; row = $_; gender = '모름' } })
+    $unknown = @(1..6 | ForEach-Object { [pscustomobject]@{ group = 1; row = $_; gender = '모름' } })
     $slots = @(foreach ($line in 1..2) {
         foreach ($column in 1..3) { New-SeatSlot $line $column 1 (($line - 1) * 3 + $column) }
     })
@@ -203,7 +210,7 @@ try {
         (New-SeatSlot 2 1 1 0), (New-SeatSlot 2 2 1 4), (New-SeatSlot 2 3 1 5),
         (New-SeatSlot 3 1 1 6)
     )
-    $people = @(1..6 | ForEach-Object { @{ group = 1; row = $_; gender = '여' } })
+    $people = @(1..6 | ForEach-Object { [pscustomobject]@{ group = 1; row = $_; gender = '여' } })
     Set-SeatEdgeOrder $slots $people $fixedRows @{ 4 = $true; 5 = $true } $leftHall 'both'
     Check (($slots.row -join ',') -ceq '1,2,3,0,6,5,4' -and $slots[0].fixed) '고정과 확정 자리와 보존할 빈칸을 빼고 가능한 끝을 채움'
 
