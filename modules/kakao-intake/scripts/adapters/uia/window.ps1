@@ -89,18 +89,6 @@ function Get-KakaoUiaValuePattern {
     if ($Element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) { return $pattern }
 }
 
-function Get-KakaoUiaTop {
-    param($Element)
-    # 비었거나 크기가 없는 좌표는 쓰지 않는다. 최소화한 창에서도 좌표가 읽힌 실측이 있다.
-    try {
-        $rect = $Element.Current.BoundingRectangle
-        if ($null -eq $rect -or $rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { return }
-        $top = [double]$rect.Y
-        if ([double]::IsNaN($top) -or [double]::IsInfinity($top)) { return }
-        return $top
-    } catch { return }
-}
-
 function Get-KakaoUiaItems {
     param($Target)
     $contents = @($Target.elements | Where-Object {
@@ -112,15 +100,9 @@ function Get-KakaoUiaItems {
     while ($null -ne $child) {
         $current = $child.Current
         $message = [string]::Equals($current.ClassName, 'CommonChatItemDelegate', [StringComparison]::Ordinal)
-        if ($message -or $current.ControlType -eq [Windows.Automation.ControlType]::Edit -or $current.Name) {
+        if ($message -or ($current.Name -and $current.ControlType -ne [Windows.Automation.ControlType]::Edit)) {
             $value = $null
             $fullView = $false
-            $bodyEdits = $null
-            $linkCards = @()
-            $editedMark = $false
-            $deletedMark = $false
-            $fileContent = $false
-            $fileTexts = @()
             if ($message) {
                 $itemChildren = $child.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
                 # 반드시 이 글의 하위 요소에 있는 전체보기만 인정한다.
@@ -128,46 +110,16 @@ function Get-KakaoUiaItems {
                     [Array]::IndexOf(@('전체보기','전체 보기'), $_.Current.Name) -ge 0 -and
                     $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
                 }).Count -eq 1
-                $bodies = New-Object 'System.Collections.Generic.List[string]'
-                foreach ($itemChild in $itemChildren) {
-                    $detail = $itemChild.Current
-                    if ($detail.ControlType -eq [Windows.Automation.ControlType]::Edit) {
-                        # 본문은 TalkObjectText 입력 요소에서만 읽는다. 링크 카드의 TextArea는 본문이 아니다.
-                        $isBody = $detail.ClassName.StartsWith('TalkObjectText_', [StringComparison]::Ordinal)
-                        $isCard = $detail.ClassName.StartsWith('TextArea_', [StringComparison]::Ordinal)
-                        if (-not $isBody -and -not $isCard) { continue }
-                        $pattern = Get-KakaoUiaValuePattern $itemChild
-                        if ($null -eq $pattern -or -not $pattern.Current.IsReadOnly) { continue }
-                        if ($isBody) { $bodies.Add([string]$pattern.Current.Value) }
-                        elseif ($pattern.Current.Value) { $linkCards += [string]$pattern.Current.Value }
-                    } elseif ($detail.ControlType -eq [Windows.Automation.ControlType]::Text) {
-                        if ([string]::Equals($detail.Name, '수정됨', [StringComparison]::Ordinal)) { $editedMark = $true }
-                        if ([string]::Equals($detail.Name, '메시지가 삭제되었습니다.', [StringComparison]::Ordinal)) { $deletedMark = $true }
+                $values = @(foreach ($itemChild in $itemChildren) {
+                    if ($itemChild.Current.ControlType -ne [Windows.Automation.ControlType]::Edit) { continue }
+                    $pattern = Get-KakaoUiaValuePattern $itemChild
+                    if ($null -ne $pattern -and $pattern.Current.IsReadOnly -and $pattern.Current.Value) {
+                        $pattern.Current.Value
                     }
-                    if ($detail.ClassName.StartsWith('ChatLogContentFile_', [StringComparison]::Ordinal)) {
-                        # 파일 이름은 보낸 사람과의 경계를 확인하는 데만 쓰고 결과에 남기지 않는다.
-                        $fileContent = $true
-                        foreach ($part in $itemChild.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
-                            if ($part.Current.ControlType -eq [Windows.Automation.ControlType]::Text -and $part.Current.Name) { $fileTexts += [string]$part.Current.Name }
-                        }
-                    }
-                }
-                $bodyEdits = $bodies.Count
-                if ($bodies.Count -eq 1 -and $bodies[0]) { $value = $bodies[0] }
+                })
+                if ($values.Count -eq 1) { $value = $values[0] }
             }
-            $ungrouped = $false
-            if (-not $message -and $current.ControlType -eq [Windows.Automation.ControlType]::Edit) {
-                $pattern = Get-KakaoUiaValuePattern $child
-                if ($null -ne $pattern -and $pattern.Current.IsReadOnly) {
-                    $value = $pattern.Current.Value
-                    $ungrouped = $true
-                }
-            }
-            [pscustomobject]@{
-                name = $current.Name; value = $value; is_message = ($message -or $ungrouped); full_view = $fullView; ungrouped = $ungrouped
-                top = (Get-KakaoUiaTop $child); body_edits = $bodyEdits; link_cards = $linkCards
-                edited_mark = $editedMark; deleted_mark = $deletedMark; file_content = $fileContent; file_texts = $fileTexts
-            }
+            [pscustomobject]@{ name = $current.Name; value = $value; is_message = $message; full_view = $fullView }
         }
         $child = $walker.GetNextSibling($child)
     }

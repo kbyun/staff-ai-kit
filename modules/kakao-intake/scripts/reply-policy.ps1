@@ -50,7 +50,7 @@ function Get-KakaoReply {
     param($Paths, $Message, [string]$RuleId, [DateTimeOffset]$Now)
 
     $draft = [pscustomobject]@{ reason = 'human_review'; text = $null; evidence = $null }
-    if ((Get-KakaoField $Message 'message_type' 'user') -cne 'user' -or (Test-KakaoDraftOnly $Message)) { return $draft }
+    if ((Get-KakaoField $Message 'message_type' 'user') -cne 'user') { return $draft }
     $questions = @{
         place = @('장소가 어디인가요', '교육 장소가 어디인가요', '어디로 가면 되나요', '어디에서 하나요', '장소가 어디예요')
         time = @('몇 시에 시작하나요', '교육은 몇 시에 시작하나요', '시작 시간이 언제인가요', '몇 시에 시작해요')
