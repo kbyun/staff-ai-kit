@@ -431,8 +431,9 @@ $state = Get-Followed @($s1, $s2, $ack) (@($f1) + @($s2, $ack, (New-Talk '짧은
 Assert-Screen $state.gap $false '마지막이 짧아도 바로 앞 기준이 남으면 연결'
 $f3 = @(New-Scattered '가장 최근 기준 안내입니다' '7:12' -100)
 $state = Get-Followed @($s1, $s2, $s3) ($f1 + $f2 + $f3 + @($n1))
-Assert-Screen $state.gap $false '모든 기준이 흩어져도 조각을 묶으면 이어짐'
-Assert-Screen $state.pending.Count 1 '흩어진 기준 뒤의 새 글만'
+# 4차: 마지막 조각과 첫 묶음 사이가 실측 간격보다 크면 중간 누락을 부정할 수 없다.
+Assert-Screen $state.gap $true '마지막 조각과 첫 묶음 사이가 떨어져 있으면 놓침'
+Assert-Screen $state.pending.Count 0 '떨어진 조각 뒤 글을 정상 새 글로 확정하지 않음'
 # 반대: 조각의 좌표를 읽지 못하면 묶지 않는다. 기준을 잃으므로 놓침이다.
 $f4 = @(New-Scattered '가장 최근 기준 안내입니다' '7:12' -100)
 foreach ($node in $f4) { $node.Current.BoundingRectangle.IsEmpty = $true }
@@ -501,6 +502,14 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
     Set-Screen @($line, $base, $anchor, $removed, $mine, $file, $latestQuestion)
     $fourth = Invoke-ScreenIntake
     Assert-Screen (Read-KakaoJson $receiptPath).new_hashes.Count 1 '새 질문 후보'
+    # 4차: 본문이 같고 수정 표시만 생겨도 실제 수집기가 이전 회차 후보를 무효로 한다.
+    $markedQuestion = New-Talk '준비물이 무엇인가요' '12:05' 350 '홍길동' -Edited
+    Set-Screen @($line, $base, $anchor, $removed, $mine, $file, $markedQuestion)
+    $null = & (Join-Path $scripts 'collector-run.ps1') -WorkDir $root
+    Assert-Screen (Read-KakaoJson $receiptPath).new_hashes.Count 0 '본문 같은 새 수정 표시가 옛 발신 후보를 무효화'
+    $markInbox = Read-KakaoJson (Join-Path $paths.State 'uia-inbox.json')
+    Assert-Screen $markInbox.rooms[0].places[-1].edited $true '수정 표시가 이어 읽기 상태에 저장됨'
+
     $changed = New-Talk '교육 장소가 어디예요' '12:05' 350 '홍길동' -Edited
     # 파일 표시는 기준으로 약하므로 위의 긴 글이 기준이 된다.
     Set-Screen @($line, $base, $anchor, $removed, $mine, $file, $changed)

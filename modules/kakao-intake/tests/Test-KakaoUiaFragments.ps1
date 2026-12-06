@@ -443,4 +443,120 @@ function Get-KakaoUiaRows { param($Target, [switch]$IncludeFoldedSelf) }
     Remove-Variable -Name FragmentModeTarget -Scope Global -ErrorAction SilentlyContinue
     if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
+# 8. 4차 검수 반례: 조각의 지문 호환과 화면 연속성은 별개다.
+$baseText = '보존되는 오래된 기준 안내입니다'
+$tailText = '사라지는 마지막 기준 글입니다'
+$questionText = '장소가 어디인가요?'
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $tailText '9:02' 160 '홍길동'))
+Step-State $s (@(F-Other '홍길동' $baseText -400 '9:01') + @((D-Talk '새로 보내고 고친 별개 글입니다' '9:02' 160 '홍길동' -Edited), (D-Talk $questionText '9:03' 220 '홍길동')))
+Assert-Frag $s.gap $true '옛 조각만으로 다른 수정 글을 사라진 마지막 글에 맞추지 않음'
+Assert-Frag $s.pending.Count 0 '수정으로 위장한 놓침 뒤 질문을 수집하지 않음'
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $tailText '9:02' 160 '홍길동'))
+Step-State $s (@(F-Other '홍길동' $baseText -400 '9:01') + @((D-Message '모르는 새 첨부, 오전 9:03' @() 120), (D-Deleted 180), (D-Talk $questionText '9:04' 240 '홍길동')))
+Assert-Frag $s.gap $true '새 읽지 못한 행을 삭제 맞추기에서 건너뛰지 않음'
+Assert-Frag @($s.pending | Where-Object screen_kind -CEQ 'unreadable').Count 1 '삭제 앞 새 읽지 못한 행을 셈'
+Step-State $s (@(F-Other '홍길동' $baseText -400 '9:01') + @((D-Message '모르는 새 첨부, 오전 9:03' @() 120), (D-Deleted 180), (D-Talk $questionText '9:04' 240 '홍길동')))
+Assert-Frag @($s.pending | Where-Object screen_kind -CEQ 'unreadable').Count 1 '놓침 화면의 같은 읽지 못한 행을 다시 세지 않음'
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $tailText '9:02' 160 '홍길동'))
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Message '모르는 새 글, 오전 9:02' @() 140), (D-Talk '고친 마지막 글입니다' '9:02' 200 '홍길동' -Edited))
+Assert-Frag $s.gap $true '수정 구간 안 읽지 못한 행은 경계'
+Assert-Frag @($s.pending | Where-Object screen_kind -CEQ 'unreadable').Count 1 '수정 구간의 읽지 못한 행을 남김'
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $tailText '9:02' 160 '홍길동'))
+Step-State $s @((D-Message '모르는 새 글, 오전 9:03' @() 40), (D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk '고친 마지막 글입니다' '9:02' 160 '홍길동' -Edited))
+Assert-Frag $s.gap $true '위의 새 글 시각이 아래 기준보다 늦으면 수정 설명 실패'
+Assert-Frag @($s.pending | Where-Object screen_kind -CEQ 'unreadable').Count 1 '날짜 추정으로 전날이 된 새 시각 모순 행도 알림'
+foreach ($distance in @(0, 7, 23, 32, 38, 39, 406)) {
+    $s = New-State
+    Step-State $s @(D-Talk $baseText '9:01' 100)
+    $fragmentRows = @(Read-View (@(F-Mine $baseText 100 '9:01') + @(D-Talk $questionText '9:02' (132 + $distance) '홍길동')))
+    Assert-Frag $fragmentRows[0].fragment $true '조각 출처를 이어 읽기까지 보존'
+    Assert-Frag $fragmentRows[0].screen_top 100 '조각 위쪽 좌표'
+    Assert-Frag $fragmentRows[0].screen_height 32 '조각 높이'
+    Assert-Frag $fragmentRows[1].fragment $false '일반 묶음 출처'
+    Update-KakaoUiaRoom $s $fragmentRows
+    Assert-Frag $s.gap ($distance -gt 38) "실측 연결 간격 경계 $distance"
+    Assert-Frag $s.pending.Count ([int]($distance -le 38)) "연속성이 확인된 질문만 수집 $distance"
+}
+$s = New-State
+Step-State $s @(D-Talk $baseText '9:01' 100)
+Step-State $s (@(F-Mine $baseText -3000 '9:01') + @(D-Talk $questionText '9:02' 200 '홍길동'))
+Assert-Frag $s.gap $true '마지막 조각이 남아도 중간 다량 누락은 놓침'
+$s = New-State
+Step-State $s @(D-Talk $baseText '9:01' 100)
+$noCoordinates = @(Read-View (@(F-Mine $baseText 100 '9:01') + @(D-Talk $questionText '9:02' 139 '홍길동')))
+$noCoordinates[0].screen_height = $null
+Update-KakaoUiaRoom $s $noCoordinates
+Assert-Frag $s.gap $true '높이 없는 조각으로 연결하지 않음'
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100), (D-Talk $tailText '9:02' 160))
+$noCoordinates = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk '고친 마지막 글입니다' '9:02' 160 -Edited)))
+$noCoordinates[0].screen_top = $null
+Update-KakaoUiaRoom $s $noCoordinates
+Assert-Frag $s.gap $true '좌표 없는 수정 맞추기는 놓침'
+
+# 마지막 기준이 남은 경우에도 위쪽 수정 구간의 경계를 건너뛰지 않는다.
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동'), (D-Talk $tailText '9:03' 220))
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Message '모르는 새 글, 오전 9:02' @() 140), (D-Talk '고친 질문입니다' '9:02' 200 '홍길동' -Edited), (D-Talk $tailText '9:03' 260))
+Assert-Frag $s.gap $true '아래 기준이 남아도 위쪽 수정과 앞 기준 사이의 읽지 못한 행은 놓침'
+Assert-Frag $s.pending.Count 0 '불완전한 위쪽 수정 연결로 새 행을 만들지 않음'
+$s = New-State
+Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동'), (D-Talk $tailText '9:03' 220))
+Step-State $s @((D-Talk $baseText '9:01' -400 '홍길동'), (D-Deleted 200), (D-Talk $tailText '9:03' 260))
+Assert-Frag $s.gap $true '아래 기준이 남아도 위쪽 삭제와 앞 기준이 떨어졌으면 놓침'
+
+# 9. 이름만 답장 구조인 글과 모호한 보낸 사람을 일반 질문으로 승격하지 않는다.
+$badReply = D-Message '홍길동, 답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 원문 예시, 오전 9:03' @(F-Body $questionText 200) 200
+$r = @(Read-View @($badReply))[0]
+Assert-Frag $r.screen_kind 'unreadable' '하위 띠 없는 답장은 읽지 못한 글'
+Assert-Frag $r.unreadable_reason 'reply_unrecognized' '답장 구조 누락 이유'
+$r = @(Read-View @(D-Reply '답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 오전 9:03' $questionText -Top 200 -NoOriginal))[0]
+Assert-Frag $r.unreadable_reason 'reply_unrecognized' '원문 칸 없이 이름만 맞는 답장도 읽지 않음'
+$multilineBody = "첫 줄`n장소가 어디인가요?"
+$r = @(Read-View @(D-Message "답장, $multilineBody, 나에게 답장, 원본 메시지, 원문 예시, 오전 9:03" @(F-Body $multilineBody 200) 200))[0]
+Assert-Frag $r.screen_kind 'unreadable' '여러 줄 내 답장도 일반 글로 승격하지 않음'
+Assert-Frag $r.unreadable_reason 'reply_unrecognized' '여러 줄 답장 구조 누락 이유'
+foreach ($sender in @('홍길동, 답장', '홍길동, 모르는 표시', '홍길동，표시')) {
+    $r = @(Read-View @(D-Talk $questionText '9:03' 200 $sender -Marks @('모르는 뒷표시')))[0]
+    Assert-Frag $r.screen_kind 'unreadable' '알 수 없는 꼬리 경로에서도 쉼표 낀 보낸 사람을 확정하지 않음'
+}
+foreach ($body in @('답장 부탁드립니다', '답장', '답장, 안내를 확인해 주세요', "첫 줄`n답장 부탁드립니다")) {
+    $r = @(Read-View @(D-Talk $body '9:03' 200 '홍길동'))[0]
+    Assert-Frag $r.screen_kind 'message' '본문의 답장 낱말은 보통 글'
+    Assert-Frag $r.reply $false '본문의 답장 낱말로 답장 표시하지 않음'
+    Assert-Frag $r.sender '홍길동' '일반 글 보낸 사람'
+}
+$r = @(Read-View @(D-Reply '홍길동, 답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:03' $questionText -Top 200))[0]
+Assert-Frag $r.reply $true '정상 구조의 답장은 답장으로 읽음'
+Assert-Frag (Test-KakaoDraftOnly $r) $true '정상 답장도 초안만'
+
+# 10. 본문이 같아도 새 안전 표시를 비교한다. 이전 상태의 필드 누락은 모름으로 처리한다.
+foreach ($legacy in @('current', 'no_marks', 'no_places')) {
+    foreach ($mark in @('edited', 'reply', 'truncated', 'link_card')) {
+        $s = New-State
+        Step-State $s @(D-Talk $baseText '9:01' 100 '홍길동')
+        Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동'))
+        if ($legacy -ceq 'no_marks') { foreach ($place in $s.places) { foreach ($field in @('edited','reply','truncated','link_card')) { $place.PSObject.Properties.Remove($field) } } }
+        if ($legacy -ceq 'no_places') { $s.PSObject.Properties.Remove('places') }
+        $id = $s.pending[0].screen_id
+        $rows = @(Read-View @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동')))
+        $rows[1].$mark = $true
+        Update-KakaoUiaRoom $s $rows
+        Assert-Frag $rows[1].raw_id $id '안전 표시는 본문 지문을 바꾸지 않음'
+        Assert-Frag $s.changed $true "같은 지문의 새 $mark 표시는 후보 무효화, 예전 상태 $legacy"
+        Assert-Frag $s.pending.Count 1 '같은 글을 새로 세지 않음'
+        Assert-Frag $s.pending[0].changed_later $true '아직 정리하지 않은 옛 글은 바뀐 글 표시'
+        Assert-Frag $s.pending[0].$mark $true '새 안전 표시를 옛 글에도 보존'
+        Assert-Frag (Test-KakaoDraftOnly $s.pending[0]) $true '바뀐 글은 발신 후보가 아님'
+        Assert-Frag $s.places[-1].$mark $true '이어 읽기 상태의 안전 표시'
+        $s.changed = $false
+        Update-KakaoUiaRoom $s $rows
+        Assert-Frag $s.changed $false '같은 표시를 반복 관측하면 다시 변경 처리하지 않음'
+        Assert-Frag $s.pending.Count 1 '반복 관측해도 글 수 유지'
+    }
+}
 "통과: $checks 개 확인. 화면 밖 조각 묶기, 읽지 못한 글 다시 세지 않기, 답장, 공지 등록, 투표, 시각 없는 행과 답장·수정 중 발신 멈춤을 합성 화면으로 확인했습니다."

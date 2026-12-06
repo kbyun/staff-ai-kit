@@ -162,7 +162,7 @@ function ConvertFrom-KakaoUiaReply {
     # Get-KakaoField는 배열을 통째로 돌려주므로 변수에 담은 뒤 센다.
     $cardValues = Get-KakaoField $Item 'link_cards' @()
     $cards = @($cardValues | Where-Object { $_ -is [string] -and $_.Length -gt 0 })
-    if ([string]::IsNullOrWhiteSpace($body) -or (Get-KakaoField $Item 'body_edits') -ne 1 -or -not $to -or $cards.Count -gt 0 -or
+    if ([string]::IsNullOrWhiteSpace($body) -or (Get-KakaoField $Item 'body_edits') -ne 1 -or -not $to -or $original -isnot [string] -or $original.Length -eq 0 -or $cards.Count -gt 0 -or
         (Get-KakaoField $Item 'full_view' $false) -eq $true) {
         return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $Clock
     }
@@ -182,7 +182,7 @@ function ConvertFrom-KakaoUiaReply {
         }
         $offset = $Summary.IndexOf($middle, $offset + 1, [StringComparison]::Ordinal)
     }
-    if ($found.Count -ne 1 -or $found[0].sender -match '[\p{C}]') { return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $Clock }
+    if ($found.Count -ne 1 -or $found[0].sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $Clock }
     $marked = (Get-KakaoField $Item 'edited_mark' $false) -eq $true
     return New-KakaoUiaMessageRow $found[0].sender 'user' $body $Clock -Edited ($found[0].edited -or $marked) -Confirmed ($found[0].edited -and $marked) -Reply $true
 }
@@ -237,6 +237,10 @@ function ConvertFrom-KakaoUiaItem {
     $summary = $label.Groups['label'].Value.Replace("`r`n", "`n").Replace("`r", "`n")
     if ($null -ne $bodyEdits -and $bodyEdits -gt 1) { return New-KakaoUiaUnreadable $Item 'multiple_body_edits' $clock }
     if ((Get-KakaoField $Item 'reply_header' $false) -eq $true) { return ConvertFrom-KakaoUiaReply $Item $summary $clock }
+    # 답장 이름인데 하위 띠를 확인하지 못했으면 일반 글로 승격하지 않는다. 본문의 낱말 「답장」과 구분한다.
+    if ($summary -cmatch '(?s)(?:\A|, )답장, .+, .+에게 답장, 원본 메시지(?:, |\z)') {
+        return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $clock
+    }
     $values = Get-KakaoField $Item 'link_cards' @()
     $cards = @($values | Where-Object { $_ -is [string] -and $_.Length -gt 0 } |
         ForEach-Object { $_.Replace("`r`n", "`n").Replace("`r", "`n") })
@@ -288,7 +292,7 @@ function ConvertFrom-KakaoUiaItem {
         $sender = '[나]'
         if ($type -ceq 'user') { $type = 'self' }
     }
-    if ($sender -match '[\p{C}]') { return New-KakaoUiaUnreadable $Item 'unrecognized_sender' $clock }
+    if ($sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $Item 'unrecognized_sender' $clock }
     return [pscustomobject]@{
         kind = 'message'; type = $type; sender = $sender; text = $body; date = $null; minute = $clock; full_view = $fullView
         truncated = $truncated; edited = ($edited -or $marked); edit_confirmed = $confirmed; link_card = ($cards.Count -gt 0)
@@ -557,7 +561,11 @@ function ConvertFrom-KakaoUiaItems {
         }
         $position++
     })
-    if ($pieces.Count -gt 0) { $entries += @(ConvertFrom-KakaoUiaPieces $pieces.ToArray() -IncludeFoldedSelf:$IncludeFoldedSelf) }
+    if ($pieces.Count -gt 0) {
+        $fragmentEntries = @(ConvertFrom-KakaoUiaPieces $pieces.ToArray() -IncludeFoldedSelf:$IncludeFoldedSelf)
+        foreach ($entry in $fragmentEntries) { $entry | Add-Member -NotePropertyName fragment -NotePropertyValue $true }
+        $entries += $fragmentEntries
+    }
     $order = 'tree'
     if ($entries.Count -gt 0 -and (Get-KakaoUiaScreenOrder $entries)) {
         $order = 'screen'
@@ -566,7 +574,19 @@ function ConvertFrom-KakaoUiaItems {
         $entries = @($entries | Sort-Object -Property @{ Expression = { $_.position } })
     }
     Resolve-KakaoUiaBorrowedMinutes $entries
-    $parsed = @($entries | Where-Object { -not $_.barrier } | ForEach-Object { $_.row })
+    # 지문은 그대로 두고, 이어 읽기가 조각의 불완전한 구간을 확인할 수 있도록 좌표와 출처를 넘긴다.
+    $boundary = $false
+    $parsed = @(foreach ($entry in $entries) {
+        if ($entry.barrier) { $boundary = $true; continue }
+        $entry.row | Add-Member -NotePropertyName screen_top -NotePropertyValue $entry.top -Force
+        $height = $null
+        if ((Test-KakaoUiaNumber $entry.top) -and (Test-KakaoUiaNumber $entry.bottom)) { $height = $entry.bottom - $entry.top }
+        $entry.row | Add-Member -NotePropertyName screen_height -NotePropertyValue $height -Force
+        $entry.row | Add-Member -NotePropertyName fragment -NotePropertyValue (Get-KakaoField $entry 'fragment' $false) -Force
+        $entry.row | Add-Member -NotePropertyName continuity_break_before -NotePropertyValue $boundary -Force
+        $boundary = $false
+        $entry.row
+    })
     $lastDate = $Now.Date
     $lastMinute = ($Now.Hour * 60 + $Now.Minute)
     $inferredDates = @{}
@@ -620,6 +640,8 @@ function ConvertFrom-KakaoUiaItems {
             link_card = (Get-KakaoField $row 'link_card' $false) -eq $true
             reply = (Get-KakaoField $row 'reply' $false) -eq $true
             order_source = $order
+            screen_top = $row.screen_top; screen_height = $row.screen_height; fragment = $row.fragment
+            continuity_break_before = $row.continuity_break_before; screen_minute = $row.minute
         }
     }
 }

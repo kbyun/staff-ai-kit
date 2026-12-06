@@ -67,6 +67,10 @@ function ConvertTo-KakaoUiaPlace {
     param($Row)
     [pscustomobject]@{
         id = $Row.raw_id; kind = $Row.screen_kind; type = $Row.message_type; time = $Row.time
+        edited = (Get-KakaoField $Row 'edited' $false) -eq $true
+        reply = (Get-KakaoField $Row 'reply' $false) -eq $true
+        truncated = (Get-KakaoField $Row 'truncated' $false) -eq $true
+        link_card = (Get-KakaoField $Row 'link_card' $false) -eq $true
         slot = Get-KakaoHash $Row.room $Row.sender '' '' 'uia-place' $Row.message_type
     }
 }
@@ -90,24 +94,93 @@ function Get-KakaoUiaPair {
         [string]::Equals($Before.slot, (ConvertTo-KakaoUiaPlace $Row).slot, [StringComparison]::Ordinal)) { return 'edited' }
 }
 
-# 두 자리에서 위로 한 글씩 맞춰 간다. recent는 그대로인 기준 글보다 아래에서 바뀐 글이다.
+# 26.10 덤프에서 실제로 이어진 행 사이 간격은 0~38 화면 점이다(묶음은 0, 조각은 7~38).
+# 좌표가 없거나 겹치거나, 읽지 못한 행과 모르는 조각을 건너야 하면 연결 근거로 쓰지 않는다.
+function Test-KakaoUiaCoordinate {
+    param($Value)
+    if ($Value -isnot [double] -and $Value -isnot [int] -and $Value -isnot [long] -and $Value -isnot [decimal]) { return $false }
+    return -not ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value))
+}
+
+function Test-KakaoUiaContinuousRows {
+    param([object[]]$Rows, [int]$Start, [int]$End)
+    if ($Start -lt 0 -or $End -lt $Start -or $End -ge $Rows.Count) { return $false }
+    for ($i = $Start; $i -le $End; $i++) {
+        $row = $Rows[$i]
+        $top = Get-KakaoField $row 'screen_top'
+        $height = Get-KakaoField $row 'screen_height'
+        if ($row.screen_kind -cin @('unreadable', 'unread') -or
+            -not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $height) -or $height -le 0) { return $false }
+        if ($i -eq $Start) { continue }
+        $before = $Rows[$i - 1]
+        $distance = [double]$top - ([double]$before.screen_top + [double]$before.screen_height)
+        if ($distance -lt 0 -or $distance -gt 38 -or (Get-KakaoField $row 'continuity_break_before' $false) -eq $true) { return $false }
+        if ((ConvertTo-KakaoTime $before.time) -gt (ConvertTo-KakaoTime $row.time)) { return $false }
+        # 날짜 추정이 위아래 시각 모순을 전날로 숨기는 경우도 설명 근거로 쓰지 않는다.
+        $a = Get-KakaoField $before 'screen_minute'; $b = Get-KakaoField $row 'screen_minute'
+        if ($null -ne $a -and $null -ne $b -and $a -gt $b -and $row.screen_kind -cne 'date') { return $false }
+    }
+    return $true
+}
+
+# 조각 기준 또는 수정·삭제 구간 끝에서 그 뒤 첫 묶음까지 모든 행이 붙어 있어야 한다.
+function Test-KakaoUiaBridge {
+    param([object[]]$Rows, [int]$Start)
+    $end = $Start
+    while ($end -lt $Rows.Count -and (Get-KakaoField $Rows[$end] 'fragment' $false) -eq $true) { $end++ }
+    if ($end -ge $Rows.Count) { return $false }
+    return Test-KakaoUiaContinuousRows $Rows $Start $end
+}
+
+# 두 자리에서 위로 한 글씩 맞춰 간다. 읽지 못한 행을 빼지 않고 경계로 보존한다.
 function Get-KakaoUiaAlignment {
     param([object[]]$Places, [int]$PlaceEnd, [object[]]$Rows, [int]$RowEnd)
+    $lastMinute = $null
+    for ($i = 0; $i -le $RowEnd; $i++) {
+        if ($Rows[$i].screen_kind -ceq 'date') { $lastMinute = $null; continue }
+        if ($i -gt 0 -and -not (Test-KakaoUiaContinuousRows $Rows ($i - 1) $i)) {
+            # 떨어진 옛 조각의 시각을 가져오지 않는다. 읽지 못한 행의 시각 모순은 계속 확인한다.
+            $left = $Rows[$i - 1]; $right = $Rows[$i]
+            $top = Get-KakaoField $right 'screen_top'; $oldTop = Get-KakaoField $left 'screen_top'; $height = Get-KakaoField $left 'screen_height'
+            if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $oldTop) -or
+                -not (Test-KakaoUiaCoordinate $height) -or $top - $oldTop - $height -gt 38 -or $top - $oldTop - $height -lt 0) { $lastMinute = $null }
+        }
+        $minute = Get-KakaoField $Rows[$i] 'screen_minute'
+        if ($null -eq $minute) { continue }
+        if ($null -ne $lastMinute -and $minute -lt $lastMinute) {
+            return [pscustomobject]@{ changes = @(); anchored = $false; unexplained = $true; gap_required = $true }
+        }
+        $lastMinute = $minute
+    }
     $ids = @($Places | ForEach-Object { $_.id })
     $changes = @()
     $anchored = $false
+    $unexplained = $false
+    $gapRequired = $false
     for ($step = 0; $step -le $PlaceEnd -and $step -le $RowEnd; $step++) {
         $before = $Places[$PlaceEnd - $step]
-        $row = $Rows[$RowEnd - $step]
+        $at = $RowEnd - $step
+        $row = $Rows[$at]
+        if ($row.screen_kind -cin @('unreadable', 'unread')) { break }
         $pair = Get-KakaoUiaPair $before $row
         if ($null -eq $pair) { break }
         if ($pair -cne 'same') {
+            # 같은 사람과 같은 분만으로 수정을 추측하지 않는다. 바로 앞 기준과 좌표 연결도 확인한다.
+            if ($pair -ceq 'edited') {
+                if ($at -lt 1 -or $PlaceEnd - $step -lt 1) { $unexplained = $true; break }
+                $preceding = $Rows[$at - 1]
+                if ($preceding.screen_kind -ceq 'date') { $unexplained = $true; break }
+                if ($preceding.screen_kind -cne 'message' -or
+                    (Get-KakaoUiaPair $Places[$PlaceEnd - $step - 1] $preceding) -cne 'same' -or
+                    -not (Test-KakaoUiaContinuousRows $Rows ($at - 1) $at)) { $unexplained = $true; $gapRequired = $true; break }
+            }
             $changes = @([pscustomobject]@{ before = $before; row = $row; action = $pair; recent = (-not $anchored) }) + $changes
         } elseif ($changes.Count -gt 0 -and (Test-KakaoUiaStrongRow $row $ids $Rows)) {
-            $anchored = $true
+            if (Test-KakaoUiaContinuousRows $Rows $at $RowEnd) { $anchored = $true } elseif (-not $anchored) { $gapRequired = $true }
         }
     }
-    [pscustomobject]@{ changes = $changes; anchored = $anchored }
+    if (-not $anchored -and $changes.Count -gt 0) { $unexplained = $true; $changes = @() }
+    [pscustomobject]@{ changes = $changes; anchored = $anchored; unexplained = $unexplained; gap_required = $gapRequired }
 }
 
 function Find-KakaoUiaChange {
@@ -117,7 +190,7 @@ function Find-KakaoUiaChange {
     if ($Places.Count -eq 0) { return }
     $found = @(for ($end = 0; $end -lt $Rows.Count; $end++) {
         $alignment = Get-KakaoUiaAlignment $Places ($Places.Count - 1) $Rows $end
-        if ($alignment.anchored) { [pscustomobject]@{ end = $end; changes = $alignment.changes } }
+        if ($alignment.anchored -and -not $alignment.unexplained -and -not $alignment.gap_required -and (Test-KakaoUiaBridge $Rows $end)) { [pscustomobject]@{ end = $end; changes = $alignment.changes } }
     })
     if ($found.Count -eq 1) { return $found[0] }
 }
@@ -183,14 +256,55 @@ function Update-KakaoUiaRoom {
         return
     }
 
+    # 본문 지문이 같아도 새 안전 표시를 관측하면 옛 발신 후보를 무효로 한다.
+    # 예전 상태의 표시 누락은 「모름」이며, 새 true 표시는 무효 쪽으로 처리한다.
+    foreach ($row in $readable) {
+        $before = @($previousPlaces | Where-Object { [string]::Equals($_.id, $row.raw_id, [StringComparison]::Ordinal) })
+        if ($before.Count -eq 0) {
+            if (@($State.anchors | Where-Object { [string]::Equals($_, $row.raw_id, [StringComparison]::Ordinal) }).Count -eq 0) { continue }
+            # 자리 기록도 없는 예전 상태에서 이미 읽은 지문만 남았으면 안전 표시는 모름이다.
+            $before = @([pscustomobject]@{ id = $row.raw_id })
+        }
+        foreach ($mark in @('edited', 'reply', 'truncated', 'link_card')) {
+            if ((Get-KakaoField $row $mark $false) -ne $true -or
+                @($before | Where-Object { (Get-KakaoField $_ $mark) -ne $true }).Count -eq 0) { continue }
+            $State | Add-Member -NotePropertyName changed -NotePropertyValue $true -Force
+            foreach ($pending in @($State.pending)) {
+                if ([string]::Equals([string](Get-KakaoField $pending 'screen_id'), $row.raw_id, [StringComparison]::Ordinal)) {
+                    $pending | Add-Member -NotePropertyName $mark -NotePropertyValue $true -Force
+                    $pending | Add-Member -NotePropertyName changed_later -NotePropertyValue $true -Force
+                }
+            }
+        }
+    }
     $index = Find-KakaoUiaAnchor $State.anchors $anchors
     $change = $null
-    if ($State.anchors.Count -gt 0 -and $index -lt 0) { $change = Find-KakaoUiaChange $previousPlaces $readable }
+    if ($State.anchors.Count -gt 0 -and $index -lt 0) { $change = Find-KakaoUiaChange $previousPlaces $Rows }
     # 0.4.3 이전 상태에는 anchor_time이 없다. 그때까지 latest가 마지막 기준 글의 시각이었다.
     $oldLatest = ConvertTo-KakaoTime (Get-KakaoField $State 'anchor_time' $State.latest)
     $missing = $State.anchors.Count -gt 0 -and $index -lt 0 -and $null -eq $change
     if ($index -ge 0 -and $anchors[$index].time_source -cin @('observed', 'uia_inferred_date') -and
         (ConvertTo-KakaoTime $anchors[$index].time) -ne $oldLatest) { $missing = $true }
+
+    if ($index -ge 0 -and (Get-KakaoField $anchors[$index] 'fragment' $false) -eq $true -and
+        -not (Test-KakaoUiaBridge $Rows ([Array]::IndexOf($Rows, $anchors[$index])))) { $missing = $true }
+
+    # 마지막 글이 그대로 남아 있어도 위쪽 수정·삭제를 경계 너머로 설명하면 안 된다.
+    $overlapAlignment = $null
+    if ($index -ge 0 -and $previousPlaces.Count -gt 0) {
+        $overlapEnd = $previousPlaces.Count - 1
+        while ($overlapEnd -ge 0 -and $previousPlaces[$overlapEnd].kind -ceq 'deleted') { $overlapEnd-- }
+        if ($overlapEnd -ge 0) {
+            $overlapAlignment = Get-KakaoUiaAlignment $previousPlaces $overlapEnd $Rows ([Array]::IndexOf($Rows, $anchors[$index]))
+            if ($overlapAlignment.gap_required) { $missing = $true }
+            if ($overlapAlignment.unexplained) {
+                # 아래 기준으로 이어져도 위 수정의 자리를 확정할 수 없으면 옛 후보와 대기 글은 보수적으로 취소한다.
+                # 날짜 줄만 앞에 있는 오래된 수정은 새 본문으로 맞추지 않고 변경 표시만 남긴다.
+                $State | Add-Member -NotePropertyName changed -NotePropertyValue $true -Force
+                foreach ($pending in @($State.pending)) { $pending | Add-Member -NotePropertyName changed_later -NotePropertyValue $true -Force }
+            }
+        }
+    }
 
     if ($missing) {
         # 연결을 확인할 수 없는 화면에서도 새로 보인 읽지 못한 행은 알린다.
@@ -211,8 +325,12 @@ function Update-KakaoUiaRoom {
         for ($i = 0; $i -lt $Rows.Count; $i++) {
             $row = $Rows[$i]
             if ($row.screen_kind -cne 'unreadable') { continue }
-            if ($i -lt $knownEnd) { continue }
-            if ($row.time_source -cin @('observed', 'uia_inferred_date') -and (ConvertTo-KakaoTime $row.time) -lt $oldLatest) { continue }
+            $hasTime = $row.time_source -cin @('observed', 'uia_inferred_date')
+            $minute = Get-KakaoField $row 'screen_minute'
+            $lateConflict = $row.time_source -ceq 'uia_inferred_date' -and $null -ne $minute -and
+                $minute -gt ($oldLatest.Hour * 60 + $oldLatest.Minute) -and $i -lt $knownEnd
+            if ($i -lt $knownEnd -and -not $lateConflict -and (-not $hasTime -or (ConvertTo-KakaoTime $row.time) -le $oldLatest)) { continue }
+            if ($hasTime -and -not $lateConflict -and (ConvertTo-KakaoTime $row.time) -lt $oldLatest) { continue }
             if ($seenUnreadable.ContainsKey($row.raw_id) -and $seenUnreadable[$row.raw_id] -gt 0) {
                 $seenUnreadable[$row.raw_id]--
                 continue
@@ -240,7 +358,7 @@ function Update-KakaoUiaRoom {
     $changes = @()
     $advanced = $anchors.Count -gt $index + 1
     if ($null -ne $change) {
-        $after = [Array]::IndexOf($Rows, $readable[$change.end])
+        $after = [Array]::IndexOf($Rows, $Rows[$change.end])
         $changes = @($change.changes)
         $deletedTail = 0
         $advanced = @($anchors | Where-Object { [Array]::IndexOf($Rows, $_) -gt $after }).Count -gt 0
@@ -250,8 +368,7 @@ function Update-KakaoUiaRoom {
         $placeEnd = $previousPlaces.Count - 1 - $deletedTail
         if ($placeEnd -ge 0) {
             # 기준 글 위의 오래된 글은 기존 규칙대로 다시 넣지 않는다. 바뀐 사실만 반영한다.
-            $alignment = Get-KakaoUiaAlignment $previousPlaces $placeEnd $readable ([Array]::IndexOf($readable, $anchors[$index]))
-            $changes = @($alignment.changes)
+            $changes = @($overlapAlignment.changes)
             foreach ($item in $changes) { $item.recent = $false }
         }
     }
