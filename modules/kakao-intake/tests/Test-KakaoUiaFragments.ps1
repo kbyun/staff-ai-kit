@@ -1066,6 +1066,155 @@ Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' '' $false) @(New-Obs 
 Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'a' $true $false 0 2) 'place').Count 0 '놓침 읽기도 순서가 다르면 새 행'
 Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'b') 'place').Count 0 '놓침 읽기도 기준 글이 다르면 새 행'
 
+# 19. R7: 직전 마지막 기준 글이 수정되거나 삭제 표시로 바뀌어도, 그 자리 바로 뒤에 이미 알린 읽지 못한 글은 같은 자리다.
+# 읽을 수 있는 글이 하나도 없는 읽기(재개 직후 등)에서는 행이 모두 앞 기준 글 뒤에 있다. 앞에 알리지 않은 행은 어느 경로에서나 센다.
+$r7a = { D-TalkH '오늘 일정 안내 드립니다' '9:00' 100 45 }
+$r7b = { D-TalkH '모임은 열 시에 시작합니다' '9:01' 145 45 }
+$r7u1 = { D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 190 }
+$r7u2 = { D-OtherFolded '홍길동' '새 자료도 길게 올렸습니다 확인해 주세요' '9:02' 316 }
+$r7u1same = { D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 316 }
+$r7edit = { D-Talk '모임은 열한 시에 시작합니다' '9:01' 145 -Edited }
+function New-R7State { param([switch]$Legacy)
+    $s = New-State
+    Step-State $s @((& $r7a), (& $r7b))
+    Step-State $s @((& $r7a), (& $r7b), (& $r7u1))
+    Assert-Frag (Unr $s) 1 'R7 준비 읽지 못한 글 한 건을 알림'
+    $s.pending = @()
+    if ($Legacy) { $s.PSObject.Properties.Remove('unreadable_places'); $s.PSObject.Properties.Remove('unreadable_observed') }
+    return $s
+}
+function Get-R7Screens { param([string]$Mode)
+    if ($Mode -ceq 'edit') { return @{ one = @((& $r7a), (& $r7edit), (& $r7u1)); two = @((& $r7a), (& $r7edit), (& $r7u1), (& $r7u2)); dup = @((& $r7a), (& $r7edit), (& $r7u1), (& $r7u1same)) } }
+    return @{ one = @((& $r7a), (D-Deleted 145), (& $r7u1)); two = @((& $r7a), (D-Deleted 145), (& $r7u1), (& $r7u2)); dup = @((& $r7a), (D-Deleted 145), (& $r7u1), (& $r7u1same)) }
+}
+# 경로: 바뀐 자리 맞추기($change). 수정(E1)과 삭제(E2), 옛 상태, 같은 분에 같은 모양이 하나 더 온 경우.
+foreach ($mode in @('edit', 'delete')) {
+    foreach ($legacy in @($false, $true)) {
+        $tag = "R7 바뀐 자리 $mode legacy=$legacy"
+        $screens = Get-R7Screens $mode
+        $s = New-R7State -Legacy:$legacy
+        Step-State $s $screens.one
+        Assert-Frag (Unr $s) 0 "$tag 기준 글이 바뀌어도 이미 알린 읽지 못한 글을 다시 세지 않음"
+        Assert-Frag $s.gap $false "$tag 연속성 판정 유지"
+        Assert-Frag (Get-KakaoField $s $repeatNotice $false) $false "$tag 확신하는 같은 행은 안내도 붙이지 않음"
+        Assert-Frag @($s.pending | Where-Object { $_.screen_kind -cin @('message', 'deleted') }).Count 1 "$tag 수정·삭제 사실은 그대로 남김"
+        $s.pending = @()
+        Step-State $s $screens.one
+        Assert-Frag (Unr $s) 0 "$tag 같은 화면 다시 읽어도 다시 세지 않음"
+        $s = New-R7State -Legacy:$legacy
+        Step-State $s $screens.two
+        Assert-Frag (Unr $s) 1 "$tag 앞에 알리지 않은 새 읽지 못한 글은 한 건으로 셈"
+        $s = New-R7State -Legacy:$legacy
+        Step-State $s $screens.dup
+        Assert-Frag (Unr $s) 1 "$tag 같은 분에 같은 모양이 하나 더 오면 한 건 더 셈"
+        Assert-Frag $s.gap $false "$tag 새 행도 연속성 판정 유지"
+    }
+}
+# E3: 수정과 새 질문이 함께 와도 새 질문만 후보이고 읽지 못한 글은 다시 세지 않는다.
+$s = New-R7State
+Step-State $s @((& $r7a), (& $r7edit), (& $r7u1), (D-TalkH '장소는 어디인가요' '9:05' 316 45 '박민수'))
+Assert-Frag (Unr $s) 0 'R7 E3 수정과 새 질문이 함께 와도 읽지 못한 글은 다시 세지 않음'
+Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'message' -and $_.message_type -ceq 'user' -and -not (Test-KakaoDraftOnly $_) }).Count 1 'R7 E3 새 질문 후보는 그대로 한 건'
+# E5: 접힌 글이 아닌 다른 읽지 못한 글(투표하러 가기 없는 카드)도 같다.
+$s = New-State
+Step-State $s @((& $r7a), (& $r7b))
+Step-State $s @((& $r7a), (& $r7b), (D-Poll '참석 여부' '9:02' 190 -NoPoll))
+$first = Unr $s; $s.pending = @()
+Step-State $s @((& $r7a), (& $r7edit), (D-Poll '참석 여부' '9:02' 190 -NoPoll))
+Assert-Frag ($first - (Unr $s)) $first 'R7 E5 다른 종류의 읽지 못한 글도 기준 글이 바뀌어도 다시 세지 않음'
+# 바뀐 자리 경로에서 알린 글의 모양이 묶음에서 조각으로 바뀐 경우: 건수를 늘리지 않고 같은 글일 수 있다는 안내만 한다. 맨 아래 다른 새 글은 그대로 읽는다.
+foreach ($mode in @('edit', 'delete')) {
+    $s = New-R7State
+    $n = @(& $r7a)
+    if ($mode -ceq 'edit') { $n += & $r7edit } else { $n += D-Deleted 145 }
+    $n += F-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 190
+    $n += D-Folded '내가 길게 쓴 합성 안내 앞부분' '9:03' 311
+    Step-State $s $n
+    Assert-Frag (Unr $s) 0 "R7 바뀐 자리 $mode 알린 글이 조각 모양으로 바뀌어도 건수를 늘리지 않음"
+    Assert-Frag (Get-KakaoField $s $repeatNotice $false) $true "R7 바뀐 자리 $mode 모양이 바뀐 글은 같은 글일 수 있다고 안내"
+    Assert-Frag $s.gap $false "R7 바뀐 자리 $mode 모양이 바뀌어도 연속성 판정 유지"
+}
+# 경로: 겹친 구간 맞추기($overlapAlignment). 기준 글은 그대로이고 그 위쪽 글이 수정됨.
+$aEdit = { D-Talk '오늘 일정을 바꿔 안내 드립니다' '9:00' 100 -Edited }
+$s = New-R7State
+Step-State $s @((& $aEdit), (& $r7b), (& $r7u1))
+Assert-Frag (Unr $s) 0 'R7 겹친 구간 위쪽이 고쳐져도 기준 글 뒤의 알린 글을 다시 세지 않음'
+$s = New-R7State
+Step-State $s @((& $aEdit), (& $r7b), (& $r7u1), (& $r7u2))
+Assert-Frag (Unr $s) 1 'R7 겹친 구간에서도 앞에 알리지 않은 새 읽지 못한 글은 셈'
+# 경로: 정상 이어 읽기. 같은 화면은 다시 세지 않고 같은 분의 같은 모양이 하나 더 오면 셈.
+$s = New-R7State
+Step-State $s @((& $r7a), (& $r7b), (& $r7u1))
+Assert-Frag (Unr $s) 0 'R7 정상 이어 읽기 같은 화면은 다시 세지 않음'
+Step-State $s @((& $r7a), (& $r7b), (& $r7u1), (& $r7u1same))
+Assert-Frag (Unr $s) 1 'R7 정상 이어 읽기 같은 분의 같은 모양이 하나 더 오면 셈'
+# 경로: 놓침 읽기(연결을 확인하지 못함). 같은 기준 글 뒤의 같은 자리는 다시 세지 않고 새 행은 센다.
+$farU1 = { D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 400 }
+$farU2 = { D-OtherFolded '홍길동' '새 자료도 길게 올렸습니다 확인해 주세요' '9:02' 526 }
+$s = New-R7State
+Step-State $s @((& $r7a), (& $r7b), (& $farU1))
+Assert-Frag $s.gap $true 'R7 놓침 읽기 준비 연결이 끊김'
+Assert-Frag (Unr $s) 0 'R7 놓침 읽기도 같은 기준 글 뒤 같은 자리는 다시 세지 않음'
+$s = New-R7State
+Step-State $s @((& $r7a), (& $r7b), (& $farU1), (& $farU2))
+Assert-Frag $s.gap $true 'R7 놓침 읽기 준비 둘째 연결이 끊김'
+Assert-Frag (Unr $s) 1 'R7 놓침 읽기에서도 앞에 알리지 않은 행은 센다'
+# 경로: 기준 글이 바뀌고 연결도 확인할 수 없으면 같은 자리라고 장담하지 않고 센다(놓침 안내와 함께).
+$s = New-R7State
+Step-State $s @((& $r7a), (& $r7edit), (& $farU1))
+Assert-Frag (Unr $s) 1 'R7 기준 글이 바뀌고 연결이 끊긴 읽기는 같은 자리로 맞추지 못해 셈'
+Assert-Frag $s.gap $true 'R7 이 경우는 놓침 안내가 함께 나감'
+# 경로: 시작한 상태에서 읽을 글이 하나도 없는 화면. 상태에 남은 마지막 기준 글 뒤에 있는 것으로 보고 다시 세지 않고, 새 행은 센다.
+$s = New-R7State
+Step-State $s @(& $r7u1)
+Assert-Frag (Unr $s) 0 'R7 시작한 상태에서 읽을 글 없는 화면도 이미 알린 행을 다시 세지 않음'
+$s = New-R7State
+Step-State $s @((& $r7u1), (D-OtherFolded '홍길동' '새 자료도 길게 올렸습니다 확인해 주세요' '9:02' 316))
+Assert-Frag (Unr $s) 1 'R7 시작한 상태에서 읽을 글 없는 화면도 앞에 알리지 않은 행은 센다'
+# 경로: 재개 직후(시작 안 한 상태) 읽을 글이 없는 화면. 앞서 알린 행은 다시 세지 않고 새 행은 센다.
+function New-R7GapState {
+    $s = New-State
+    Step-State $s @((& $r7a))
+    Step-State $s @((D-TalkH '내일 준비물 안내입니다' '9:20' 100 45 '김영희'), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 145))
+    Assert-Frag $s.gap $true 'R7 재개 준비 놓침'
+    Assert-Frag (Unr $s) 1 'R7 재개 준비 놓침 읽기에서 읽지 못한 글을 알림'
+    $s.pending = @(); $s.started = $false
+    return $s
+}
+$s = New-R7GapState
+Step-State $s @(D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 100)
+Assert-Frag (Unr $s) 0 'R7 G1 재개 화면에 읽을 글이 없으면 앞서 알린 읽지 못한 글을 다시 세지 않음'
+Assert-Frag $s.started $false 'R7 G1 읽을 글이 없으면 시작하지 않음'
+$s.pending = @()
+Step-State $s @(D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 100)
+Assert-Frag (Unr $s) 0 'R7 G1 같은 화면을 다시 읽어도 세지 않음'
+$s = New-R7GapState
+Step-State $s @((D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 100), (D-OtherFolded '홍길동' '새 자료도 길게 올렸습니다 확인해 주세요' '9:21' 226))
+Assert-Frag (Unr $s) 1 'R7 G1 재개 화면의 앞에 알리지 않은 행은 센다'
+$s = New-R7GapState
+Step-State $s @((D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 100), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 226))
+Assert-Frag (Unr $s) 1 'R7 G1 같은 분의 같은 모양이 하나 더 있으면 한 건 더 셈'
+$s = New-R7GapState
+Step-State $s @(D-OtherFolded '김영희' '다른 분이 올린 긴 글입니다 확인해 주세요' '9:21' 100)
+Assert-Frag (Unr $s) 1 'R7 G1 식별값이 다른 행은 같은 행으로 보지 않음'
+# G2: 재개 화면에 읽을 글이 있으면 기준만 잡고 새 글을 만들지 않는다.
+$s = New-R7GapState
+Step-State $s @((D-TalkH '내일 준비물 안내입니다' '9:20' 100 45 '김영희'), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 145))
+Assert-Frag (Unr $s) 0 'R7 G2 재개 화면에 읽을 글이 보이면 읽지 못한 글을 다시 세지 않음'
+Assert-Frag $s.started $true 'R7 G2 읽을 글이 보이면 기준으로 시작'
+# 비교 규칙: 읽을 글이 하나도 없는 읽기만 기준 글 비교를 건너뛴다. 읽을 글이 있는 화면의 빈 기준 행은 맞추지 않는다(R6 C1).
+function Set-Headless { param($Obs, [bool]$Value) $Obs | Add-Member -NotePropertyName headless -NotePropertyValue $Value -Force; $Obs }
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @(Set-Headless (New-Obs 'x' '') $true)).Count 1 '읽을 글이 없는 읽기는 앞 꼬리 기록과 식별값으로 맞춤'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @(Set-Headless (New-Obs 'x' '') $false)).Count 0 '읽을 글이 있는 화면의 빈 기준 행은 맞추지 않음'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(Set-Headless (New-Obs 'x' '') $true)).Count 0 '읽을 글이 없는 읽기도 꼬리가 아닌 옛 행은 맞추지 않음'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @((Set-Headless (New-Obs 'x' '' $true $false 0) $true), (Set-Headless (New-Obs 'x' '' $true $false 1) $true))).Count 1 '읽을 글이 없는 읽기에서 같은 식별값이 하나 더 오면 한 건은 새 행'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @(Set-Headless (New-Obs 'y' '') $true)).Count 0 '읽을 글이 없는 읽기는 모양만 같은 다른 식별값을 같은 행으로 보지 않음'
+# 바뀐 자리 맞추기로 알려 준 직전 마지막 기준 글의 행과 기준 글.
+$places = @([pscustomobject]@{ id = 'a'; kind = 'message' }, [pscustomobject]@{ id = 'b'; kind = 'message' }, [pscustomobject]@{ id = 'd'; kind = 'deleted' }, [pscustomobject]@{ id = 'u'; kind = 'unreadable' })
+$aligned = Get-KakaoUiaAlignedAnchor $places ([pscustomobject]@{ end = 5 })
+Assert-Frag "$($aligned.row)/$($aligned.anchor)" '4/b' '직전 마지막 기준 글의 자리는 삭제 표시 앞에 있고 그 글의 식별값을 돌려줌'
+Assert-Frag ($null -eq (Get-KakaoUiaAlignedAnchor @([pscustomobject]@{ id = 'u'; kind = 'unreadable' }) ([pscustomobject]@{ end = 0 }))) $true '기준 글이 없던 앞 기록은 맞추지 않음'
+
 # 실제 intake 경로도 시험 모드와 발신 예외를 둔 임시 사본으로 확인한다.
 $ErrorActionPreference = 'Stop'
 $results = @()
@@ -1089,7 +1238,7 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
         F-Body ($Prefix + '...') ($Top + 22) -Left 1060 -Width 243 -Height 66
         New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() ($Top + 70) 1070 50 15
         F-Time $Clock ($Top + 75) }
-    foreach ($case in @('E1','E2','E1c','B1','C1','C2')) {
+    foreach ($case in @('E1','E2','E1c','B1','C1','C2','R7E1','R7E2','R7G1')) {
         $work = Join-Path $tempRoot $case
         $org = Join-Path $work '기관설정/카톡'
         $null = [IO.Directory]::CreateDirectory($org)
@@ -1125,6 +1274,19 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-Message '홍길동, 회의 자료를 다시 정리했습니다 바뀐 곳, 수정됨, 오전 9:02' @((F-Body '회의 자료를 다시 정리했습니다 바뀐 곳...' 145 -Left 1060 -Width 243 -Height 66 -Edited), (New-Node 3 '전체보기' -Invoke)) 145 126))
+        } elseif ($case -cin @('R7E1', 'R7E2')) {
+            # R7 지적 1: 내 마지막 글을 고치거나 지우면, 그 아래에서 이미 알린 읽지 못한 글을 다시 세지 않는다.
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:00' 100 45), (D-TalkH '모임은 열 시에 시작합니다' '9:01' 145 45))
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:00' 100 45), (D-TalkH '모임은 열 시에 시작합니다' '9:01' 145 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 190))
+            $changed = (D-Talk '모임은 열한 시에 시작합니다' '9:01' 145 -Edited)
+            if ($case -ceq 'R7E2') { $changed = (D-Deleted 145) }
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:00' 100 45), $changed, (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 190))
+        } elseif ($case -ceq 'R7G1') {
+            # R7 지적 2: 놓침 읽기에서 알린 읽지 못한 글을, 사람이 확인하고 재개한 화면(읽을 글 없음)에서 다시 세지 않는다.
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:00' 100 45))
+            $screens += ,@((D-TalkH '내일 준비물 안내입니다' '9:20' 100 45 '김영희'), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 145))
+            $screens += ,@('RESUME', (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 100))
+            $screens += ,@((D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:21' 100))
         } else {
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
@@ -1134,6 +1296,12 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
         }
         $runs = @()
         foreach ($screen in $screens) {
+            if ($screen[0] -ceq 'RESUME') {
+                $global:ReviewScreen = New-Target @($screen[1..($screen.Count - 1)])
+                $resumed = ConvertFrom-KakaoJson (& (Join-Path $scriptCopy 'resume-uia-gap.ps1') -WorkDir $work -Room $room -GapReviewed -ReviewNote '합성 확인')
+                $runs += [pscustomobject]@{ resume = $true; notice = $resumed.notice }
+                continue
+            }
             $global:ReviewScreen = New-Target $screen
             $out = ConvertFrom-KakaoJson (& (Join-Path $scriptCopy 'intake.ps1') -WorkDir $work)
             $receipt = Read-KakaoJson (Join-Path $paths.State 'current-intake.json')
@@ -1161,6 +1329,14 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
         } elseif ($case -ceq 'C2') {
             Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1,0' 'R6 C2 통합 고쳐진 글은 건수를 늘리지 않음'
             Assert-Frag $runs[2].reason.Contains('앞서 알린 읽지 못한 글과 같은 글이거나 고쳐진 글일 수 있습니다. 카톡에서 한 번 더 확인해 주세요') $true 'R6 C2 통합 고쳐진 글일 수 있다는 안내'
+        } elseif ($case -cin @('R7E1', 'R7E2')) {
+            Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1,0' "R7 $case 통합 기준 글이 바뀌어도 읽지 못한 글을 다시 세지 않음"
+            Assert-Frag $runs[2].unreadable_notice $null "R7 $case 통합 셋째 회차에 읽지 못한 글 안내 없음"
+            Assert-Frag $runs[2].gap $false "R7 $case 통합 연속성 유지"
+        } elseif ($case -ceq 'R7G1') {
+            Assert-Frag ([string]$runs[1].unreadable_count) '1' 'R7 G1 통합 놓침 읽기에서 읽지 못한 글을 알림'
+            Assert-Frag $runs[2].notice.Contains('읽지 못한 글') $false 'R7 G1 통합 재개 안내에 이미 알린 읽지 못한 글을 다시 붙이지 않음'
+            Assert-Frag ([string]$runs[3].unreadable_count) '0' 'R7 G1 통합 재개 뒤 다음 정리에서도 다시 세지 않음'
         } else {
             Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1,0,0' 'B1 통합 회차별 읽기 불가 수'
             Assert-Frag @($messages | Where-Object { $_.message_type -ceq 'unreadable' }).Count 1 'B1 결과 파일에 같은 읽기 불가 글 한 줄만'

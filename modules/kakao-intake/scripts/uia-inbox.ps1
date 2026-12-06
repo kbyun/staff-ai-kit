@@ -261,8 +261,11 @@ function Get-KakaoUiaObservationFamily {
     return $reason
 }
 
+# AlignRow가 0 이상이면 그 행이 직전 마지막 기준 글의 자리로 맞춰진 행이다(바뀐 자리 맞추기).
+# 그 행 바로 뒤부터 다음 읽을 수 있는 글까지의 행은 AlignAnchor(직전 마지막 기준 글) 뒤의 같은 순서로 기록한다.
+# 기준 글이 수정으로 바뀌었거나 삭제 표시로 바뀌어도 같은 물리적 자리이기 때문이다. 저장하는 기록에는 쓰지 않고 맞추는 데만 쓴다.
 function Get-KakaoUiaObservations {
-    param([object[]]$Rows, [string]$BaseAnchor = '')
+    param([object[]]$Rows, [string]$BaseAnchor = '', [int]$AlignRow = -1, [string]$AlignAnchor = '')
     $lastAnchor = -1
     for ($i = 0; $i -lt $Rows.Count; $i++) { if ($Rows[$i].screen_kind -cnotin @('unread', 'unreadable', 'deleted')) { $lastAnchor = $i } }
     $anchor = ''; $ordinal = 0; $unique = $true
@@ -281,17 +284,33 @@ function Get-KakaoUiaObservations {
                 minute = $minute; sender = $sender; family = Get-KakaoUiaObservationFamily $row
                 unreadable = $row.screen_kind -ceq 'unreadable'
                 tail = $i -gt $lastAnchor; last_attachment = $i -eq $lastAnchor -and $row.message_type -ceq 'attachment'
+                headless = $lastAnchor -lt 0
             }
         }
         if ($row.screen_kind -cnotin @('unread', 'unreadable', 'deleted')) {
             $anchor = $row.raw_id; $ordinal = 0
             $unique = @($Rows | Where-Object { [string]::Equals($_.raw_id, $anchor, [StringComparison]::Ordinal) }).Count -eq 1
         }
+        if ($i -eq $AlignRow -and $AlignAnchor) { $anchor = $AlignAnchor; $ordinal = 0; $unique = $true }
     }
 }
 
+# 바뀐 자리 맞추기(Find-KakaoUiaChange)가 직전 마지막 자리까지를 현재 행에 맞췄을 때,
+# 직전 마지막 기준 글이 놓였던 행과 그 기준 글을 돌려준다. 맞춘 자리는 행마다 하나씩 일대일이다.
+function Get-KakaoUiaAlignedAnchor {
+    param([object[]]$Places, $Change)
+    $placeEnd = $Places.Count - 1
+    while ($placeEnd -ge 0 -and $Places[$placeEnd].kind -cin @('unread', 'unreadable')) { $placeEnd-- }
+    $last = $placeEnd
+    while ($last -ge 0 -and $Places[$last].kind -cin @('unread', 'unreadable', 'deleted')) { $last-- }
+    if ($last -lt 0) { return }
+    $row = $Change.end - ($placeEnd - $last)
+    if ($row -lt 0) { return }
+    [pscustomobject]@{ row = $row; anchor = [string]$Places[$last].id }
+}
+
 # Scope 'tail'(연결이 확인된 읽기와 기준을 기다리는 읽기)은 직전 마지막 기준 글 뒤의 기록이고 기준 글이 같은 행만 같은 행으로 본다.
-# 기준 글의 빈 값은 빈 값하고만 같다.
+# 기준 글의 빈 값은 빈 값하고만 같다. 다만 이번 읽기에 읽을 수 있는 글이 하나도 없으면(재개 직후 등) 행이 모두 앞 기준 글 뒤에 있으므로 기준 글을 비교하지 않고 식별값으로만 맞춘다.
 # Scope 'place'(연결을 확인하지 못한 놓침 읽기)는 거기에 더해 두 가지만 같은 행으로 본다.
 #  - 실제 기준 글 뒤에서 이미 본 같은 자리(같은 기준 글, 같은 순서, 둘 다 유일한 기준)의 행
 #  - 이전 기준 글이 화면 위로 사라져 지금은 읽을 수 있는 글보다 위(맨 위)에 남은 행
@@ -309,7 +328,7 @@ function Find-KakaoUiaRepeatedUnreadable {
                 $oldAnchor = [string](Get-KakaoField $Before[$j] 'anchor'); $nowAnchor = [string]$now.anchor
                 $oldTail = (Get-KakaoField $Before[$j] 'tail' $false) -eq $true
                 $sameAnchor = $oldAnchor -ceq $nowAnchor
-                $ok = $oldTail -and $sameAnchor
+                $ok = $oldTail -and ($sameAnchor -or (Get-KakaoField $now 'headless' $false) -eq $true)
                 if (-not $ok -and $Scope -ceq 'place') {
                     $samePlace = $oldAnchor -and $sameAnchor -and (Get-KakaoField $Before[$j] 'unique' $false) -eq $true -and
                         $now.unique -eq $true -and (Get-KakaoField $Before[$j] 'ordinal') -eq $now.ordinal
@@ -331,6 +350,7 @@ function Find-KakaoUiaRepeatedUnreadable {
             $old = $Before[$j]
             # 직전 마지막 기준보다 위의 옛 행으로 처음 보는 새 행을 숨기지 않는다.
             if ((Get-KakaoField $old 'tail' $false) -ne $true -and (Get-KakaoField $old 'last_attachment' $false) -ne $true) { continue }
+            if ((Get-KakaoField $now 'headless' $false) -eq $true) { continue }
             if (-not $old.unique -or -not $now.unique -or $old.anchor -cne $now.anchor -or $old.ordinal -ne $now.ordinal -or
                 $old.family -cne $now.family) { continue }
             if ($old.minute -and $now.minute -and $old.minute -cne $now.minute) { continue }
@@ -526,6 +546,15 @@ function Update-KakaoUiaRoom {
         return
     }
 
+    # 바뀐 자리로 이어진 읽기: 직전 마지막 기준 글이 수정·삭제로 바뀌었어도 그 자리 바로 뒤의 행은 같은 물리적 자리다.
+    # 이미 알린 읽지 못한 행을 다시 세지 않도록, 그 자리 뒤의 행을 직전 기준 글 뒤의 같은 순서로 맞춘다. 앞에 알리지 않은 행은 그대로 센다.
+    if ($null -ne $change) {
+        $aligned = Get-KakaoUiaAlignedAnchor $previousPlaces $change
+        if ($null -ne $aligned) {
+            $alignedObservations = @(Get-KakaoUiaObservations $Rows $baseAnchor $aligned.row $aligned.anchor)
+            $repeatedUnreadable = Find-KakaoUiaRepeatedUnreadable $previousObservations $alignedObservations 'tail'
+        }
+    }
     # 이미 센 마지막 기준 글 뒤의 삭제 표시는 다시 세지 않는다.
     $deletedTail = 0
     for ($i = $previousPlaces.Count - 1; $i -ge 0 -and $previousPlaces[$i].kind -ceq 'deleted'; $i--) { $deletedTail++ }
