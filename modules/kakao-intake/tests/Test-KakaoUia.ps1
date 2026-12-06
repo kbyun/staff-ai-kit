@@ -92,8 +92,13 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixture.jsonl') -Destination $O
     function Write-View {
         param([object[]]$View)
         # 실제 화면처럼 글마다 위쪽 좌표를 준다.
-        for ($n = 0; $n -lt $View.Count; $n++) { $View[$n] | Add-Member -NotePropertyName top -NotePropertyValue ($n * 40) -Force }
-        $output = @(ConvertFrom-KakaoUiaItems -Room $room -Items $View |
+        $placed = @(for ($n = 0; $n -lt $View.Count; $n++) {
+            $copy = $View[$n].PSObject.Copy()
+            $copy | Add-Member -NotePropertyName top -NotePropertyValue ($n * 40) -Force
+            $copy | Add-Member -NotePropertyName bottom -NotePropertyValue (($n + 1) * 40) -Force
+            $copy
+        })
+        $output = @(ConvertFrom-KakaoUiaItems -Room $room -Items $placed |
             ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
         [IO.File]::WriteAllLines((Join-Path $adapter 'fixture.jsonl'), [string[]]$output)
     }

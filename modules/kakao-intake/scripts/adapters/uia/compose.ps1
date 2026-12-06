@@ -9,6 +9,39 @@ function Get-KakaoUiaInput {
     }
 }
 
+# 직원이 답장이나 수정을 하던 중이면 보내지 않는다. 26.10 실측: 답장 중에는 입력칸 위에 「나에게 답장」 띠와 원문 칸,
+# 「… 답장 취소」 버튼이 생기고 입력칸 안내가 「답장 메시지 입력」으로 바뀐다. 수정 중에는 「메시지 수정」 띠와
+# 「메시지 수정 취소」 버튼이 생긴다. 대화 아래쪽(ChatViewFooter) 안에서 입력칸과 그 안내 「메시지 입력」 말고
+# 다른 글자나 읽기 전용 칸이 보여도 확인하지 못한 띠로 보고 멈춘다. 결과는 띠의 종류(reply, edit, unknown)다.
+function Get-KakaoUiaComposeMode {
+    param($Target)
+    $mode = $null
+    # Get-KakaoField는 배열을 통째로 돌려주므로 변수에 담은 뒤 하나씩 본다.
+    $elements = Get-KakaoField $Target 'elements' @()
+    foreach ($element in @($elements)) {
+        $current = Get-KakaoField $element 'Current'
+        $name = [string](Get-KakaoField $current 'Name' '')
+        $class = [string](Get-KakaoField $current 'ClassName' '')
+        if ($name.EndsWith('답장 취소', [StringComparison]::Ordinal)) { return 'reply' }
+        if ([string]::Equals($name, '메시지 수정 취소', [StringComparison]::Ordinal)) { return 'edit' }
+        if (-not $class.StartsWith('ChatViewFooter', [StringComparison]::Ordinal)) { continue }
+        foreach ($part in @($element.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition))) {
+            $detail = $part.Current
+            $text = [string]$detail.Name
+            if ($detail.ControlType -eq [Windows.Automation.ControlType]::Text) {
+                if (-not $text -or [string]::Equals($text, '메시지 입력', [StringComparison]::Ordinal)) { continue }
+                if ($text.EndsWith('에게 답장', [StringComparison]::Ordinal) -or [string]::Equals($text, '답장 메시지 입력', [StringComparison]::Ordinal)) { return 'reply' }
+                if ([string]::Equals($text, '메시지 수정', [StringComparison]::Ordinal)) { return 'edit' }
+                $mode = 'unknown'
+            } elseif ($detail.ControlType -eq [Windows.Automation.ControlType]::Edit) {
+                $value = Get-KakaoUiaValuePattern $part
+                if ($null -eq $value -or $value.Current.IsReadOnly) { $mode = 'unknown' }
+            }
+        }
+    }
+    return $mode
+}
+
 function Test-KakaoUiaOwnText {
     param($Row, [string]$Text, [switch]$AllowPrefix, [int]$MinPrefix = 1)
     if ($Row.message_type -cne 'self') { return $false }

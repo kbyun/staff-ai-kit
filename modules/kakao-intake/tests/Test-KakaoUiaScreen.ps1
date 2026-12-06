@@ -45,7 +45,10 @@ function New-Body { param([string]$Value, [switch]$Edited)
 }
 function New-Message {
     param([string]$Name, [object[]]$Children, $Top)
-    New-Node 3 $Name 'CommonChatItemDelegate' '' $Children $Top
+    # 묶음 간격 5가 되도록 실측한 분 첫 글 높이 45를 쓴다(합성 위치 간격은 50).
+    $node = New-Node 3 $Name 'CommonChatItemDelegate' '' $Children $Top
+    $node.Current.BoundingRectangle.Height = 45.0
+    return $node
 }
 # 시각은 「7:34」처럼 오전으로 적는다. Sender가 비면 내 글이다.
 function New-Talk {
@@ -167,7 +170,8 @@ $state = Get-Followed @($a) @($a, $b)
 Assert-Screen (Get-KakaoField $state.pending[0] 'order_unverified' $false) $false '좌표를 확인한 읽기의 새 글'
 $noRect = New-Talk '다음 일정은 안내문에 있습니다' '7:31' $null '홍길동'
 $state = Get-Followed @($a) @($a, $noRect)
-Assert-Screen $state.pending[0].order_unverified $true '좌표를 못 읽은 새 글은 순서 미확인'
+Assert-Screen $state.gap $true '좌표를 못 읽은 새 글까지 연결할 수 없어 놓침'
+Assert-Screen $state.pending.Count 0 '좌표가 없는 새 글을 발신 후보로 수집하지 않음'
 $c = New-Talk '좌표가 돌아온 뒤의 새 안내입니다' '7:32' 200 '홍길동'
 Step-State $state @($a, $b, $c)
 Assert-Screen $state.pending[-1].order_unverified $true '순서 기준이 바뀐 첫 읽기도 미확인'
@@ -244,7 +248,7 @@ $state.PSObject.Properties.Remove('places')
 Step-State $state @($date, $base, $new)
 Assert-Screen $state.gap $true '이전 버전 상태에는 자리 기록이 없어 놓침'
 $later = New-Talk '뒤에 있는 긴 안내를 확인해 주세요' '7:38' 200 '홍길동'
-$state = Get-Followed @($date, $base, $old, $later) @($date, $base, $new, $later, $after)
+$state = Get-Followed @($date, $base, $old, $later) @($date, $base, $new, $later, (New-Talk '추가 안내도 곧 드리겠습니다' '7:40' 250 '홍길동'))
 Assert-Screen $state.gap $false '기준 위의 오래된 수정은 기존 규칙'
 Assert-Screen $state.pending.Count 1 '오래된 수정본은 다시 넣지 않음'
 Assert-Screen $state.pending[0].text '추가 안내도 곧 드리겠습니다' '오래된 수정 뒤의 새 글'
@@ -270,9 +274,9 @@ Assert-Screen $state.pending.Count 1 '같은 삭제를 다시 세지 않음'
 Step-State $state @($date, $base, $gone, $after)
 Assert-Screen $state.gap $false '삭제 뒤 이어 읽기'
 Assert-Screen $state.pending.Count 2 '삭제 표시 뒤 새 글'
-Step-State $state @($date, $base, $gone, $after, (New-Deleted 300))
+Step-State $state @($date, $base, $gone, $after, (New-Deleted 250))
 Assert-Screen @($state.pending | Where-Object { $_.screen_kind -ceq 'deleted' }).Count 2 '읽기 사이에 보내고 지운 글'
-Step-State $state @($date, $base, $gone, $after, (New-Deleted 300))
+Step-State $state @($date, $base, $gone, $after, (New-Deleted 250))
 Assert-Screen @($state.pending | Where-Object { $_.screen_kind -ceq 'deleted' }).Count 2 '뒤쪽 삭제 표시 중복 없음'
 $state = Get-Followed @($date, $base, $old, $later) @($date, $base, $gone, $later)
 Assert-Screen $state.gap $false '기준 위의 삭제'
@@ -400,7 +404,9 @@ foreach ($case in @(
     Assert-Screen @(Read-View @($case))[0].screen_kind 'unreadable' '다른 사람이나 확인할 수 없는 접힌 글'
 }
 $long1 = New-Folded $prefix "$prefix, 오전 7:35" 100
-$state = Get-Followed @($long1) @($long1, (New-Talk '긴 글 뒤의 새 안내입니다' '7:40' 700 '홍길동'))
+# 접힌 긴 말풍선의 합성 높이도 화면처럼 크게 잡는다.
+$long1.Current.BoundingRectangle.Height = 480.0
+$state = Get-Followed @($long1) @($long1, (New-Talk '긴 글 뒤의 새 안내입니다' '7:40' 580 '홍길동'))
 Assert-Screen $state.gap $false '긴 글 하나가 기준이어도 이어 읽음'
 Assert-Screen $state.pending.Count 1 '긴 글 뒤의 새 글'
 $long2 = New-Folded $prefix "$prefix, 오전 7:35" 400
@@ -418,7 +424,11 @@ $f2 = @(New-Scattered '두 번째 지난 안내를 확인해 주세요' '7:11' -
 # 트리에서는 묶인 글이 흩어진 조각보다 먼저 나올 수 있다.
 $view = @($s3) + $f2 + $f1 + @($n1)
 $rows = @(Read-View $view)
-Assert-Screen (($rows | ForEach-Object { $_.screen_kind }) -join ',') 'unreadable,unreadable,message,message' '흩어진 조각도 좌표 순서'
+# 0.7.2 3차: 프로필과 이름이 위에 있는 조각은 묶인 글과 같은 모양으로 다시 묶는다.
+Assert-Screen (($rows | ForEach-Object { $_.screen_kind }) -join ',') 'message,message,message,message' '흩어진 조각도 좌표 순서로 묶음'
+Assert-Screen $rows[0].text '첫 번째 지난 안내를 확인해 주세요' '조각의 본문'
+Assert-Screen $rows[0].sender '홍길동' '조각의 보낸 사람은 이름 조각'
+Assert-Screen $rows[0].raw_id @(Read-View @($s1))[0].raw_id '조각과 묶인 글의 지문이 같음'
 $state = Get-Followed @($s1, $s2, $s3) $view
 Assert-Screen $state.gap $false '앞 기준이 흩어져도 최신 기준이 있으면 놓침 아님'
 Assert-Screen $state.pending.Count 1 '기준선 앞의 조각은 세지 않음'
@@ -427,7 +437,14 @@ $state = Get-Followed @($s1, $s2, $ack) (@($f1) + @($s2, $ack, (New-Talk '짧은
 Assert-Screen $state.gap $false '마지막이 짧아도 바로 앞 기준이 남으면 연결'
 $f3 = @(New-Scattered '가장 최근 기준 안내입니다' '7:12' -100)
 $state = Get-Followed @($s1, $s2, $s3) ($f1 + $f2 + $f3 + @($n1))
-Assert-Screen $state.gap $true '모든 기준이 흩어지면 놓침'
+# 4차: 마지막 조각과 첫 묶음 사이가 실측 간격보다 크면 중간 누락을 부정할 수 없다.
+Assert-Screen $state.gap $true '마지막 조각과 첫 묶음 사이가 떨어져 있으면 놓침'
+Assert-Screen $state.pending.Count 0 '떨어진 조각 뒤 글을 정상 새 글로 확정하지 않음'
+# 반대: 조각의 좌표를 읽지 못하면 묶지 않는다. 기준을 잃으므로 놓침이다.
+$f4 = @(New-Scattered '가장 최근 기준 안내입니다' '7:12' -100)
+foreach ($node in $f4) { $node.Current.BoundingRectangle.IsEmpty = $true }
+$state = Get-Followed @($s1, $s2, $s3) ($f1 + $f2 + $f4 + @($n1))
+Assert-Screen $state.gap $true '좌표 없는 조각은 묶지 않아 놓침'
 
 # 실제 읽기 스크립트, 수집기, 정리와 발신 후보를 합성 화면에 연결한다.
 $global:SyntheticScreen = $null
@@ -491,6 +508,14 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
     Set-Screen @($line, $base, $anchor, $removed, $mine, $file, $latestQuestion)
     $fourth = Invoke-ScreenIntake
     Assert-Screen (Read-KakaoJson $receiptPath).new_hashes.Count 1 '새 질문 후보'
+    # 4차: 본문이 같고 수정 표시만 생겨도 실제 수집기가 이전 회차 후보를 무효로 한다.
+    $markedQuestion = New-Talk '준비물이 무엇인가요' '12:05' 350 '홍길동' -Edited
+    Set-Screen @($line, $base, $anchor, $removed, $mine, $file, $markedQuestion)
+    $null = & (Join-Path $scripts 'collector-run.ps1') -WorkDir $root
+    Assert-Screen (Read-KakaoJson $receiptPath).new_hashes.Count 0 '본문 같은 새 수정 표시가 옛 발신 후보를 무효화'
+    $markInbox = Read-KakaoJson (Join-Path $paths.State 'uia-inbox.json')
+    Assert-Screen $markInbox.rooms[0].places[-1].edited $true '수정 표시가 이어 읽기 상태에 저장됨'
+
     $changed = New-Talk '교육 장소가 어디예요' '12:05' 350 '홍길동' -Edited
     # 파일 표시는 기준으로 약하므로 위의 긴 글이 기준이 된다.
     Set-Screen @($line, $base, $anchor, $removed, $mine, $file, $changed)
@@ -512,7 +537,7 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
     $tree = Invoke-ScreenIntake
     Assert-Screen $tree.rooms[0].screen_order 'tree' '트리 순서 결과'
     Assert-Screen $tree.rooms[0].order_notice.Contains('화면 위치를 확인하지 못한') $true '좌표 이상 안내'
-    Assert-Screen $tree.new_count 1 '좌표가 없어도 수집 유지'
+    Assert-Screen $tree.new_count 0 '좌표 없는 새 글은 후보로 수집하지 않음'
     Assert-Screen (Read-KakaoJson $receiptPath).new_hashes.Count 0 '순서를 확인하지 못한 글은 후보가 아님'
 } finally {
     Remove-Variable -Name SyntheticScreen -Scope Global -ErrorAction SilentlyContinue

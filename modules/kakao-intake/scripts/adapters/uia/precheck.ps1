@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'compose.ps1')
 $result = [ordered]@{
     success = $false; room = $null; members = $null
-    input_empty = $null; same_text_visible = $null; send_ready = $null; send_enabled = $null; evidence = 'uia_room_unverified'
+    input_empty = $null; same_text_visible = $null; send_ready = $null; send_enabled = $null; compose_mode = $null; evidence = 'uia_room_unverified'
 }
 try {
     $target = Get-KakaoUiaRoom $Room
@@ -26,6 +26,8 @@ try {
         # 빈 입력칸에서는 버튼이 비활성이다. 점검은 유일한 버튼의 존재만 본다.
         $button = Get-KakaoUiaSendButton $target
         $result.send_ready = $null -ne $button
+        # 입력칸 위 답장·수정 띠(reply, edit, unknown). 없으면 null이다.
+        $result.compose_mode = Get-KakaoUiaComposeMode $target
         if ($null -ne $button) { $result.send_enabled = $button.Current.IsEnabled }
     }
     $result.evidence = 'uia_exact_title_and_members'
