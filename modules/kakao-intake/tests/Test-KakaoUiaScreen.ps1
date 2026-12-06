@@ -418,7 +418,11 @@ $f2 = @(New-Scattered '두 번째 지난 안내를 확인해 주세요' '7:11' -
 # 트리에서는 묶인 글이 흩어진 조각보다 먼저 나올 수 있다.
 $view = @($s3) + $f2 + $f1 + @($n1)
 $rows = @(Read-View $view)
-Assert-Screen (($rows | ForEach-Object { $_.screen_kind }) -join ',') 'unreadable,unreadable,message,message' '흩어진 조각도 좌표 순서'
+# 0.7.2 3차: 프로필과 이름이 위에 있는 조각은 묶인 글과 같은 모양으로 다시 묶는다.
+Assert-Screen (($rows | ForEach-Object { $_.screen_kind }) -join ',') 'message,message,message,message' '흩어진 조각도 좌표 순서로 묶음'
+Assert-Screen $rows[0].text '첫 번째 지난 안내를 확인해 주세요' '조각의 본문'
+Assert-Screen $rows[0].sender '홍길동' '조각의 보낸 사람은 이름 조각'
+Assert-Screen $rows[0].raw_id @(Read-View @($s1))[0].raw_id '조각과 묶인 글의 지문이 같음'
 $state = Get-Followed @($s1, $s2, $s3) $view
 Assert-Screen $state.gap $false '앞 기준이 흩어져도 최신 기준이 있으면 놓침 아님'
 Assert-Screen $state.pending.Count 1 '기준선 앞의 조각은 세지 않음'
@@ -427,7 +431,13 @@ $state = Get-Followed @($s1, $s2, $ack) (@($f1) + @($s2, $ack, (New-Talk '짧은
 Assert-Screen $state.gap $false '마지막이 짧아도 바로 앞 기준이 남으면 연결'
 $f3 = @(New-Scattered '가장 최근 기준 안내입니다' '7:12' -100)
 $state = Get-Followed @($s1, $s2, $s3) ($f1 + $f2 + $f3 + @($n1))
-Assert-Screen $state.gap $true '모든 기준이 흩어지면 놓침'
+Assert-Screen $state.gap $false '모든 기준이 흩어져도 조각을 묶으면 이어짐'
+Assert-Screen $state.pending.Count 1 '흩어진 기준 뒤의 새 글만'
+# 반대: 조각의 좌표를 읽지 못하면 묶지 않는다. 기준을 잃으므로 놓침이다.
+$f4 = @(New-Scattered '가장 최근 기준 안내입니다' '7:12' -100)
+foreach ($node in $f4) { $node.Current.BoundingRectangle.IsEmpty = $true }
+$state = Get-Followed @($s1, $s2, $s3) ($f1 + $f2 + $f4 + @($n1))
+Assert-Screen $state.gap $true '좌표 없는 조각은 묶지 않아 놓침'
 
 # 실제 읽기 스크립트, 수집기, 정리와 발신 후보를 합성 화면에 연결한다.
 $global:SyntheticScreen = $null

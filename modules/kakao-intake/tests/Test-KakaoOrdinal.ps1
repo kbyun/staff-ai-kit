@@ -38,6 +38,8 @@ function Get-KakaoUiaRows {
         [pscustomobject]@{ message_type = 'self'; text = $script:fixture.Sent; raw_id = ('a' * 64); full_view = $false }
     }
 }
+# 답장·수정 띠 검사는 Test-KakaoUiaCompose에서 실제 함수로 확인한다. 여기서는 띠가 없는 입력칸이다.
+function Get-KakaoUiaComposeMode { param($Target) }
 function Get-KakaoUiaSendButton {
     param($Target)
     [pscustomobject]@{ Current = [pscustomobject]@{ IsEnabled = $true } }

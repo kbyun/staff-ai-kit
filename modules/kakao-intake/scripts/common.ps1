@@ -387,8 +387,8 @@ function ConvertTo-KakaoMessage {
         foreach ($field in @('screen_kind', 'unreadable_reason')) {
             $message | Add-Member -NotePropertyName $field -NotePropertyValue (Get-KakaoField $Row $field)
         }
-        # 잘림, 수정, 링크와 순서 표시는 해당할 때만 남긴다.
-        foreach ($field in @('truncated', 'edited', 'changed_later', 'link_card', 'order_unverified')) {
+        # 잘림, 수정, 링크, 답장과 순서 표시는 해당할 때만 남긴다. 답장의 원문은 남기지 않는다.
+        foreach ($field in @('truncated', 'edited', 'changed_later', 'link_card', 'reply', 'order_unverified')) {
             if ((Get-KakaoField $Row $field $false) -eq $true) { $message | Add-Member -NotePropertyName $field -NotePropertyValue $true }
         }
         $observedAt = Get-KakaoField $Row 'collected_at'
@@ -399,11 +399,12 @@ function ConvertTo-KakaoMessage {
     return $message
 }
 
-# 삭제 표시, 고쳐진 글과 화면 순서를 확인하지 못한 글은 사람이 확인할 초안까지만 쓴다.
+# 삭제 표시, 고쳐진 글, 답장 글과 화면 순서를 확인하지 못한 글은 사람이 확인할 초안까지만 쓴다.
+# 답장 글은 저장하지 않는 원문에 기대는 질문일 수 있다.
 function Test-KakaoDraftOnly {
     param($Message)
     if ((Get-KakaoField $Message 'screen_kind') -ceq 'deleted') { return $true }
-    foreach ($field in @('edited', 'changed_later', 'order_unverified')) {
+    foreach ($field in @('edited', 'changed_later', 'reply', 'order_unverified')) {
         if ((Get-KakaoField $Message $field $false) -eq $true) { return $true }
     }
     return $false

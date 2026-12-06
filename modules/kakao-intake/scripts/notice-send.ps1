@@ -164,6 +164,7 @@ function Get-KakaoNoticePrecheckBlock {
         if (-not $seen.input_empty) { return 'input_not_empty' }
         if ($seen.same_text_visible) { return 'same_text_visible' }
         if ((Get-KakaoField $seen 'send_ready') -isnot [bool] -or -not $seen.send_ready) { return 'send_button_not_ready' }
+        if ($null -ne (Get-KakaoField $seen 'compose_mode')) { return 'compose_mode_active' }
     } catch { return 'room_unverified' }
 }
 
@@ -287,7 +288,7 @@ function Send-KakaoNoticeItem {
             $proof = $receivedProof
             if ((Get-KakaoField $receipt 'success') -is [bool] -and -not $receipt.success -and
                 (Get-KakaoField $receipt 'not_sent') -is [bool] -and $receipt.not_sent -and
-                $proof -cin @('send_button_disabled', 'send_button_not_ready', 'input_value_mismatch',
+                $proof -cin @('send_button_disabled', 'send_button_not_ready', 'input_value_mismatch', 'compose_mode_active',
                     'input_not_empty', 'same_text_visible', 'members_changed', 'send_preinvoke_failed', 'draft_basis_changed',
                     'configuration_changed', 'list_superseded', 'privacy_unavailable', 'privacy_changed', 'privacy_review_required',
                     'org_notice_off', 'outside_hours', 'room_notice_off', 'room_unregistered', 'manual_resend_required', 'manual_target_unverified', 'manual_record_changed', 'manual_invalid')) {

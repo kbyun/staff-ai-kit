@@ -133,6 +133,15 @@ function New-KakaoUiaPending {
     return $copy
 }
 
+# anchor_time은 마지막 기준 글의 시각으로 연결 확인에 쓴다. latest는 지금까지 본 가장 늦은 시각이며 줄지 않는다.
+# 마지막 글이 지워져 앞 글이 기준이 되어도 latest를 되돌리지 않는다.
+function Set-KakaoUiaLatest {
+    param($State, [DateTimeOffset]$AnchorTime)
+    $State | Add-Member -NotePropertyName anchor_time -NotePropertyValue $AnchorTime.ToString('o') -Force
+    $reported = ConvertTo-KakaoTime $State.latest
+    if ($AnchorTime -gt $reported) { $State.latest = $AnchorTime.ToString('o') }
+}
+
 function Update-KakaoUiaRoom {
     param($State, [object[]]$Rows)
     # 읽지 못한 글과 읽지 않음 표시는 앞뒤를 연결하는 증거로 쓰지 않는다.
@@ -168,7 +177,7 @@ function Update-KakaoUiaRoom {
     if (-not $State.started) {
         $State.started = $true
         $State.anchors = $fingerprints
-        $State.latest = $latest.ToString('o')
+        Set-KakaoUiaLatest $State $latest
         $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
         $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
         return
@@ -177,7 +186,8 @@ function Update-KakaoUiaRoom {
     $index = Find-KakaoUiaAnchor $State.anchors $anchors
     $change = $null
     if ($State.anchors.Count -gt 0 -and $index -lt 0) { $change = Find-KakaoUiaChange $previousPlaces $readable }
-    $oldLatest = ConvertTo-KakaoTime $State.latest
+    # 0.4.3 이전 상태에는 anchor_time이 없다. 그때까지 latest가 마지막 기준 글의 시각이었다.
+    $oldLatest = ConvertTo-KakaoTime (Get-KakaoField $State 'anchor_time' $State.latest)
     $missing = $State.anchors.Count -gt 0 -and $index -lt 0 -and $null -eq $change
     if ($index -ge 0 -and $anchors[$index].time_source -cin @('observed', 'uia_inferred_date') -and
         (ConvertTo-KakaoTime $anchors[$index].time) -ne $oldLatest) { $missing = $true }
@@ -190,8 +200,19 @@ function Update-KakaoUiaRoom {
             if (-not $seenUnreadable.ContainsKey($key)) { $seenUnreadable[$key] = 0 }
             $seenUnreadable[$key]++
         }
-        foreach ($row in $Rows) {
+        # 앞서 본 글보다 위에 있거나 앞서 본 마지막 기준 글보다 이른 시각의 읽지 못한 글은 이미 지나간 자리다.
+        # 화면 밖으로 밀린 옛 글이 조각이 되어도 새 「읽지 못한 글」로 다시 세지 않는다.
+        $known = @{}
+        foreach ($key in @($State.anchors) + @($previousPlaces | ForEach-Object { $_.id })) { if ($key) { $known[[string]$key] = $true } }
+        $knownEnd = -1
+        for ($i = 0; $i -lt $Rows.Count; $i++) {
+            if ($Rows[$i].screen_kind -cnotin @('unread', 'unreadable') -and $known.ContainsKey([string]$Rows[$i].raw_id)) { $knownEnd = $i }
+        }
+        for ($i = 0; $i -lt $Rows.Count; $i++) {
+            $row = $Rows[$i]
             if ($row.screen_kind -cne 'unreadable') { continue }
+            if ($i -lt $knownEnd) { continue }
+            if ($row.time_source -cin @('observed', 'uia_inferred_date') -and (ConvertTo-KakaoTime $row.time) -lt $oldLatest) { continue }
             if ($seenUnreadable.ContainsKey($row.raw_id) -and $seenUnreadable[$row.raw_id] -gt 0) {
                 $seenUnreadable[$row.raw_id]--
                 continue
@@ -206,7 +227,7 @@ function Update-KakaoUiaRoom {
         $State | Add-Member -NotePropertyName unreadable_tail -NotePropertyValue $tail -Force
         if ($latest -gt $oldLatest) {
             $State.anchors = $fingerprints
-            $State.latest = $latest.ToString('o')
+            Set-KakaoUiaLatest $State $latest
             $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
         }
         return
@@ -277,7 +298,7 @@ function Update-KakaoUiaRoom {
         $State.anchors = $fingerprints
         $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
         # 날짜 구분선이 없는 오래된 화면을 다시 읽을 때 날짜를 오늘로 바꾸지 않는다.
-        if ($advanced -or $null -ne $change) { $State.latest = $latest.ToString('o') }
+        if ($advanced -or $null -ne $change) { Set-KakaoUiaLatest $State $latest }
     }
 }
 

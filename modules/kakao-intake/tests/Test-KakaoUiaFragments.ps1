@@ -1,0 +1,446 @@
+﻿[CmdletBinding()]
+param()
+# 0.7.2 3차: 화면 밖 조각 묶기, 읽지 못한 글 다시 세지 않기, 답장, 공지 등록, 투표, 시각 없는 행, 답장·수정 중 발신 멈춤.
+# 실측한 화면 구조를 지어낸 이름과 문장으로 재현한다. Windows UIA와 실제 카카오톡에는 연결하지 않는다.
+$source = Join-Path (Split-Path $PSScriptRoot) 'scripts'
+Add-Type @'
+namespace Windows.Automation {
+    public static class ControlType { public static int Edit = 1; public static int Button = 2; public static int Text = 3; public static int Group = 4; public static int Pane = 5; public static int Hyperlink = 6; }
+    public static class TreeScope { public static int Descendants = 1; }
+    public static class Condition { public static object TrueCondition = new object(); }
+    public static class AutomationElement { public static int IsInvokePatternAvailableProperty = 1; }
+    public static class TreeWalker { public static object RawViewWalker; }
+}
+'@
+. (Join-Path $source 'common.ps1')
+. (Join-Path $source 'notice-common.ps1')
+. (Join-Path $source 'uia-inbox.ps1')
+. (Join-Path $source 'reply-policy.ps1')
+. (Join-Path $source 'adapters/uia/compose.ps1')
+function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
+$checks = 0
+function Assert-Frag {
+    param($Actual, $Expected, [string]$Label)
+    $script:checks++
+    if ($Actual -cne $Expected) { throw "$Label 검증 실패. 기대값 [$Expected], 결과 [$Actual]" }
+}
+
+# 대화 영역은 왼쪽 1000, 너비 380(오른쪽 끝 1380)이다. 내 말풍선은 오른쪽 끝 1360, 다른 사람은 1300 근처에서 끝난다.
+function New-Node {
+    param([int]$Type, [string]$Name = '', [string]$Class = 'BaseText_QMLTYPE_1', [string]$Value = '', [object[]]$Children = @(),
+        $Top = $null, [double]$Left = 1100, [double]$Width = 260, [double]$Height = 32, [bool]$ReadOnly = $true, [switch]$Invoke)
+    $rect = [pscustomobject]@{ IsEmpty = ($null -eq $Top); X = $Left; Y = [double]::PositiveInfinity; Width = $Width; Height = $Height }
+    if ($null -ne $Top) { $rect.Y = [double]$Top }
+    $node = [pscustomobject]@{
+        Current = [pscustomobject]@{ ControlType = $Type; Name = $Name; ClassName = $Class; BoundingRectangle = $rect; IsEnabled = $false }
+        Children = $Children; Next = $null; CanInvoke = [bool]$Invoke
+        Pattern = [pscustomobject]@{ Current = [pscustomobject]@{ Value = $Value; IsReadOnly = $ReadOnly } }
+    }
+    $node | Add-Member ScriptMethod FindAll { param($Scope, $Condition) foreach ($child in $this.Children) { $child; $child.FindAll($Scope, $Condition) } }
+    $node | Add-Member ScriptMethod GetCurrentPropertyValue { param($Property) return $this.CanInvoke }
+    return $node
+}
+$walker = [pscustomobject]@{}
+$walker | Add-Member ScriptMethod GetFirstChild { param($Element) if ($Element.Children.Count -gt 0) { return $Element.Children[0] } }
+$walker | Add-Member ScriptMethod GetNextSibling { param($Element) return $Element.Next }
+[Windows.Automation.TreeWalker]::RawViewWalker = $walker
+
+# 조각(묶음 없이 대화 영역 바로 아래에 있는 요소)
+function F-Body { param([string]$Value, [double]$Top, [switch]$Edited, [double]$Left = 1100, [double]$Width = 260, [double]$Height = 32)
+    $children = @()
+    if ($Edited) { $children = @(New-Node 3 '수정됨' 'BaseText_QMLTYPE_2' '' @() ($Top + $Height - 4) ($Left + $Width - 40) 30 13) }
+    New-Node 1 '' 'TalkObjectText_QMLTYPE_1' $Value $children $Top $Left $Width $Height
+}
+function F-Time { param([string]$Clock, [double]$Top, [string]$Period = '오전') New-Node 3 "$Period $Clock" 'BaseText_QMLTYPE_1' '' @() $Top 1050 46 15 }
+function F-Count { param([double]$Top) New-Node 2 '' 'AbstractButton_QMLTYPE_1' '' @(New-Node 3 '1' 'BaseText_QMLTYPE_1' '' @() $Top 1090 6 15) $Top 1080 39 22 }
+function F-One { param([double]$Top) New-Node 3 '1' 'BaseText_QMLTYPE_1' '' @() $Top 1090 6 15 }
+function F-Profile { param([double]$Top) New-Node 2 '프로필' 'TalkProfile_QMLTYPE_1' '' @() $Top 1014 40 40 }
+function F-Name { param([string]$Name, [double]$Top) New-Node 3 $Name 'BaseText_QMLTYPE_1' '' @() $Top 1060 71 16 }
+function F-Group { param([string]$Class, [object[]]$Children, [double]$Top, [double]$Height = 100, [double]$Left = 1130, [double]$Width = 230)
+    New-Node 4 '' $Class '' $Children $Top $Left $Width $Height }
+function F-File { param([double]$Top) F-Group 'ChatLogContentFile_QMLTYPE_1' @((New-Node 3 'practice_note.txt' 'EmojiText_QMLTYPE_1'), (New-Node 3 '유효기간: ~2027.01.01.'), (New-Node 3 '용량: 12bytes'), (New-Node 2 '저장' 'LinkButton_QMLTYPE_1')) $Top 103 }
+function F-Universal { param([string]$Title, [double]$Top, [switch]$NoPoll, [double]$Left = 1130)
+    $children = @((New-Node 1 '' 'TextArea_QMLTYPE_1' $Title), (New-Node 1 '' 'TextArea_QMLTYPE_1' '1'), (New-Node 1 '' 'TextArea_QMLTYPE_1' '찬성'))
+    if (-not $NoPoll) { $children += New-Node 3 '투표하러 가기' }
+    F-Group 'ChatLogContentUniversal_QMLTYPE_1' $children $Top 189 $Left
+}
+function F-Images { param([double]$Top) F-Group 'ChatLogContentImages_QMLTYPE_1' @() $Top 250 }
+function F-Scrap { param([double]$Top) F-Group 'UniversalScrapContainer' @((New-Node 1 '' 'TextArea_QMLTYPE_1' '예시 사이트'), (New-Node 1 '' 'TextArea_QMLTYPE_1' 'example.com')) $Top 210 }
+function F-Control { param([object[]]$Children, [double]$Top) New-Node 4 '' 'Control_QMLTYPE_1' '' $Children $Top 1000 366 40 }
+function F-Deleted { param([double]$Top) F-Control @(New-Node 3 '메시지가 삭제되었습니다.' 'SimpleText_QMLTYPE_1') $Top }
+function F-DateLine { param([double]$Top, [string]$Day = '2026년 12월 6일 일요일') F-Control @(New-Node 3 $Day) $Top }
+function F-Board { param([double]$Top) F-Control @(New-Node 3 "공지가 등록되었습니다.`n상세보기" 'TalkBoardNotice_QMLTYPE_1') $Top }
+# 내 글 조각 한 건: 본문, 「1」, 시각(없으면 같은 분 이어 보낸 글).
+function F-Mine { param([string]$Value, [double]$Top, [string]$Clock = '', [switch]$Edited)
+    F-Body $Value $Top -Edited:$Edited
+    F-One ($Top + 18)
+    if ($Clock) { F-Time $Clock ($Top + 20) }
+}
+# 다른 사람의 글 조각 한 건: 프로필과 이름이 위에, 본문은 왼쪽에 붙는다.
+function F-Other { param([string]$Sender, [string]$Value, [double]$Top, [string]$Clock = '', [switch]$NoHeader)
+    if (-not $NoHeader) { F-Profile $Top; F-Name $Sender $Top }
+    F-Body $Value ($Top + 22) -Left 1060 -Width 230 -Height 50
+    if ($Clock) { F-Time $Clock ($Top + 55) }
+}
+
+# 묶인 글(CommonChatItemDelegate)
+function D-Message { param([string]$Name, [object[]]$Children, [double]$Top, [double]$Height = 40) New-Node 3 $Name 'CommonChatItemDelegate' '' $Children $Top 1000 366 $Height }
+function D-Talk { param([string]$Body, [string]$Clock, [double]$Top, [string]$Sender = '', [switch]$Edited, [string[]]$Marks = @('읽지 않음 1'))
+    $parts = @()
+    if ($Sender) { $parts += $Sender }
+    $parts += $Body
+    if ($Edited) { $parts += '수정됨' }
+    $parts += $Marks
+    $parts += "오전 $Clock"
+    D-Message ($parts -join ', ') @((F-Body $Body $Top -Edited:$Edited), (New-Node 3 "오전 $Clock")) $Top
+}
+function D-File { param([string]$Clock, [double]$Top) D-Message "practice_note.txt, 유효기간: ~2027.01.01., 용량: 12bytes, 오전 $Clock" @(F-File $Top) $Top }
+function D-Poll { param([string]$Title, [string]$Clock, [double]$Top, [string]$Sender = '', [switch]$NoPoll, [string]$NameTitle = '')
+    if (-not $NameTitle) { $NameTitle = $Title }
+    $name = "$NameTitle, 오전 $Clock"
+    if ($Sender) { $name = "$Sender, $name" }
+    D-Message $name @(F-Universal $Title $Top -NoPoll:$NoPoll) $Top 200
+}
+function D-Deleted { param($Top) D-Message '삭제된 메시지' @(F-Deleted $Top) $Top }
+function D-Folded { param([string]$Prefix, [string]$Clock, [double]$Top)
+    D-Message "$Prefix, 읽지 않음 1, 오전 $Clock" @((F-Body ($Prefix + '...') $Top), (New-Node 3 '전체보기' -Invoke)) $Top 480
+}
+# 답장 글: 위쪽 띠(받는 사람 Text, 「에게 답장」 Text, 원문 TextArea)와 본문.
+function D-Reply { param([string]$Name, [string]$Body, [string]$To = '나', [string]$Original = '앞선 안내 글', [double]$Top, [switch]$JoinedHeader, [switch]$NoOriginal, [switch]$TwoHeaders)
+    $head = @()
+    if ($JoinedHeader) { $head += New-Node 3 ($To + '에게 답장') } else { $head += New-Node 3 $To; $head += New-Node 3 '에게 답장' }
+    if ($TwoHeaders) { $head += New-Node 3 '김철수'; $head += New-Node 3 '에게 답장' }
+    if (-not $NoOriginal) { $head += New-Node 1 '' 'TextArea_QMLTYPE_1' $Original }
+    $box = New-Node 4 '' 'Control_QMLTYPE_2' '' @((New-Node 4 '' 'Control_QMLTYPE_1' '' $head), (F-Body $Body $Top))
+    D-Message $Name @($box) $Top 100
+}
+function D-Board { param($Top, [switch]$NoBoard)
+    $children = @()
+    if (-not $NoBoard) { $children = @(F-Board $Top) }
+    D-Message '공지가 등록되었습니다.' $children $Top 56
+}
+
+$room = '○○센터 합성 시험방'
+$now = [DateTimeOffset]::new(2026, 12, 6, 10, 0, 0, [TimeSpan]::FromHours(9))
+function New-Target {
+    param([object[]]$Nodes, [object[]]$Outside = @())
+    $flat = @($Nodes | ForEach-Object { $_ })
+    for ($i = 0; $i -lt $flat.Count; $i++) {
+        for ($j = $i + 1; $j -lt $flat.Count; $j++) { if ([object]::ReferenceEquals($flat[$i], $flat[$j])) { throw '합성 화면에 같은 요소를 두 번 넣었습니다.' } }
+    }
+    foreach ($node in $flat) { $node.Next = $null }
+    for ($i = 0; $i -lt $flat.Count - 1; $i++) { $flat[$i].Next = $flat[$i + 1] }
+    $content = New-Node 4 '' 'ChatViewContent_QMLTYPE_1' '' $flat 180 1000 380 430
+    [pscustomobject]@{ room = $room; members = 2; elements = @($content) + @($Outside) }
+}
+function Read-View {
+    param([object[]]$Nodes, [switch]$NoFolded)
+    $items = @(Get-KakaoUiaItems (New-Target $Nodes))
+    ConvertFrom-KakaoUiaItems -Room $room -Items $items -Now $now -IncludeFoldedSelf:(-not $NoFolded)
+}
+function New-State {
+    [pscustomobject]@{ started = $false; anchors = @(); pending = @(); latest = [DateTimeOffset]::MinValue.ToString('o'); floor = [DateTimeOffset]::MinValue.ToString('o'); gap = $false }
+}
+function Step-State { param($State, [object[]]$Nodes) Update-KakaoUiaRoom $State @(Read-View $Nodes) }
+function Get-Kinds { param([object[]]$Rows) ($Rows | ForEach-Object { $_.screen_kind }) -join ',' }
+
+# 1. 조각 묶기(D14): 긴 글 하나가 화면을 채우면 그 위의 글은 모두 조각이 된다(s04 모양).
+$p1a = '[합성] 첫 기준 안내 하나입니다'
+$p1b = '[합성] 첫 기준 안내 둘입니다'
+$p2 = '[합성] 고친 안내입니다 고침'
+$long = '[합성] 내 긴 안내입니다. 가상의 연수 장소와 시간을 확인해 주세'
+$before = @(
+    (D-File '8:02' 100), (D-Poll '합성 투표 제목' '8:08' 150), (D-Talk $p1a '9:01' 200), (D-Talk $p1b '9:01' 240),
+    (D-Talk $p2 '9:02' 280 -Edited), (D-Deleted 320)
+)
+$after = @(F-File -374) + @(F-Time '8:02' -286) + @(F-Universal '합성 투표 제목' -259) + @(F-Time '8:08' -85) +
+    @(F-Mine $p1a -58) + @(F-Mine $p1b -19 '9:01') + @(F-Mine $p2 26 '9:02' -Edited) + @(F-Deleted 81) + @(D-Folded $long '9:08' 121)
+$rows = @(Read-View $after)
+Assert-Frag (Get-Kinds $rows) 'message,message,message,message,message,deleted,message' '조각을 글 단위로 묶음'
+Assert-Frag (($rows | ForEach-Object { $_.text }) -join '|') "파일|투표|$p1a|$p1b|$p2|삭제된 글|$long" '조각의 표시와 본문'
+Assert-Frag $rows[2].time_source 'next_message' '시각 없는 조각은 바로 아래 같은 쪽 글의 시각'
+Assert-Frag $rows[2].time.Substring(11, 5) '09:01' '빌린 시각'
+Assert-Frag $rows[3].time_source 'uia_inferred_date' '자기 시각이 있는 조각'
+Assert-Frag $rows[4].edited $true '조각의 수정 표시'
+Assert-Frag $rows[5].time_source 'previous_context' '삭제 표시는 앞 글 기준 시각'
+Assert-Frag $rows[6].truncated $true '묶인 긴 글은 그대로'
+foreach ($i in 0..4) { Assert-Frag $rows[$i].sender '[나]' "오른쪽 끝에 붙은 조각은 내 글 $i" }
+$joined = @(Read-View $before)
+foreach ($i in 0..5) { Assert-Frag $rows[$i].raw_id $joined[$i].raw_id "조각과 묶인 글의 지문이 같음 $i" }
+$state = New-State
+Step-State $state $before
+Step-State $state $after
+Assert-Frag $state.gap $false '긴 글 뒤 조각이 앞 기준과 이어져 놓침 아님'
+Assert-Frag $state.pending.Count 1 '새 글은 긴 글 하나'
+Assert-Frag $state.pending[0].truncated $true '새 긴 글은 잘린 내 글'
+Assert-Frag @($state.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 0 '이미 읽은 글을 읽지 못한 글로 다시 세지 않음'
+Assert-Frag @($state.pending | Where-Object { $_.screen_kind -ceq 'deleted' }).Count 0 '이미 센 삭제 표시를 다시 세지 않음'
+# 트리 순서가 화면 순서와 달라도 좌표로 묶는다.
+$shuffled = @(F-Mine $p1b -19 '9:01') + @(F-Mine $p1a -58) + @(D-Folded $long '9:08' 121)
+Assert-Frag ((@(Read-View $shuffled) | ForEach-Object { $_.text }) -join '|') "$p1a|$p1b|$long" '조각 트리 순서와 무관'
+
+# 1-1. 다른 사람의 조각: 프로필과 이름이 위에 있으면 그 사람의 글이다.
+$otherRows = @(Read-View (@(F-Other '홍길동' '교육 장소 안내를 확인해 주세요' 100 '7:30') + @(D-Talk '확인했습니다 고맙습니다' '7:31' 200 '김철수')))
+Assert-Frag $otherRows[0].sender '홍길동' '이름 조각의 보낸 사람'
+Assert-Frag $otherRows[0].message_type 'user' '다른 사람 조각은 일반 글'
+Assert-Frag $otherRows[0].raw_id @(Read-View @(D-Talk '교육 장소 안내를 확인해 주세요' '7:30' 100 '홍길동' -Marks @()))[0].raw_id '다른 사람 조각과 묶인 글의 지문'
+# 링크 카드 조각은 바로 앞 본문에 붙는다(실측: 본문 6 아래). 지문은 본문과 같다.
+$linkRows = @(Read-View (@(F-Body '안내 링크 https://example.com' 100 -Height 49) + @(F-Scrap 155) + @(F-Time '7:43' 340) + @(D-Talk '다음 안내입니다' '7:50' 400)))
+Assert-Frag (Get-Kinds $linkRows) 'message,message' '링크 카드 조각을 본문에 붙임'
+Assert-Frag $linkRows[0].link_card $true '조각의 링크 표시'
+Assert-Frag $linkRows[0].time.Substring(11, 5) '07:43' '카드 안의 시각'
+# 접힌 내 글 조각: 본문 끝 '...'과 「전체보기」 조각이 있으면 앞부분만 잘린 내 글.
+$foldRows = @(Read-View (@(F-Body ($long + '...') -669 -Height 576) + @(New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() -93 1110 219 16) + @(F-Time '9:08' -80)))
+Assert-Frag $foldRows[0].truncated $true '접힌 내 글 조각의 앞부분'
+Assert-Frag $foldRows[0].raw_id @(Read-View @(D-Folded $long '9:08' 121))[0].raw_id '접힌 조각과 묶인 접힌 글의 지문'
+Assert-Frag @(Read-View (@(F-Body ($long + '...') -669 -Height 576) + @(New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() -93 1110 219 16) + @(F-Time '9:08' -80)) -NoFolded)[0].unreadable_reason 'folded_fragment' '접힌 글 읽기를 켜지 않으면 읽지 못한 글'
+Assert-Frag @(Read-View (@(F-Body $long -669 -Height 576) + @(New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() -93 1110 219 16) + @(F-Time '9:08' -80)))[0].unreadable_reason 'folded_fragment' '끝이 ...가 아닌 접힌 조각'
+$otherFold = @(F-Profile -700) + @(F-Name '홍길동' -700) + @(F-Body ($long + '...') -678 -Left 1060 -Width 230 -Height 500) + @(New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() -200 1070 200 16) + @(F-Time '9:08' -190)
+Assert-Frag @(Read-View $otherFold)[0].unreadable_reason 'folded_other_message' '다른 사람의 접힌 조각은 추측하지 않음'
+# 날짜, 공지 등록 조각
+$controlRows = @(Read-View (@(F-DateLine 50) + @(F-Board 100) + @(D-Talk '날짜 아래 안내입니다' '7:00' 200 '홍길동')))
+Assert-Frag (Get-Kinds $controlRows) 'date,notice,message' '날짜와 공지 등록 조각'
+Assert-Frag $controlRows[2].time_source 'observed' '날짜 조각 아래 글은 관찰한 날짜'
+
+# 1-2. 반대 시험: 묶을 수 없거나 애매하면 읽지 못한 글로 남기고 추측하지 않는다.
+function Get-Reason { param([object[]]$Nodes, [int]$Index = 0) @(Read-View $Nodes)[$Index].unreadable_reason }
+Assert-Frag (Get-Reason (@(F-Mine '시각 없는 내 글입니다' 100) + @(D-Talk '다른 사람 글입니다' '7:30' 139 '홍길동'))) 'fragment_time_unknown' '다음 글이 다른 사람이면 시각을 빌리지 않음'
+Assert-Frag (Get-Reason (@(F-Mine '시각 없는 내 글입니다' 100) + @(F-Mine '떨어진 다음 글입니다' 200 '7:30'))) 'fragment_time_unknown' '사이가 떨어진 글의 시각은 빌리지 않음'
+Assert-Frag (Get-Reason (@(F-Mine '맨 아래 시각 없는 글입니다' 100))) 'fragment_time_unknown' '다음 글이 없으면 시각 모름'
+Assert-Frag (Get-Reason (@(F-Mine '시각 없는 내 글입니다' 100) + @(New-Node 2 '알 수 없는 버튼' 'OtherButton_QMLTYPE_1' '' @() 133 1100 40 3) + @(F-Mine '바로 아래 글입니다' 139 '7:30'))) 'fragment_time_unknown' '모르는 조각을 건너 시각을 빌리지 않음'
+Assert-Frag (Get-Reason (@(F-Body '왼쪽에 붙은 글입니다' 100 -Left 1060 -Width 230) + @(F-Time '7:30' 110))) 'fragment_sender_unknown' '프로필 없이 왼쪽이면 보낸 사람 모름'
+Assert-Frag (Get-Reason (@(F-Profile 100) + @(F-Name '홍길동' 100) + @(F-Body '오른쪽 끝 글입니다' 122) + @(F-Time '7:30' 140))) 'fragment_sender_unknown' '이름이 있는데 오른쪽이면 애매'
+Assert-Frag (Get-Reason (@(F-Profile 100) + @(F-Body '이름 없는 프로필 아래 글입니다' 122 -Left 1060 -Width 230) + @(F-Time '7:30' 140))) 'fragment_sender_unknown' '이름 조각이 없으면 보낸 사람 모름'
+Assert-Frag (Get-Reason (@(F-Other '김철수' '이어 보낸 다른 사람 글입니다' 100 '' -NoHeader) + @(F-Time '7:30' 160))) 'fragment_sender_unknown' '이어진 다른 사람 조각도 이름 없으면 모름'
+Assert-Frag (Get-Reason (@(F-Images 100) + @(F-Time '7:42' 330))) 'fragment_images_count_unknown' '사진 묶음 조각은 장수를 몰라 읽지 못한 글'
+Assert-Frag (Get-Reason (@(F-Universal '합성 카드' 100 -NoPoll) + @(F-Time '8:08' 270))) 'unknown_universal' '투표가 아닌 묶음 카드 조각'
+Assert-Frag (Get-Reason (@(F-One 100) + @(F-Time '7:49' 115))) 'fragment_without_body' '내용 없는 시각 조각(이모티콘 등)'
+Assert-Frag (Get-Reason (@(F-Mine '시각이 둘인 글입니다' 100 '7:30') + @(F-Time '7:31' 125))) 'fragment_conflict' '한 조각에 시각 둘'
+Assert-Frag (Get-Reason (@(F-Scrap 100) + @(F-Time '7:43' 290))) 'fragment_without_body' '본문 없는 링크 카드'
+Assert-Frag (Get-Reason (@(F-Control @(New-Node 3 '알 수 없는 안내') 100))) 'unrecognized_label' '모르는 안내 칸'
+$noRect = @(F-Mine '좌표 없는 조각입니다' 100 '7:30')
+foreach ($node in $noRect) { $node.Current.BoundingRectangle.IsEmpty = $true }
+Assert-Frag (Get-Reason $noRect) 'ungrouped_message' '좌표 없는 조각은 묶지 않음'
+Assert-Frag @(Read-View $noRect)[0].order_source 'tree' '좌표 없는 조각은 순서 미확인'
+$plainArea = @(F-Body '대화 영역 좌표 없는 글입니다' 100) + @(F-Time '7:30' 120)
+$target = New-Target $plainArea
+$target.elements[0].Current.BoundingRectangle.IsEmpty = $true
+Assert-Frag @(ConvertFrom-KakaoUiaItems -Room $room -Items @(Get-KakaoUiaItems $target) -Now $now)[0].unreadable_reason 'fragment_sender_unknown' '대화 영역 좌표가 없으면 내 글로 보지 않음'
+
+# 2. 읽지 못한 글 세기(놓침 화면): 이미 읽은 글보다 위나 이전 시각의 읽지 못한 글은 다시 세지 않는다.
+$a = D-Talk '첫 안내를 확인해 주세요' '7:10' 100 '홍길동'
+$b = D-Talk '둘째 안내를 확인해 주세요' '7:11' 150 '홍길동'
+$c = D-Talk '셋째 안내를 확인해 주세요' '7:12' 200 '홍길동'
+$state = New-State
+Step-State $state @($a, $b, $c)
+# 시각 없이 왼쪽에 붙은 조각: 시각으로는 거를 수 없고 앞서 읽은 글(둘째 안내)보다 위라서 세지 않는다.
+$oldUnreadable = @(F-Body '첫 안내를 확인해 주세요' 40 -Left 1060 -Width 230)
+$newUnreadable = D-Message '알 수 없는 새 형식, 오전 7:20' @() 250
+$b2 = D-Talk '둘째 안내를 확인해 주세요' '7:11' 150 '홍길동'
+Step-State $state ($oldUnreadable + @($b2, $newUnreadable, (D-Talk '놓친 뒤 새 안내입니다' '7:21' 300 '홍길동')))
+Assert-Frag $state.gap $true '기준 글이 사라지면 놓침'
+Assert-Frag @($state.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '앞서 읽은 글 위의 조각은 세지 않고 새 읽지 못한 글만'
+$state = New-State
+Step-State $state @($a, $b, $c)
+$oldTimed = D-Message '알 수 없는 옛 형식, 오전 7:05' @() 50
+$newTimed = D-Message '알 수 없는 새 형식, 오전 7:30' @() 250
+Step-State $state @($oldTimed, $newTimed, (D-Talk '모르는 위치의 새 안내입니다' '7:31' 300 '홍길동'))
+Assert-Frag @($state.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '기준 시각 이전의 읽지 못한 글은 세지 않음'
+Assert-Frag $state.pending[0].time.Substring(11, 5) '07:30' '기준 시각 뒤의 읽지 못한 글은 셈'
+
+# 3. 답장 글(Q8)
+$reply = D-Reply '답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 앞선 안내 글, 읽지 않음 1, 오전 9:19' '답장 본문입니다' -Top 400
+$replyRows = @(Read-View @($reply))
+Assert-Frag $replyRows[0].screen_kind 'message' '내 답장 글'
+Assert-Frag $replyRows[0].message_type 'self' '내 답장의 유형'
+Assert-Frag $replyRows[0].sender '[나]' '「답장」을 보낸 사람으로 읽지 않음'
+Assert-Frag $replyRows[0].text '답장 본문입니다' '본문은 본문 칸만'
+Assert-Frag $replyRows[0].reply $true '답장 표시'
+Assert-Frag ((ConvertTo-Json -InputObject $replyRows[0] -Compress).Contains('앞선 안내 글')) $false '원문은 결과에 없음'
+$other = @(Read-View @(D-Reply '홍길동, 답장, 질문 드립니다, 김철수에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:20' '질문 드립니다' '김철수' -Top 400))
+Assert-Frag $other[0].sender '홍길동' '다른 사람 답장의 보낸 사람(같은 규칙)'
+Assert-Frag $other[0].message_type 'user' '다른 사람 답장의 유형'
+Assert-Frag @(Read-View @(D-Reply '답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:19' '답장 본문입니다' -JoinedHeader -Top 400))[0].reply $true '한 문구로 붙은 「나에게 답장」'
+$edited = @(Read-View @(D-Reply '답장, 고친 답장입니다, 나에게 답장, 원본 메시지, 앞선 안내 글, 수정됨, 오전 9:19' '고친 답장입니다' -Top 400))
+Assert-Frag $edited[0].edited $true '고친 답장'
+Assert-Frag (Get-Reason @(D-Reply '답장, 답장 본문입니다, 김철수에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:19' '답장 본문입니다' '이영희' -Top 400)) 'reply_unrecognized' '받는 사람이 다르면 읽지 않음'
+Assert-Frag (Get-Reason @(D-Reply '답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 다른 원문, 오전 9:19' '답장 본문입니다' -Top 400)) 'reply_unrecognized' '원문이 다르면 읽지 않음'
+Assert-Frag (Get-Reason @(D-Reply '답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 사진, 오전 9:19' '답장 본문입니다' -NoOriginal -Top 400)) 'reply_unrecognized' '원문 칸이 없는 답장'
+Assert-Frag (Get-Reason @(D-Reply '답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:19' '답장 본문입니다' -TwoHeaders -Top 400)) 'reply_unrecognized' '받는 사람 띠가 둘이면 읽지 않음'
+# 받는 사람과 원문을 모두 맞춰 보므로 이름은 한 가지로만 풀린다. 원문 뒤에 모르는 표시가 붙으면 읽지 않는다.
+Assert-Frag (Get-Reason @(D-Reply '답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 앞선 안내 글, 처음 보는 표시, 오전 9:19' '답장 본문입니다' -Top 400)) 'reply_unrecognized' '모르는 표시가 붙은 답장'
+Assert-Frag (Get-Reason @(D-Reply '홍길동, 답장, 답장 본문입니다, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:19' '다른 본문' -Top 400)) 'reply_unrecognized' '본문 칸과 이름이 다른 답장'
+$message = ConvertTo-KakaoMessage $replyRows[0] $room 'uia'
+Assert-Frag $message.reply $true '수집 결과의 답장 표시'
+Assert-Frag (Test-KakaoDraftOnly $message) $true '답장 글은 사람이 확인할 초안까지만'
+
+# 4. 공지 등록 줄(Q9)
+$band = New-Node 5 '' 'Pane_QMLTYPE_1' '' @((New-Node 2 '텍스트 공지, 합성 공지 본문' 'AbstractButton_QMLTYPE_1'), (New-Node 2 '닫기' 'GrayIconButton_QMLTYPE_1'))
+$noticeTarget = New-Target @((D-Talk '공지 앞 안내입니다' '9:19' 300), (D-Board 400)) @($band)
+$noticeRows = @(ConvertFrom-KakaoUiaItems -Room $room -Items @(Get-KakaoUiaItems $noticeTarget) -Now $now)
+Assert-Frag (Get-Kinds $noticeRows) 'message,notice' '공지 등록은 시스템 안내, 위쪽 공지 띠는 읽지 않음'
+Assert-Frag $noticeRows[1].message_type 'system' '공지 등록 유형'
+Assert-Frag $noticeRows[1].time_source 'previous_context' '공지 등록은 앞 글 기준 시각'
+Assert-Frag $noticeRows[1].time.Substring(11, 5) '09:19' '앞 글 시각을 빌림'
+Assert-Frag (Get-Reason @(D-Board 400 -NoBoard)) 'unrecognized_label' '공지 칸 없는 같은 이름은 읽지 못한 글'
+$state = New-State
+$q = D-Talk '공지 전 기준 안내입니다' '9:19' 300
+Step-State $state @($q)
+Step-State $state @($q, (D-Board 400))
+Assert-Frag $state.pending.Count 1 '공지 등록 한 건'
+Assert-Frag $state.gap $false '공지 등록은 놓침이 아님'
+Step-State $state @($q, (D-Board 400))
+Assert-Frag $state.pending.Count 1 '같은 공지 등록을 다시 세지 않음'
+$noticeMessage = ConvertTo-KakaoMessage $state.pending[0] $room 'uia'
+Assert-Frag $noticeMessage.message_type 'system' '공지 등록은 자동 답장 대상이 아님'
+
+# 5. 투표(D12)
+$poll = @(Read-View @(D-Poll '합성 투표 제목' '8:08' 100))
+Assert-Frag $poll[0].message_type 'attachment' '투표는 첨부 표시'
+Assert-Frag $poll[0].text '투표' '투표 표시 문구'
+Assert-Frag $poll[0].sender '[나]' '내 투표'
+Assert-Frag ((ConvertTo-Json -InputObject $poll[0] -Compress).Contains('찬성')) $false '항목은 쓰지 않음'
+Assert-Frag @(Read-View @(D-Poll '합성 투표 제목' '8:08' 100 '홍길동'))[0].sender '홍길동' '다른 사람 투표의 보낸 사람'
+Assert-Frag (Get-Reason @(D-Poll '합성 투표 제목' '8:08' 100 -NoPoll)) 'unknown_empty_body' '「투표하러 가기」 없는 카드는 읽지 못한 글'
+Assert-Frag (Get-Reason @(D-Poll '합성 투표 제목' '8:08' 100 -NameTitle '다른 제목')) 'unknown_empty_body' '이름과 제목이 다르면 읽지 못한 글'
+Assert-Frag @(Read-View @(D-Poll '사진' '8:08' 100))[0].text '투표' '제목이 「사진」이어도 투표'
+Assert-Frag (Get-Reason @(D-Poll '사진' '8:08' 100 -NoPoll)) 'unknown_empty_body' '투표 아닌 카드를 사진으로 읽지 않음'
+
+# 6. 시각 없는 행이 기준 시각을 되돌리지 않음(Q3)
+$x = D-Talk '먼저 보낸 안내입니다' '9:02' 100
+$y = D-Talk '나중에 지울 안내입니다' '9:06' 150
+$state = New-State
+Step-State $state @($x)
+Step-State $state @($x, $y)
+Assert-Frag (ConvertTo-KakaoTime $state.latest).ToString('HH:mm') '09:06' '마지막 글 시각'
+Step-State $state @($x, (D-Deleted 150))
+Assert-Frag $state.gap $false '마지막 글 삭제는 놓침 아님'
+Assert-Frag (ConvertTo-KakaoTime $state.latest).ToString('HH:mm') '09:06' '삭제 뒤 latest가 줄지 않음'
+Assert-Frag (ConvertTo-KakaoTime $state.anchor_time).ToString('HH:mm') '09:02' '연결 기준은 남은 마지막 글'
+$deletedRow = @($state.pending | Where-Object { $_.screen_kind -ceq 'deleted' })[0]
+Assert-Frag $deletedRow.time_source 'previous_context' '삭제 표시는 시각 모름(앞 글 기준)'
+Step-State $state @($x, (D-Deleted 150))
+Assert-Frag $state.gap $false '같은 화면을 다시 읽어도 놓침 아님'
+Step-State $state @($x, (D-Deleted 150), (D-Talk '삭제 뒤 새 안내입니다' '9:10' 200))
+Assert-Frag $state.pending[-1].text '삭제 뒤 새 안내입니다' '삭제 뒤 새 글'
+Assert-Frag (ConvertTo-KakaoTime $state.latest).ToString('HH:mm') '09:10' '새 글 뒤 latest'
+# 0.4.3 상태(anchor_time 없음)에서도 이어진다.
+$legacy = New-State
+Step-State $legacy @($x, $y)
+$legacy.PSObject.Properties.Remove('anchor_time')
+Step-State $legacy @($x, $y, (D-Talk '업데이트 뒤 새 안내입니다' '9:12' 200))
+Assert-Frag $legacy.gap $false '예전 상태에서 이어 읽기'
+Assert-Frag $legacy.pending[-1].text '업데이트 뒤 새 안내입니다' '예전 상태의 새 글'
+
+# 7. 답장·수정 중 발신 멈춤(Q8 관찰)
+function New-Footer { param([object[]]$Extra = @(), [string]$Hint = '메시지 입력', [string]$Value = '')
+    $input = New-Node 1 '' 'TextObjectTextArea_QMLTYPE_1' $Value @() 600 1000 366 64 -ReadOnly $false
+    $children = @($Extra) + @(New-Node 4 '' 'ChatInput_QMLTYPE_1' '' @($input, (New-Node 3 $Hint)) 600 1000 366 64)
+    $children += New-Node 2 '전송' 'AbstractButton_QMLTYPE_1'
+    New-Node 5 '' 'ChatViewFooterNormal_QMLTYPE_1' '' $children 580 1000 380 125
+}
+$replyBand = @((New-Node 3 '나에게 답장'), (New-Node 1 '' 'TextArea_QMLTYPE_1' '앞선 안내 글'), (New-Node 2 '나에게 답장 취소' 'GrayIconButton_QMLTYPE_1'))
+$editBand = @((New-Node 3 '메시지 수정'), (New-Node 1 '' 'TextArea_QMLTYPE_1' '고칠 글'), (New-Node 2 '메시지 수정 취소' 'GrayIconButton_QMLTYPE_1'))
+function Get-ModeTarget { param($Footer, [object[]]$Extra = @())
+    $chat = New-Target @($reply) @($Footer)
+    $all = @($chat.elements) + @($Footer.FindAll(1, $null)) + @($Extra)
+    [pscustomobject]@{ room = $room; members = 2; handle = 1; elements = $all }
+}
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Footer))) $null '보통 입력칸과 대화 속 답장 글은 멈추지 않음'
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Footer $replyBand '답장 메시지 입력'))) 'reply' '답장 띠'
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Footer @() '답장 메시지 입력'))) 'reply' '답장 입력 안내만 있어도'
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Footer $editBand '메시지 입력' '고칠 글'))) 'edit' '수정 띠'
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Footer @(New-Node 3 '처음 보는 띠')))) 'unknown' '모르는 글자 띠'
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Footer @(New-Node 1 '' 'TextArea_QMLTYPE_1' '원문')))) 'unknown' '읽기 전용 칸만 있는 띠'
+Assert-Frag (Get-KakaoUiaComposeMode (Get-ModeTarget (New-Node 5 '' 'OtherPane_QMLTYPE_1') @(New-Node 2 '홍길동에게 답장 취소' 'GrayIconButton_QMLTYPE_1'))) 'reply' '아래쪽 칸을 못 찾아도 취소 버튼'
+
+# 실제 발신 함수(send.ps1의 Send-KakaoUiaMessage)에 합성 화면을 연결한다.
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $source 'adapters/uia/send.ps1'), [ref]$tokens, [ref]$errors)
+$sendFunction = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Send-KakaoUiaMessage' }, $false)
+Assert-Frag ($errors.Count -eq 0 -and $null -ne $sendFunction) $true '발신 함수 읽기'
+. ([scriptblock]::Create($sendFunction.Extent.Text))
+function Start-Sleep { param([int]$Milliseconds) }
+function Test-KakaoPermitActive { param($Permit) $true }
+function Get-KakaoNoticePreinvokeBlock { param($Permit) }
+function Get-KakaoUiaRoom {
+    param([string]$Room)
+    $script:fixture.Rooms++
+    $footer = New-Footer
+    if ($script:fixture.Rooms -ge $script:fixture.BandFrom) { $footer = New-Footer $replyBand '답장 메시지 입력' $script:fixture.Edit.Current.Value }
+    Get-ModeTarget $footer
+}
+function Get-KakaoUiaInput { param($Target) $script:fixture.Edit }
+function Find-KakaoUiaOwnText { param($Target, [string]$Text, [switch]$AllowPrefix) if ($script:fixture.Invokes -gt 0) { [pscustomobject]@{ message_type = 'self'; text = $Text } } }
+function Get-KakaoUiaSendButton { param($Target) [pscustomobject]@{ Current = [pscustomobject]@{ IsEnabled = $true } } }
+function Get-KakaoUiaSendPattern {
+    param($Button)
+    $pattern = [pscustomobject]@{}
+    $pattern | Add-Member ScriptMethod Invoke { $script:fixture.Invokes++; $script:fixture.Edit.Current.Value = '' }
+    return $pattern
+}
+function Invoke-ModeSend {
+    param([string]$Kind, [int]$BandFrom)
+    $script:fixture = @{ Invokes = 0; Rooms = 0; BandFrom = $BandFrom; Sets = 0 }
+    $script:fixture.Edit = [pscustomobject]@{ Current = [pscustomobject]@{ Value = '' } }
+    $script:fixture.Edit | Add-Member ScriptMethod SetValue { param($Value) $script:fixture.Sets++; $this.Current.Value = $Value }
+    $Room = $room
+    $ExpectMembers = 2
+    $Text = '합성 자동 답장 문구'
+    $permit = @{ kind = $Kind }
+    return Send-KakaoUiaMessage
+}
+foreach ($kind in @('auto_reply', 'notice')) {
+    $result = Invoke-ModeSend $kind 1
+    Assert-Frag $result.evidence 'compose_mode_active' "$kind 답장 중이면 입력 전에 멈춤"
+    Assert-Frag $result.compose_mode 'reply' "$kind 멈춘 이유"
+    Assert-Frag $result.not_sent $true "$kind 누르지 않음"
+    Assert-Frag $script:fixture.Sets 0 "$kind 입력칸을 건드리지 않음"
+    $result = Invoke-ModeSend $kind 2
+    Assert-Frag $result.evidence 'compose_mode_active' "$kind 입력 뒤 답장 띠가 생기면 누르기 전에 멈춤"
+    Assert-Frag $script:fixture.Invokes 0 "$kind 전송 버튼을 누르지 않음"
+    Assert-Frag $result.input_cleared $true "$kind 넣은 글을 지움"
+    $result = Invoke-ModeSend $kind 99
+    Assert-Frag $script:fixture.Invokes 1 "$kind 띠가 없으면 기존대로 보냄"
+}
+
+# 화면 점검(precheck.ps1)과 공지 발신의 점검 관문이 띠를 이유로 멈춘다.
+$root = Join-Path ([IO.Path]::GetTempPath()) ('staff-uia-fragments-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $scripts = Join-Path $root 'scripts'
+    $null = [IO.Directory]::CreateDirectory($root)
+    Copy-Item -LiteralPath $source -Destination $scripts -Recurse
+    $adapter = Join-Path $scripts 'adapters/uia'
+    $stub = @'
+
+function Get-KakaoUiaRoom { param($Room) return $global:FragmentModeTarget }
+function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
+function Get-KakaoUiaRows { param($Target, [switch]$IncludeFoldedSelf) }
+'@
+    [IO.File]::AppendAllText((Join-Path $adapter 'window.ps1'), $stub, [Text.UTF8Encoding]::new($true))
+    $global:FragmentModeTarget = Get-ModeTarget (New-Footer $editBand '메시지 입력')
+    $seen = ConvertFrom-KakaoJson (& (Join-Path $adapter 'precheck.ps1') -Room $room -ExpectMembers 2 -Text '합성 공지')
+    Assert-Frag $seen.compose_mode 'edit' '화면 점검에 수정 띠 기록'
+    Assert-Frag $seen.success $true '띠가 있어도 점검 자체는 성공'
+    $global:FragmentModeTarget = Get-ModeTarget (New-Footer)
+    $seen = ConvertFrom-KakaoJson (& (Join-Path $adapter 'precheck.ps1') -Room $room -ExpectMembers 2 -Text '합성 공지')
+    Assert-Frag $seen.compose_mode $null '보통 입력칸은 띠 없음'
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $source 'notice-send.ps1'), [ref]$tokens, [ref]$errors)
+    $gate = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-KakaoNoticePrecheckBlock' }, $true)
+    . ([scriptblock]::Create($gate.Extent.Text))
+    function Get-KakaoNoticeEntry {
+        [pscustomobject]@{
+            Item = [pscustomobject]@{ text = '합성 공지'; room = $room }
+            Report = [pscustomobject]@{ members_expected = 2; members_seen = $null; room_evidence = $null }
+            Args = @{ Room = $room }; Adapter = [pscustomobject]@{ Dir = $adapter }; AdapterId = 'uia'
+        }
+    }
+    Assert-Frag (Get-KakaoNoticePrecheckBlock (Get-KakaoNoticeEntry)) $null '띠가 없으면 공지 점검 통과'
+    $global:FragmentModeTarget = Get-ModeTarget (New-Footer $replyBand '답장 메시지 입력')
+    Assert-Frag (Get-KakaoNoticePrecheckBlock (Get-KakaoNoticeEntry)) 'compose_mode_active' '답장 중이면 공지 점검에서 멈춤'
+} finally {
+    Remove-Variable -Name FragmentModeTarget -Scope Global -ErrorAction SilentlyContinue
+    if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }
+}
+"통과: $checks 개 확인. 화면 밖 조각 묶기, 읽지 못한 글 다시 세지 않기, 답장, 공지 등록, 투표, 시각 없는 행과 답장·수정 중 발신 멈춤을 합성 화면으로 확인했습니다."

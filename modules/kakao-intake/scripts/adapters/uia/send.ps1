@@ -44,6 +44,9 @@ function Send-KakaoUiaMessage {
         if (-not [StringComparer]::Ordinal.Equals($edit[0].Current.Value, '')) {
             $receipt.evidence = 'input_not_empty'; return $receipt
         }
+        # 직원이 답장이나 수정 중이면 그 글로 나가지 않게 멈춘다.
+        $mode = Get-KakaoUiaComposeMode $target
+        if ($null -ne $mode) { $receipt.evidence = 'compose_mode_active'; $receipt.compose_mode = $mode; return $receipt }
         # 활성은 입력한 뒤 검사한다. 지금은 유일한 전송 버튼만 확인한다.
         $button = Get-KakaoUiaSendButton $target
         if ($null -eq $button) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
@@ -105,7 +108,9 @@ function Send-KakaoUiaMessage {
             $invoke = Get-KakaoUiaSendPattern $button
             if ($null -eq $invoke) { $receipt.evidence = 'send_button_not_ready'; return $receipt }
         }
-        # 바로 앞에서 입력과 활성을 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
+        # 바로 앞에서 입력과 활성, 답장·수정 띠를 다시 읽고, Invoke 호출부터는 발신 미확인으로 둔다.
+        $mode = Get-KakaoUiaComposeMode $same
+        if ($null -ne $mode) { $receipt.evidence = 'compose_mode_active'; $receipt.compose_mode = $mode; return $receipt }
         $inputText = $currentEdit[0].Current.Value.Replace("`r`n", "`n").Replace("`r", "`n")
         if (-not [string]::Equals($inputText, $expected, [StringComparison]::Ordinal)) {
             $receipt.evidence = 'input_value_mismatch'; return $receipt
