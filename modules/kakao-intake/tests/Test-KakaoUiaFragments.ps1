@@ -710,13 +710,13 @@ foreach ($sender in @('답장', '홍길동, 답장', '홍길동，표시')) {
 }
 $r = @(Read-View @(D-Reply '답장, 답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:03' $questionText -Top 200))[0]
 Assert-Frag $r.screen_kind 'unreadable' '하위 답장 띠가 있어도 보낸 사람이 답장이면 읽지 않음'
-# 14. 이웃 종류별 상한, 화면 높이로 제한한 배율, 좌표를 따로 반올림한 오차.
+# 14. 배율과 무관한 이웃 종류별 고정 상한, 좌표를 따로 반올림한 오차.
 foreach ($scale in @(1.0, 1.25, 1.5)) {
     foreach ($rounded in @($false, $true)) {
         foreach ($decimalInput in @($false, $true)) {
             foreach ($kind in @('bundles', 'left_fragment', 'right_fragment')) {
                 $maximum = 7.0; if ($kind -cne 'bundles') { $maximum = 38.0 }
-                foreach ($distance in @(-3.0, -2.0, -1.0, 0.0, (7 * $scale), (39 * $scale), (40 * $scale), (46 * $scale), ($maximum * $scale + 2), ($maximum * $scale + 3))) {
+                foreach ($distance in @(-3.0, -2.0, -1.0, 0.0, (5 * $scale), (7 * $scale), (38 * $scale), (39 * $scale), (40 * $scale), (46 * $scale), ($maximum + 2), ($maximum + 3))) {
                     $s = New-State
                     Step-State $s @(D-Talk $baseText '9:01' 100)
                     $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 140 '홍길동')))
@@ -739,8 +739,8 @@ foreach ($scale in @(1.0, 1.25, 1.5)) {
                     }
                     $actualDistance = [double]$rows[1].screen_top - ([double]$rows[0].screen_top + [double]$rows[0].screen_height)
                     Update-KakaoUiaRoom $s $rows -ScreenScale $dpi
-                    Assert-Frag $s.screen_scale_effective ([double]$scale) '좌표와 화면 높이가 같은 배율이면 창 배율을 사용'
-                    $expectedGap = $actualDistance -lt -2 -or $actualDistance -gt ($maximum * $scale + 2)
+                    Assert-Frag $s.screen_scale_effective 1.0 '좌표와 창 배율에 관계없이 실효 배율 100%'
+                    $expectedGap = $actualDistance -lt -2 -or $actualDistance -gt ($maximum + 2)
                     Assert-Frag $s.gap $expectedGap "배율 $scale, 반올림 $rounded, decimal $decimalInput, 이웃 $kind, 간격 $distance"
                     Assert-Frag $s.pending.Count $(if ($expectedGap) { 0 } else { 1 }) '묶음 구멍과 조각 구멍은 후보 0'
                 }
@@ -748,39 +748,57 @@ foreach ($scale in @(1.0, 1.25, 1.5)) {
         }
     }
 }
-# DPI만 커지고 좌표가 100% 단위이면 배율 상한도 100%에 머문다.
-foreach ($dpi in @([decimal]1.25, [decimal]1.5)) {
-    foreach ($fragment in @($false, $true)) {
-        foreach ($distance in @(0, 39, 46)) {
-            $s = New-State
-            Step-State $s @(D-Talk $baseText '9:01' 100)
-            $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 139 '홍길동')))
-            $rows[0].screen_height = [decimal]39
-            $rows[1].screen_height = [decimal]39
-            $rows[0].fragment = $fragment
-            $rows[1].screen_top = [decimal](139 + $distance)
-            Update-KakaoUiaRoom $s $rows -ScreenScale $dpi
-            Assert-Frag $s.screen_scale_effective 1.0 '100% 좌표의 실효 배율'
-            $expectedGap = $distance -gt 9; if ($fragment) { $expectedGap = $distance -gt 40 }
-            Assert-Frag $s.gap $expectedGap 'DPI만 커져도 빠진 묶음 39와 빠진 조각 46 검출'
+# 7차 반례: DPI만 커지고 좌표는 100%이며 묶음 높이가 60이어도 상한은 늘지 않는다.
+foreach ($dpi in @($null, [decimal]1.0, [decimal]1.25, [decimal]1.5)) {
+    foreach ($height in @(39, 60)) {
+        foreach ($fragment in @($false, $true)) {
+            foreach ($distance in @(0, 5, 39, 40, 46)) {
+                $s = New-State
+                Step-State $s @(D-Talk $baseText '9:01' 100)
+                $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 140 '홍길동')))
+                $rows[0].screen_height = [decimal]$height
+                $rows[1].screen_height = [decimal]$height
+                $rows[0].fragment = $fragment
+                $rows[1].screen_top = [decimal](100 + $height + $distance)
+                # 옛 행 필드나 상태에 큰 실효 배율이 있어도 판정에 쓰지 않는다.
+                $rows[1] | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue ([decimal]1.5) -Force
+                $s | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue ([decimal]1.5) -Force
+                Update-KakaoUiaRoom $s $rows -ScreenScale $dpi
+                Assert-Frag $s.screen_scale_effective 1.0 '실효 배율은 항상 100%'
+                $expectedGap = $distance -gt 9; if ($fragment) { $expectedGap = $distance -gt 40 }
+                Assert-Frag $s.gap $expectedGap "DPI $dpi, 높이 $height, 조각 $fragment, 간격 $distance"
+                Assert-Frag $s.pending.Count $(if ($expectedGap) { 0 } else { 1 }) '빠진 글은 후보로 남기지 않음'
+            }
         }
     }
 }
-$rows = @(Read-View @(F-Mine $baseText 100 '9:01'))
-Assert-Frag (Get-KakaoUiaEffectiveScale $rows ([decimal]1.5)) 1.0 '묶음 없는 화면은 화면 증거 배율 100%'
-foreach ($bad in @($null, 0, -1, [double]::NaN, [double]::PositiveInfinity)) {
-    $rows = @(Read-View @(D-Talk $baseText '9:01' 100))
-    $rows[0].screen_height = $bad
-    Assert-Frag (Get-KakaoUiaEffectiveScale $rows ([decimal]1.5)) 1.0 '묶음 높이를 확인 못하면 화면 증거 배율 100%'
+# 38점 정상 조각 간격도 확대 좌표에서 40점을 넘으면 놓침이다(안전 쪽의 알려진 한계).
+foreach ($dpi in @([decimal]1.25, [decimal]1.5)) {
+    foreach ($rounded in @($false, $true)) {
+        $s = New-State
+        Step-State $s @(D-Talk $baseText '9:01' 100)
+        $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 140 '홍길동')))
+        $rows[0].fragment = $true
+        $rows[0].screen_top = [decimal](100.0 * [double]$dpi)
+        $rows[0].screen_height = [decimal](39.0 * [double]$dpi)
+        $rows[1].screen_top = [decimal](177.0 * [double]$dpi)
+        $rows[1].screen_height = [decimal](39.0 * [double]$dpi)
+        if ($rounded) {
+            foreach ($row in $rows) {
+                $row.screen_top = [decimal][Math]::Round([double]$row.screen_top, 0, [MidpointRounding]::AwayFromZero)
+                $row.screen_height = [decimal][Math]::Round([double]$row.screen_height, 0, [MidpointRounding]::AwayFromZero)
+            }
+        }
+        Update-KakaoUiaRoom $s $rows -ScreenScale $dpi
+        Assert-Frag $s.gap $true '확대한 정상 조각 간격도 40을 넘으면 놓침'
+        Assert-Frag $s.pending.Count 0 '확인하지 못한 연결은 후보 없음'
+    }
 }
-$rows = @(Read-View @(D-Talk $baseText '9:01' 100))
-$rows[0].screen_top = $null
-Assert-Frag (Get-KakaoUiaEffectiveScale $rows ([decimal]1.5)) 1.0 '묶음 위쪽 좌표 누락도 화면 증거 배율 100%'
 . (Join-Path $source 'adapters/uia/versions.ps1')
 Assert-Frag (Get-KakaoUiaScaleNotice 1.0) $null '100% 배율은 추가 안내 없음'
-Assert-Frag (Get-KakaoUiaScaleNotice 1.25 '담당 부서') '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '확인하지 않은 배율 안내'
-Assert-Frag (Get-KakaoUiaScaleNotice $null '담당 부서') '확인하지 않은 화면 배율 모름 — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '배율 읽기 실패 안내'
-Assert-Frag (Get-KakaoUiaScaleNotice ([decimal]1.25) '담당 부서') '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' 'Windows PowerShell 5.1의 JSON 소수(decimal) 배율 안내'
+Assert-Frag (Get-KakaoUiaScaleNotice 1.25 '담당 부서') '확인하지 않은 화면 배율 125% — 긴 글 뒤 놓친 구간 안내가 더 자주 날 수 있습니다. 잦으면 담당 부서에게 알려 주세요' '확인하지 않은 배율 안내'
+Assert-Frag (Get-KakaoUiaScaleNotice $null '담당 부서') '확인하지 않은 화면 배율 모름 — 긴 글 뒤 놓친 구간 안내가 더 자주 날 수 있습니다. 잦으면 담당 부서에게 알려 주세요' '배율 읽기 실패 안내'
+Assert-Frag (Get-KakaoUiaScaleNotice ([decimal]1.25) '담당 부서') '확인하지 않은 화면 배율 125% — 긴 글 뒤 놓친 구간 안내가 더 자주 날 수 있습니다. 잦으면 담당 부서에게 알려 주세요' 'Windows PowerShell 5.1의 JSON 소수(decimal) 배율 안내'
 Assert-Frag (Get-KakaoUiaScaleNotice ([decimal]1.0)) $null 'JSON 소수(decimal) 100% 배율은 추가 안내 없음'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     Assert-Frag (Get-KakaoUiaScreenScale ([IntPtr]::Zero)) $null '맥에서 배율 읽기는 실패하지 않고 모름'

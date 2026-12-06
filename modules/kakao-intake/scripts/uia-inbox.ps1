@@ -95,11 +95,10 @@ function Get-KakaoUiaPair {
 }
 
 # 100% 배율과 기본 글자 크기의 실측 근거(다른 사람 글 조각은 미실측).
-# 항목                    | 화면 점 | 연결 상한(실효 배율 s, 하한은 모두 -2)
-# 묶음 높이               | 39, 45, 40 | 빠진 묶음 최소 39*s
-# 묶음 앞 정상 간격       | 0, 5   | 묶음끼리 7*s+2
-# 조각 다음 묶음 간격     | 7, 32  | 한쪽이라도 조각이면 38*s+2
-# 조각 사이 최대 간격     | 38     | 빠진 조각 최소 46*s
+# 묶음 높이는 39, 45, 40이다. 묶음 앞 정상 간격은 0, 5이며 조각 다음 묶음은 7, 32다.
+# 조각 사이 최대 간격은 38이다. 다른 배율과 UIA 좌표 단위는 확인하지 않았다.
+# 배율로 상한을 늘리면 빠진 글을 가릴 수 있으므로 묶음끼리 9, 조각 포함 40으로 고정한다.
+# 반올림 여유는 하한 -2, 상한 +2다.
 # 좌표와 시각 연결만 검사하며 본문은 추측하지 않는다.
 function Test-KakaoUiaCoordinate {
     param($Value)
@@ -107,30 +106,11 @@ function Test-KakaoUiaCoordinate {
     return -not ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value))
 }
 
-function Get-KakaoUiaEffectiveScale {
-    param([object[]]$Rows, $ScreenScale)
-    $windowScale = 1.0
-    if ((Test-KakaoUiaCoordinate $ScreenScale) -and $ScreenScale -gt 0) { $windowScale = [double]$ScreenScale }
-    # UIA가 100% 단위 좌표를 줄 수도 있다. 같은 화면의 가장 작은 묶음 높이로 상한을 제한한다.
-    $minimum = [double]::PositiveInfinity
-    foreach ($row in $Rows) {
-        if ((Get-KakaoField $row 'fragment' $false) -eq $true) { continue }
-        $top = Get-KakaoField $row 'screen_top'; $height = Get-KakaoField $row 'screen_height'
-        if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $height) -or $height -le 0) { return [Math]::Min($windowScale, 1.0) }
-        $minimum = [Math]::Min($minimum, [double]$height)
-    }
-    $evidence = 1.0
-    if (-not [double]::IsPositiveInfinity($minimum)) { $evidence = $minimum / 39.0 }
-    return [Math]::Min($windowScale, $evidence)
-}
-
 function Get-KakaoUiaGapLimit {
     param($Before, $Row)
-    $scale = Get-KakaoField $Row 'screen_scale_effective'
-    if (-not (Test-KakaoUiaCoordinate $scale) -or $scale -le 0) { $scale = 1.0 }
     $maximum = 7.0
     if ((Get-KakaoField $Before 'fragment' $false) -eq $true -or (Get-KakaoField $Row 'fragment' $false) -eq $true) { $maximum = 38.0 }
-    return ($maximum * [double]$scale + 2.0)
+    return ($maximum + 2.0)
 }
 
 function Test-KakaoUiaContinuousRows {
@@ -269,11 +249,8 @@ function Update-KakaoUiaRoom {
     if ($PSBoundParameters.ContainsKey('ScreenScale')) {
         foreach ($row in $Rows) { $row | Add-Member -NotePropertyName screen_scale -NotePropertyValue $ScreenScale -Force }
     }
-    $windowScale = $ScreenScale
-    if (-not $PSBoundParameters.ContainsKey('ScreenScale') -and $Rows.Count -gt 0) { $windowScale = Get-KakaoField $Rows[0] 'screen_scale' }
-    $effectiveScale = Get-KakaoUiaEffectiveScale $Rows $windowScale
-    foreach ($row in $Rows) { $row | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue $effectiveScale -Force }
-    $State | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue $effectiveScale -Force
+    # 이전 결과를 읽는 도구와 호환되도록 필드는 남기되 계산에는 쓰지 않는다.
+    $State | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue 1.0 -Force
     # 읽지 못한 글과 읽지 않음 표시는 앞뒤를 연결하는 증거로 쓰지 않는다.
     $readable = @($Rows | Where-Object { $_.screen_kind -cnotin @('unread', 'unreadable') })
     # 삭제 표시는 시각과 보낸 사람이 없어 기준 글로 쓰지 않고 자리만 기억한다.

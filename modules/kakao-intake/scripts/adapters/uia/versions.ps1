@@ -47,5 +47,5 @@ function Get-KakaoUiaScaleNotice {
     if ($Scale -eq 1.0) { return $null }
     $label = '모름'
     if ($null -ne $Scale -and $Scale -gt 0) { $label = ([Math]::Round(100.0 * [double]$Scale, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + '%') }
-    return "확인하지 않은 화면 배율 $label — 놓친 구간 안내가 잦으면 ${Contact}에게 알려 주세요"
+    return "확인하지 않은 화면 배율 $label — 긴 글 뒤 놓친 구간 안내가 더 자주 날 수 있습니다. 잦으면 ${Contact}에게 알려 주세요"
 }

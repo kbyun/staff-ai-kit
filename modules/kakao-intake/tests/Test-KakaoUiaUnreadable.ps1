@@ -214,15 +214,15 @@ if ([IO.File]::Exists((Join-Path $PSScriptRoot 'fail'))) { throw '합성 화면 
     Assert-F16 $first.rooms[0].version_notice $null '정상 버전으로 시작'
     Assert-F16 $first.rooms[0].screen_scale $null '배율 모름도 수집 계속'
     Assert-F16 $first.rooms[0].screen_scale_effective 1.0 '배율 모름의 실효 배율을 결과에 기록'
-    Assert-F16 $first.rooms[0].scale_notice '확인하지 않은 화면 배율 모름 — 놓친 구간 안내가 잦으면 교육 운영팀에게 알려 주세요' '모르는 배율과 문의처 안내'
+    Assert-F16 $first.rooms[0].scale_notice '확인하지 않은 화면 배율 모름 — 긴 글 뒤 놓친 구간 안내가 더 자주 날 수 있습니다. 잦으면 교육 운영팀에게 알려 주세요' '모르는 배율과 문의처 안내'
     Write-F16Versions $known 1.25
     Write-F16View @($a, $cases[0], $cases[1], $cases[1])
     & (Join-Path $scripts 'collector-run.ps1') -WorkDir $root
     & (Join-Path $scripts 'collector-run.ps1') -WorkDir $root
     $second = Invoke-F16Intake
     Assert-F16 $second.rooms[0].screen_scale 1.25 '배율 메타데이터 전달'
-    Assert-F16 $second.rooms[0].screen_scale_effective (40.0 / 39.0) '100% 좌표에서는 창 배율보다 작은 화면 증거 배율을 결과에 기록'
-    Assert-F16 $second.rooms[0].scale_notice '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 교육 운영팀에게 알려 주세요' '배율 안내 전달'
+    Assert-F16 $second.rooms[0].screen_scale_effective 1.0 '창 배율과 무관하게 실효 배율은 100%로 기록'
+    Assert-F16 $second.rooms[0].scale_notice '확인하지 않은 화면 배율 125% — 긴 글 뒤 놓친 구간 안내가 더 자주 날 수 있습니다. 잦으면 교육 운영팀에게 알려 주세요' '배율 안내 전달'
     Assert-F16 $second.unreadable_count 2 '같은 내용의 모르는 글 두 건 보존'
     Assert-F16 $second.rooms[0].unreadable_count 2 '수집기가 남긴 읽기 불가 건수'
     Assert-F16 $second.rooms[0].unreadable_notice '읽지 못한 글 2건 — 카톡에서 직접 확인해 주세요' '직원 안내'
