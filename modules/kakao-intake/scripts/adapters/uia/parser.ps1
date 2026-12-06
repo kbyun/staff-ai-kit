@@ -15,13 +15,15 @@ $script:KakaoUiaAttachmentLabels = @(
 )
 
 function New-KakaoUiaUnreadable {
-    param($Item, [string]$Reason, $Minute = $null)
+    param($Item, [string]$Reason, $Minute = $null, [string]$KnownSender = '')
     # 읽지 못한 본문과 이름을 추측하거나 결과 본문에 옮기지 않는다.
     # 읽은 사람 수와 리액션 수는 바뀌므로 같은 글을 다시 세지 않게 식별값에서 뺀다.
     $stable = [regex]::Replace([string]$Item.name, ', (?:읽지 않음 [0-9]+|리액션 [0-9]+개?)(?=, |\z)', '')
     [pscustomobject]@{
         kind = 'unreadable'; type = 'unreadable'; sender = '[확인 필요]'; text = '읽지 못한 글'
         date = $null; minute = $Minute; unreadable_reason = $Reason
+        unreadable_family = if ($Reason -ceq 'unrecognized_body_or_sender' -and (Get-KakaoField $Item 'full_view' $false) -eq $true) { 'folded' } else { $null }
+        unreadable_sender = if ($KnownSender -and $KnownSender -cne '답장' -and $KnownSender -notmatch '[,，\p{C}]') { Get-KakaoHash $KnownSender } else { $null }
         unreadable_id = Get-KakaoHash $stable ([string]$Item.value) $Reason
     }
 }
@@ -286,7 +288,7 @@ function ConvertFrom-KakaoUiaItem {
     }
     if ($null -eq $sender) { return New-KakaoUiaUnreadable $Item 'unrecognized_body_or_sender' $clock }
     if ($type -ceq 'user' -and $sender.Length -gt 0 -and $fullView) {
-        return New-KakaoUiaUnreadable $Item 'folded_other_message' $clock
+        return New-KakaoUiaUnreadable $Item 'folded_other_message' $clock $sender
     }
     if ($sender.Length -eq 0) {
         $sender = '[나]'
@@ -398,7 +400,7 @@ function ConvertFrom-KakaoUiaPieceGroup {
     $truncated = $false
     if ($Group.full) {
         # 접힌 글 조각: 내 글의 본문이 '...'로 끝날 때만 앞부분을 잘린 내 글로 쓴다. 묶인 글과 같은 앞부분이 된다.
-        if ($sender.Length -gt 0) { return New-KakaoUiaUnreadable $stand 'folded_other_message' $minute }
+        if ($sender.Length -gt 0) { return New-KakaoUiaUnreadable $stand 'folded_other_message' $minute $sender }
         if (-not $IncludeFoldedSelf -or $body.Length -le 3 -or -not $body.EndsWith('...', [StringComparison]::Ordinal)) {
             return New-KakaoUiaUnreadable $stand 'folded_fragment' $minute
         }
@@ -654,6 +656,8 @@ function ConvertFrom-KakaoUiaItems {
             room = $Room; sender = $row.sender; time = $time.ToString('o'); text = $row.text
             raw_id = $fingerprint; message_type = $row.type; time_source = $source
             unreadable_reason = Get-KakaoField $row 'unreadable_reason'
+            unreadable_sender = Get-KakaoField $row 'unreadable_sender'
+            unreadable_family = Get-KakaoField $row 'unreadable_family'
             occurrence = $occurrences[$fingerprint]; screen_kind = $row.kind; full_view = (Get-KakaoField $row 'full_view' $false) -eq $true
             truncated = (Get-KakaoField $row 'truncated' $false) -eq $true
             edited = (Get-KakaoField $row 'edited' $false) -eq $true

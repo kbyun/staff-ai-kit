@@ -201,6 +201,7 @@ try {
         foreach ($state in $consumedUia) {
             $state.pending = @()
             $state | Add-Member -NotePropertyName changed_unconfirmed_count -NotePropertyValue 0 -Force
+            $state | Add-Member -NotePropertyName unreadable_repeat_possible -NotePropertyValue $false -Force
             # 누락 차단은 경고 전달만으로 풀지 않는다. 사람이 확인한 뒤 별도 점검 기록을 남긴다.
         }
         Save-KakaoUiaInbox $paths $inbox

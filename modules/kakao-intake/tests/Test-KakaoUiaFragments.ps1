@@ -852,4 +852,208 @@ foreach ($mode in @('last', 'overlap', 'date')) {
     Assert-Frag $s.changed_unconfirmed_count 1 '같은 화면의 변경 안내는 누적하지 않음'
 }
 
+
+# 17. R5: 기준 없는 첫 화면은 안내만 남긴다. 첫 정상 화면도 후보가 아닌 기준이다.
+function D-TalkH { param([string]$Body, [string]$Clock, [double]$Top, [double]$Height, [string]$Sender = '')
+    $parts = @(); if ($Sender) { $parts += $Sender }; $parts += $Body; $parts += '읽지 않음 1'; $parts += "오전 $Clock"
+    D-Message ($parts -join ', ') @((F-Body $Body $Top), (New-Node 3 "오전 $Clock")) $Top $Height }
+function D-OtherFolded { param([string]$Sender, [string]$Prefix, [string]$Clock, [double]$Top, [double]$Height = 126)
+    D-Message "$Sender, $Prefix, 오전 $Clock" @((F-Body ($Prefix + '...') $Top -Left 1060 -Width 243 -Height 66), (New-Node 3 '전체보기' -Invoke)) $Top $Height }
+# 같은 글의 조각 모양: 프로필, 이름, 본문, 전체보기, 시각.
+function F-OtherFolded { param([string]$Sender, [string]$Prefix, [string]$Clock, [double]$Top)
+    F-Profile $Top; F-Name $Sender $Top
+    F-Body ($Prefix + '...') ($Top + 22) -Left 1060 -Width 243 -Height 66
+    New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() ($Top + 70) 1070 50 15
+    F-Time $Clock ($Top + 75) }
+
+
+foreach ($mode in @('unreadable', 'deleted', 'empty', 'legacy', 'resume')) {
+    $s = New-State
+    if ($mode -ceq 'legacy') { $s.started = $true }
+    if ($mode -ceq 'resume') { $s.gap = $false; $s.floor = $now.AddHours(-2).ToString('o') }
+    $first = @((D-OtherFolded '홍길동' '합성 접힌 안내 앞부분' '9:30' 200))
+    if ($mode -ceq 'deleted') { $first = @((D-Deleted 300)) }
+    if ($mode -ceq 'empty') { $first = @() }
+    Step-State $s $first
+    Assert-Frag $s.started $false "읽은 기준 없는 시작은 보류 $mode"
+    Assert-Frag @($s.pending | Where-Object { $_.screen_kind -cne 'unreadable' }).Count 0 '기준 전 정상 발신 후보 없음'
+    $expectedUnreadable = [int]($mode -cnotin @('deleted', 'empty'))
+    Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count $expectedUnreadable '기준 없어도 읽지 못한 글은 알림'
+    $s.pending = @()
+    Step-State $s $first
+    Assert-Frag $s.pending.Count 0 '기준 없는 같은 화면은 다시 세지 않음'
+    Step-State $s @((D-TalkH '장소가 어디인가요' '8:10' 100 45 '김영희'), (D-OtherFolded '홍길동' '합성 접힌 안내 앞부분' '9:30' 145))
+    Assert-Frag $s.started $true '처음 읽은 정상 글로 기준 시작'
+    Assert-Frag $s.pending.Count 0 '처음 읽힌 옛 질문도 기준만 됨'
+}
+$s = New-State
+Step-State $s @((D-OtherFolded '홍길동' '합성 접힌 안내 앞부분' '9:30' 155))
+$s.pending = @()
+$baseline = @((D-OtherFolded '홍길동' '합성 접힌 안내 앞부분' '9:30' 155), (D-TalkH '장소가 어디인가요' '9:40' 281 45 '김영희'))
+Step-State $s $baseline
+Assert-Frag $s.pending.Count 0 'E1c 첫 정상 글도 기준만 됨'
+Step-State $s ($baseline + @(D-TalkH '다음 준비물도 알려 주세요' '9:41' 326 45 '김영희'))
+Assert-Frag $s.pending.Count 1 'E1c 기준 뒤 진짜 새 글 수집'
+Assert-Frag (Test-KakaoDraftOnly $s.pending[0]) $false 'E1c 기준 뒤 정상 질문은 후보 가능'
+
+# 같은 기준, 순서, 분과 호환되는 종류를 일대일로 맞춘다. 새 행 하나가 더 생기면 한 건 더 센다.
+foreach ($extra in @($false, $true)) {
+    $s = New-State
+    Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+    $view = @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' 145))
+    Step-State $s $view
+    Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 'B1 새 읽기 불가 한 건'
+    $s.pending = @()
+    # 저장과 다시 읽기(소수 좌표는 decimal) 뒤에도 새 필드가 유지된다.
+    $s = $s | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    Step-State $s $view
+    Assert-Frag $s.pending.Count 0 'B1 같은 묶음 다시 세지 않음'
+    $s.pending = @()
+    $next = @(F-Mine '오늘 일정 안내 드립니다' -200 '9:01') + @(F-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' -161)
+    $newTop = -40
+    if ($extra) {
+        $next += F-OtherFolded '홍길동' '진짜 새로 온 별도 긴 글입니다' '9:02' -55
+        $newTop = 66
+    }
+    $next += D-Folded '내가 길게 쓴 합성 안내 앞부분' '9:03' $newTop
+    Step-State $s $next
+    Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count ([int]$extra) 'B1 모양 변화는 제외하고 같은 분에 더 온 새 글은 셈'
+    Assert-Frag (Get-KakaoField $s 'unreadable_repeat_possible' $false) $true '모양이 바뀐 글은 건수 대신 같은 글일 수 있다는 안내'
+    Assert-Frag $s.gap $false 'B1 연속성 판정 유지'
+    $s.pending = @()
+    Step-State $s $next
+    Assert-Frag $s.pending.Count 0 '조각으로 바뀐 뒤 반복도 중복 없음'
+}
+# 다른 분, 다른 사유, 확인한 보낸 쪽이 다르면 처음 보는 행을 숨기지 않는다.
+$before = [pscustomobject]@{id='old';anchor='base';ordinal=1;unique=$true;minute='2026-12-06T09:02';sender='sender-a';family='folded';unreadable=$true}
+foreach ($different in @('minute','sender','family','ordinal','anchor')) {
+    $after = $before.PSObject.Copy(); $after.id = 'new'
+    $after | Add-Member -NotePropertyName index -NotePropertyValue 1
+    if ($different -ceq 'ordinal') { $after.ordinal = 2 } else { $after.$different = 'different' }
+    Assert-Frag (Find-KakaoUiaRepeatedUnreadable @($before) @($after)).Count 0 "다른 행은 숨기지 않음 $different"
+}
+# 같은 분의 같은 모양이라도 기준 글 뒤 새 자리에 더해졌으면 한 건 더 알린다.
+$s = New-State
+$view = @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' 145))
+Step-State $s @($view[0]); Step-State $s $view; $s.pending = @()
+$next = $view + @(D-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' 271)
+Step-State $s $next
+Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '같은 분 같은 모양 두 번째 행도 새로 셈'
+$s.pending = @()
+Step-State $s ($next + @(D-TalkH '두 번째 기준 안내입니다' '9:02' 397 45))
+$s.pending = @()
+Step-State $s ($next + @((D-TalkH '두 번째 기준 안내입니다' '9:02' 397 45), (D-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' 442)))
+Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '같은 분 같은 모양도 새 기준 뒤 새 글은 숨기지 않음'
+# 옛 버전에서 잘못 남긴 기준 없는 정상 대기 글도 발신 후보가 되지 않는다.
+$s = New-State; $s.started = $true
+$s.pending = @(New-KakaoUiaPending @(Read-View @(D-TalkH '장소가 어디인가요' '8:10' 100 45 '김영희'))[0] ([DateTimeOffset]::UtcNow.ToString('o')) $false)
+Step-State $s @()
+Assert-Frag (Test-KakaoDraftOnly $s.pending[0]) $true '옛 빈 기준 상태의 정상 대기 글도 후보 아님'
+# P1: 마지막 사진 기준을 잃는 놓침은 남기되 사진 자체를 새 읽기 불가로 세지 않는다.
+foreach ($keptLast in @($false, $true)) {
+    $s = New-State
+    Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+    $view = @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-Message '사진, 묶어보내기 3장, 읽지 않음 1, 오전 9:02' @(F-Images 145) 145 260))
+    if ($keptLast) { $view += D-TalkH '사진 올렸습니다 확인해 주세요' '9:02' 405 39 }
+    Step-State $s $view; $s.pending = @()
+    $next = @(F-Mine '오늘 일정 안내 드립니다' -330 '9:01') + @(F-Images -291) + @(F-One -60) + @(F-Time '9:02' -58)
+    if ($keptLast) {
+        $next = @(F-Mine '오늘 일정 안내 드립니다' -369 '9:01') + @(F-Images -330) + @(F-Mine '사진 올렸습니다 확인해 주세요' -73 '9:02')
+    }
+    $next += D-Folded '내가 길게 쓴 합성 안내 앞부분' '9:03' -34
+    Step-State $s $next
+    Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 0 'P1 사진 조각을 새 읽기 불가로 다시 세지 않음'
+    Assert-Frag $s.gap (-not $keptLast) 'P1 기준 상실은 놓침, P1c는 정상 연결'
+}
+
+# 실제 intake 경로도 시험 모드와 발신 예외를 둔 임시 사본으로 확인한다.
+$ErrorActionPreference = 'Stop'
+$results = @()
+# Actual intake with synthetic nodes only. Configuration off, test mode true, send replaced with throw in a temporary copy.
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('review-f16-integration-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $scriptCopy = Join-Path $tempRoot 'scripts'
+    $null = [IO.Directory]::CreateDirectory($tempRoot)
+    Copy-Item -LiteralPath $source -Destination $scriptCopy -Recurse
+    $uia = Join-Path $scriptCopy 'adapters/uia'
+    [IO.File]::AppendAllText((Join-Path $uia 'window.ps1'), @'
+
+function Get-KakaoUiaRoom { param($Room) return $global:ReviewScreen }
+function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
+'@, [Text.UTF8Encoding]::new($true))
+    [IO.File]::WriteAllText((Join-Path $uia 'send.ps1'), "throw 'Review: send prohibited'", [Text.UTF8Encoding]::new($true))
+    function D-OtherFolded { param([string]$Sender, [string]$Prefix, [string]$Clock, [double]$Top, [double]$Height = 126)
+        D-Message "$Sender, $Prefix, 오전 $Clock" @((F-Body ($Prefix + '...') $Top -Left 1060 -Width 243 -Height 66), (New-Node 3 '전체보기' -Invoke)) $Top $Height }
+    function F-OtherFolded { param([string]$Sender, [string]$Prefix, [string]$Clock, [double]$Top)
+        F-Profile $Top; F-Name $Sender $Top
+        F-Body ($Prefix + '...') ($Top + 22) -Left 1060 -Width 243 -Height 66
+        New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() ($Top + 70) 1070 50 15
+        F-Time $Clock ($Top + 75) }
+    foreach ($case in @('E1','E2','E1c','B1')) {
+        $work = Join-Path $tempRoot $case
+        $org = Join-Path $work '기관설정/카톡'
+        $null = [IO.Directory]::CreateDirectory($org)
+        $null = [IO.Directory]::CreateDirectory((Join-Path $work '지식'))
+        Write-KakaoAtomic (Join-Path $org '방목록.json') (ConvertTo-Json -InputObject @{auto_reply_enabled=$false; rooms=@(@{name=$room; members=2; adapter='uia'; auto_reply=$false})} -Depth 8)
+        $paths = Get-KakaoPaths $work
+        $null = [IO.Directory]::CreateDirectory((Split-Path $paths.Local))
+        Write-KakaoAtomic $paths.Local '{"test_mode":true}'
+        $clockNow = [DateTimeOffset]::Now
+        $fence = [string][char]96 * 3
+        $meta = @{ id='review-notice'; approved=$true; valid_from=$clockNow.AddDays(-1).ToString('o'); valid_until=$clockNow.AddDays(1).ToString('o') }
+        Write-KakaoAtomic (Join-Path $work '지식/공지.md') "$($fence)kakao-notice-json`n$(ConvertTo-Json -InputObject $meta -Compress)`n$fence`n`n장소: ○○센터 본관`n"
+        $rule = @{id='review-place'; approved=$true; type='place'; room=$room; questions=@('장소가 어디인가요?'); answer=@{value='○○센터 본관'}; notice_file='지식/공지.md'; notice_id='review-notice'; notice_line_number=5; notice_line='장소: ○○센터 본관'; reply_template='{공지원문}'; valid_from=$clockNow.AddHours(-12).ToString('o'); valid_until=$clockNow.AddHours(12).ToString('o')}
+        Write-KakaoAtomic (Join-Path $org '자동답장_기준.md') "$($fence)kakao-auto-reply-json`n$(ConvertTo-Json -InputObject @{rules=@($rule)} -Depth 8)`n$fence`n"
+        $screens = @()
+        if ($case -ceq 'E1') {
+            # 첫 기준 화면에는 다른 사람의 접힌 긴 글(읽지 못한 글)만 있다. 다음에 직원이 창을 늘리거나 위로 올려 예전 질문이 보인다.
+            $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 200))
+            $screens += ,@((D-TalkH '장소가 어디인가요?' '8:10' 100 45 '김영희'), (D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 145))
+        } elseif ($case -ceq 'E2') {
+            $screens += ,@((D-Deleted 300))
+            $screens += ,@((D-TalkH '장소가 어디인가요?' '8:10' 255 45 '김영희'), (D-Deleted 300))
+        } elseif ($case -ceq 'E1c') {
+            $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 200))
+            $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 155), (D-TalkH '장소가 어디인가요?' '9:40' 281 45 '김영희'))
+            $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 155), (D-TalkH '장소가 어디인가요?' '9:40' 281 45 '김영희'), (D-TalkH '장소가 어디인가요?' '9:41' 326 45 '김영희'))
+        } else {
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
+            $third = @(); $third += F-Mine '오늘 일정 안내 드립니다' -200 '9:01'; $third += F-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' -161; $third += D-Folded '내가 길게 쓴 공지 앞부분입니다' '9:03' -40
+            $screens += ,$third
+        }
+        $runs = @()
+        foreach ($screen in $screens) {
+            $global:ReviewScreen = New-Target $screen
+            $out = ConvertFrom-KakaoJson (& (Join-Path $scriptCopy 'intake.ps1') -WorkDir $work)
+            $receipt = Read-KakaoJson (Join-Path $paths.State 'current-intake.json')
+            $messages = @(Read-KakaoJsonLines $out.messages_path)
+            $question = @($messages | Where-Object { $_.text -ceq '장소가 어디인가요?' })[0]
+            $policy = 'not_collected'
+            if ($null -ne $question) { $policy = (Get-KakaoReply $paths $question 'review-place' $clockNow).reason }
+            $runs += [pscustomobject]@{ gap = $out.rooms[0].gap; new = $out.rooms[0].new; unreadable_count = $out.rooms[0].unreadable_count; unreadable_notice = $out.rooms[0].unreadable_notice; receipt_candidates = @($receipt.new_hashes).Count; policy_reason = $policy; reason = $out.rooms[0].reason; texts = @($messages | ForEach-Object { $_.text }) }
+        }
+        if ($case -cin @('E1','E2','E1c')) {
+            Assert-Frag $runs[0].reason.Contains('아직 기준으로 삼을 글이 화면에 없습니다') $true '기준이 없을 때 사실대로 안내'
+            Assert-Frag $runs[0].reason.Contains('마지막 글을 기준으로 삼았습니다') $false '없는 기준을 있다고 안내하지 않음'
+            Assert-Frag $runs[1].receipt_candidates 0 '첫 정상 읽기의 후보 0'
+            Assert-Frag ($runs[1].policy_reason -ceq 'eligible') $false '예전 질문은 규칙 적격 아님'
+            Assert-Frag $runs[1].new 0 '첫 정상 읽기는 기준만'
+            if ($case -ceq 'E1c') {
+                Assert-Frag $runs[2].receipt_candidates 1 '기준 뒤 실제 새 질문의 후보 1'
+                Assert-Frag $runs[2].policy_reason 'eligible' '기준 뒤 실제 새 질문의 규칙 적격'
+            }
+        } else {
+            Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1,0,0' 'B1 통합 회차별 읽기 불가 수'
+            Assert-Frag @($messages | Where-Object { $_.message_type -ceq 'unreadable' }).Count 1 'B1 결과 파일에 같은 읽기 불가 글 한 줄만'
+            Assert-Frag $runs[3].reason.Contains('앞서 알린 읽지 못한 글과 같은 글일 수 있습니다') $true 'B1 통합 중복 가능성 안내'
+        }
+        $results += [pscustomobject]@{ case = ($case + '_integration'); runs = $runs }
+    }
+} finally {
+    Remove-Variable ReviewScreen -Scope Global -ErrorAction SilentlyContinue
+    if ([IO.Directory]::Exists($tempRoot)) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+}
+
 "통과: $checks 개 확인. 화면 밖 조각 묶기, 읽지 못한 글 다시 세지 않기, 답장, 공지 등록, 투표, 시각 없는 행과 답장·수정 중 발신 멈춤을 합성 화면으로 확인했습니다."

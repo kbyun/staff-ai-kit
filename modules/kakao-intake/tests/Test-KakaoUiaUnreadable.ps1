@@ -84,13 +84,14 @@ Assert-F16 $state.pending.Count 1 '읽기 불가만 보인 새 행을 보관'
 Update-KakaoUiaRoom $state @(Read-F16View $room @($a, $cases[0], $b) $now)
 Assert-F16 @($state.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '기준이 다시 보여도 읽기 불가 중복 없음'
 Assert-F16 $state.gap $true '기준이 다시 보여도 사람 확인 전 차단 유지'
-# 반대 시험: 읽기 불가만 있던 첫 기준선 뒤에는 정상 글부터 정리한다.
+# 읽기 불가만 있으면 기준을 잡지 않고 알린다. 처음 보인 정상 글은 기준으로만 삼는다.
 $state = New-F16State
 Update-KakaoUiaRoom $state @(Read-F16View $room @($cases[0]) $now)
 Update-KakaoUiaRoom $state @(Read-F16View $room @($cases[0], $b) $now)
 Assert-F16 $state.gap $false '처음 읽은 화면의 읽기 불가는 놓침 아님'
 Assert-F16 $state.pending.Count 1 '읽기 불가만 있던 기준선의 중복 없음'
-Assert-F16 $state.pending[0].message_type 'user' '첫 정상 글 보존'
+Assert-F16 $state.pending[0].message_type 'unreadable' '기준 없는 첫 화면의 읽기 불가 안내만 보존'
+Assert-F16 $state.started $true '첫 정상 글에서 기준 시작'
 $photo = @(Read-F16View $room @((New-F16Item '홍길동, 사진, 오전 9:01')) $now)
 Assert-F16 $photo[0].message_type 'attachment' '확인된 사진 표시만 첨부'
 Assert-F16 $photo[0].text '사진' '확인된 사진 문구'

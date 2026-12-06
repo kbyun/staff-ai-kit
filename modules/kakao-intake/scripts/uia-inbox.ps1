@@ -244,6 +244,79 @@ function Set-KakaoUiaLatest {
     if ($AnchorTime -gt $reported) { $State.latest = $AnchorTime.ToString('o') }
 }
 
+# 중복 안내용 관찰 기록이다. 연결 확인과 발신 허용의 근거로는 쓰지 않는다.
+function Get-KakaoUiaObservationFamily {
+    param($Row)
+    if ($Row.message_type -ceq 'attachment') {
+        if ($Row.text -cmatch '^사진(?: [0-9]+장)?$') { return 'images' }
+        return ('attachment:' + $Row.text)
+    }
+    if ((Get-KakaoField $Row 'unreadable_family') -ceq 'folded') { return 'folded' }
+    $reason = [string](Get-KakaoField $Row 'unreadable_reason')
+    if ($reason -cin @('folded_other_message', 'folded_fragment')) { return 'folded' }
+    if ($reason -ceq 'fragment_images_count_unknown') { return 'images' }
+    if ($reason -cin @('unrecognized_body_or_sender', 'unrecognized_label', 'unrecognized_time', 'unknown_empty_body',
+        'unknown_universal', 'multiple_body_edits', 'ungrouped_message', 'fragment_without_body',
+        'fragment_sender_unknown', 'fragment_time_unknown', 'fragment_conflict')) { return 'unknown' }
+    return $reason
+}
+
+function Get-KakaoUiaObservations {
+    param([object[]]$Rows)
+    $anchor = ''; $ordinal = 0; $unique = $true
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $row = $Rows[$i]
+        $ordinal++
+        if ($row.screen_kind -ceq 'unreadable' -or $row.message_type -ceq 'attachment') {
+            $minute = $null
+            if ($row.time_source -cin @('observed', 'uia_inferred_date')) { $minute = (ConvertTo-KakaoTime $row.time).ToString('yyyy-MM-ddTHH:mm') }
+            $sender = Get-KakaoField $row 'unreadable_sender'
+            if ($row.screen_kind -cne 'unreadable') { $sender = Get-KakaoHash $row.sender }
+            [pscustomobject]@{
+                index = $i; id = $row.raw_id; anchor = $anchor; ordinal = $ordinal; unique = $unique
+                minute = $minute; sender = $sender; family = Get-KakaoUiaObservationFamily $row
+                unreadable = $row.screen_kind -ceq 'unreadable'
+            }
+        }
+        if ($row.screen_kind -cnotin @('unread', 'unreadable', 'deleted')) {
+            $anchor = $row.raw_id; $ordinal = 0
+            $unique = @($Rows | Where-Object { [string]::Equals($_.raw_id, $anchor, [StringComparison]::Ordinal) }).Count -eq 1
+        }
+    }
+}
+
+function Find-KakaoUiaRepeatedUnreadable {
+    param([object[]]$Before, [object[]]$Current)
+    $used = @{}; $matched = @{}
+    # 같은 식별값을 먼저 한 번씩 소비한다. 같은 분에 같은 글이 하나 더 와도 숨기지 않는다.
+    foreach ($now in @($Current | Where-Object { $_.unreadable })) {
+        for ($j = 0; $j -lt $Before.Count; $j++) {
+            if ($used.ContainsKey($j) -or -not $Before[$j].unreadable -or
+                -not [string]::Equals($Before[$j].id, $now.id, [StringComparison]::Ordinal)) { continue }
+            $oldAnchor = Get-KakaoField $Before[$j] 'anchor'
+            if ($oldAnchor -and $now.anchor -and $oldAnchor -cne $now.anchor) { continue }
+            $oldMinute = Get-KakaoField $Before[$j] 'minute'; $oldSender = Get-KakaoField $Before[$j] 'sender'
+            if ($oldMinute -and $now.minute -and $oldMinute -cne $now.minute) { continue }
+            if ($oldSender -and $now.sender -and $oldSender -cne $now.sender) { continue }
+            $used[$j] = $true; $matched[$now.index] = $false; break
+        }
+    }
+    foreach ($now in @($Current | Where-Object { $_.unreadable })) {
+        if ($matched.ContainsKey($now.index)) { continue }
+        for ($j = 0; $j -lt $Before.Count; $j++) {
+            if ($used.ContainsKey($j)) { continue }
+            $old = $Before[$j]
+            if (-not $old.unique -or -not $now.unique -or $old.anchor -cne $now.anchor -or $old.ordinal -ne $now.ordinal -or
+                $old.family -cne $now.family) { continue }
+            if ($old.minute -and $now.minute -and $old.minute -cne $now.minute) { continue }
+            if ($old.sender -and $now.sender -and $old.sender -cne $now.sender) { continue }
+            # 같은 기준 뒤의 같은 자리다. 모양이 바뀌었거나 시각·보낸 쪽이 모르면 건수 대신 안내한다.
+            $used[$j] = $true; $matched[$now.index] = $true; break
+        }
+    }
+    return $matched
+}
+
 function Update-KakaoUiaRoom {
     param($State, [object[]]$Rows, $ScreenScale = $null)
     if ($PSBoundParameters.ContainsKey('ScreenScale')) {
@@ -271,6 +344,19 @@ function Update-KakaoUiaRoom {
     $savedPlaces = Get-KakaoField $State 'places'
     $previousPlaces = @()
     if ($null -ne $savedPlaces) { $previousPlaces = @($savedPlaces) }
+    $previousObservations = Get-KakaoField $State 'unreadable_places' @()
+    # 새 기록 필드가 없는 옛 상태도 식별값별 개수로 중복만 막는다. 모르는 자리는 맞추지 않는다.
+    if ($previousObservations.Count -eq 0) {
+        $previousObservations = @(foreach ($id in $previousObserved) {
+            [pscustomobject]@{ id = $id; unreadable = $true; unique = $false }
+        })
+    }
+    $observations = @(Get-KakaoUiaObservations $Rows)
+    $repeatedUnreadable = Find-KakaoUiaRepeatedUnreadable $previousObservations $observations
+    $State | Add-Member -NotePropertyName unreadable_places -NotePropertyValue $observations -Force
+    if (@($repeatedUnreadable.Values | Where-Object { $_ -eq $true }).Count -gt 0) {
+        $State | Add-Member -NotePropertyName unreadable_repeat_possible -NotePropertyValue $true -Force
+    }
     $latest = [DateTimeOffset]::MinValue
     if ($anchors.Count -gt 0) { $latest = ConvertTo-KakaoTime $anchors[-1].time }
 
@@ -281,8 +367,22 @@ function Update-KakaoUiaRoom {
     $unverified = $order -ceq 'tree' -or ($order -ceq 'screen' -and (Get-KakaoField $State 'screen_order') -ceq 'tree')
     if ($null -ne $order) { $State | Add-Member -NotePropertyName screen_order -NotePropertyValue $order -Force }
 
-    if (-not $State.started) {
-        $State.started = $true
+    # 옛 버전이 지문 없는 화면을 시작 상태로 저장했어도 새 기준이 생길 때까지 후보를 만들지 않는다.
+    if (-not $State.started -or $State.anchors.Count -eq 0) {
+        foreach ($pending in @($State.pending)) { $pending | Add-Member -NotePropertyName order_unverified -NotePropertyValue $true -Force }
+        $State.started = $fingerprints.Count -gt 0
+        # 기준을 기다리던 뒤에도 화면 안의 떨어진 이웃을 정상 연결로 바꾸지 않는다.
+        if ($null -ne $savedPlaces -and $State.started -and -not (Test-KakaoUiaBridge $Rows 0)) {
+            $State.gap = $true
+        }
+        if (-not $State.started) {
+            $collected = [DateTimeOffset]::UtcNow.ToString('o')
+            for ($i = 0; $i -lt $Rows.Count; $i++) {
+                if ($Rows[$i].screen_kind -ceq 'unreadable' -and -not $repeatedUnreadable.ContainsKey($i)) {
+                    $State.pending = @($State.pending) + @(New-KakaoUiaPending $Rows[$i] $collected $true)
+                }
+            }
+        }
         $State.anchors = $fingerprints
         Set-KakaoUiaLatest $State $latest
         $State | Add-Member -NotePropertyName places -NotePropertyValue $places -Force
@@ -355,11 +455,6 @@ function Update-KakaoUiaRoom {
     if ($missing) {
         # 연결을 확인할 수 없는 화면에서도 새로 보인 읽지 못한 행은 알린다.
         # 이 차이로 본문이나 화면 연결을 추측하지 않는다.
-        $seenUnreadable = @{}
-        foreach ($key in $previousObserved) {
-            if (-not $seenUnreadable.ContainsKey($key)) { $seenUnreadable[$key] = 0 }
-            $seenUnreadable[$key]++
-        }
         # 앞서 본 글보다 위에 있거나 앞서 본 마지막 기준 글보다 이른 시각의 읽지 못한 글은 이미 지나간 자리다.
         # 화면 밖으로 밀린 옛 글이 조각이 되어도 새 「읽지 못한 글」로 다시 세지 않는다.
         $known = @{}
@@ -380,10 +475,7 @@ function Update-KakaoUiaRoom {
                 (Get-KakaoField $Rows[$i + 1] 'edit_confirmed' $false) -eq $true)
             if ($i -lt $knownEnd -and -not $changeBoundary -and -not $lateConflict -and (-not $hasTime -or (ConvertTo-KakaoTime $row.time) -le $oldLatest)) { continue }
             if ($hasTime -and -not $changeBoundary -and -not $lateConflict -and (ConvertTo-KakaoTime $row.time) -lt $oldLatest) { continue }
-            if ($seenUnreadable.ContainsKey($row.raw_id) -and $seenUnreadable[$row.raw_id] -gt 0) {
-                $seenUnreadable[$row.raw_id]--
-                continue
-            }
+            if ($repeatedUnreadable.ContainsKey($i)) { continue }
             $copy = $row.PSObject.Copy()
             $copy.raw_id = [Guid]::NewGuid().ToString('N')
             $copy | Add-Member -NotePropertyName collected_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
@@ -440,19 +532,11 @@ function Update-KakaoUiaRoom {
         $State | Add-Member -NotePropertyName changed -NotePropertyValue $true -Force
         if ($item.action -ceq 'deleted' -or $item.recent) { New-KakaoUiaPending $item.row $collected $unverified }
     })
-    $skipUnreadable = @{}
-    foreach ($key in $previousTail) {
-        if (-not $skipUnreadable.ContainsKey($key)) { $skipUnreadable[$key] = 0 }
-        $skipUnreadable[$key]++
-    }
     $new = @(for ($i = $after + 1; $i -lt $Rows.Count; $i++) {
         $row = $Rows[$i]
         $time = ConvertTo-KakaoTime $row.time
         if ($row.screen_kind -ceq 'unreadable') {
-            if ($skipUnreadable.ContainsKey($row.raw_id) -and $skipUnreadable[$row.raw_id] -gt 0) {
-                $skipUnreadable[$row.raw_id]--
-                continue
-            }
+            if ($repeatedUnreadable.ContainsKey($i)) { continue }
         } elseif ($row.screen_kind -ceq 'deleted') {
             if ($deletedTail -gt 0) { $deletedTail--; continue }
         } elseif ($time -lt $oldLatest -or $time -le $floor -or ($row.screen_kind -ceq 'unread' -and -not $advanced)) { continue }
@@ -490,7 +574,7 @@ function Receive-KakaoUiaRoom {
                 places = @(); changed = $false
             }
         }
-        $result.baseline = -not $state.started
+        $result.baseline = -not $state.started -or $state.anchors.Count -eq 0
         $scale = $null
         if ([IO.File]::Exists(($temp + '.meta.json'))) {
             try { $scale = Get-KakaoField (Read-KakaoJson ($temp + '.meta.json')) 'screen_scale' } catch { }
@@ -526,8 +610,16 @@ function Receive-KakaoUiaRoom {
     if ($result.gap) {
         $warning = "이 구간은 카톡에서 직접 확인해 주세요. 이 방의 자동 답장은 확인할 때까지 멈춥니다. 확인한 뒤 Claude에 '카톡에서 놓친 구간을 확인했어. 새 글 정리를 다시 시작해 줘'라고 요청하세요. 문의: $contact"
         if ($null -eq $result.reason) { $result.reason = $warning } else { $result.reason += " $warning" }
-    } elseif ($result.baseline) {
+    }
+    if ($null -ne $result.state -and -not $result.state.started) {
+        $notice = '아직 기준으로 삼을 글이 화면에 없습니다. 방 창에 읽을 수 있는 글이 보이면 그때부터 정리합니다.'
+        if ($null -eq $result.reason) { $result.reason = $notice } else { $result.reason += " $notice" }
+    } elseif (-not $result.gap -and $result.baseline -and $result.status -ceq 'ok') {
         $result.reason = '현재 화면의 마지막 글을 기준으로 삼았습니다. 다음 새 글부터 정리합니다.'
+    }
+    if ((Get-KakaoField $result.state 'unreadable_repeat_possible' $false) -eq $true) {
+        $notice = '앞서 알린 읽지 못한 글과 같은 글일 수 있습니다'
+        if ($null -eq $result.reason) { $result.reason = $notice } else { $result.reason += " $notice" }
     }
     return [pscustomobject]$result
 }

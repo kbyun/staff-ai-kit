@@ -304,6 +304,31 @@ $receipt
     Assert-Safety $global:SafetyAdapterCalls 0 '최종 gap 검사에서 어댑터 호출 없음'
     Assert-Safety @((Read-KakaoSendHistory $case.Paths).rows).Count 0 '최종 gap 검사에서 예약 생성 없음'
 
+    # R5: 놓침 확인 뒤의 화면이 읽기 불가뿐이어도 기준으로 삼지 않고 안내를 보존한다.
+    $case = New-SafetyCase
+    $inboxPath = Join-Path $case.Paths.State 'uia-inbox.json'
+    $inbox = Read-KakaoJson $inboxPath; $inbox.rooms[0].gap = $true
+    Write-SafetyJson $inboxPath $inbox
+    $unknown = [pscustomobject]@{ room = $case.Room; sender = '[확인 필요]'; time = [DateTimeOffset]::Now.ToString('o'); text = '읽지 못한 글'; raw_id = 'unreadable-after-resume'; message_type = 'unreadable'; time_source = 'observed'; screen_kind = 'unreadable'; unreadable_reason = 'unknown_empty_body' }
+    Write-SafetyView @($unknown)
+    $resumed = ConvertFrom-KakaoJson (& (Join-Path $scripts 'resume-uia-gap.ps1') -WorkDir $case.Work -Room $case.Room -GapReviewed -ReviewNote '합성 누락 구간을 확인하고 기준 없는 화면에서 재개')
+    $state = (Read-KakaoJson $inboxPath).rooms[0]
+    Assert-Safety $state.started $false '재개 뒤 읽은 기준이 없으면 시작하지 않음'
+    Assert-Safety $state.anchors.Count 0 '재개 뒤 없는 기준을 만들지 않음'
+    Assert-Safety $state.pending.Count 1 '재개 뒤 읽기 불가 안내 보존'
+    Assert-Safety $resumed.notice.Contains('아직 기준으로 삼을 글이 화면에 없습니다') $true '재개 결과도 기준 없음 안내'
+    Assert-Safety $resumed.notice.Contains('읽지 못한 글 1건') $true '재개 결과에 읽기 불가 안내'
+    $intake = ConvertFrom-KakaoJson (& (Join-Path $scripts 'intake.ps1') -WorkDir $case.Work)
+    Assert-Safety $intake.unreadable_count 1 '다음 정리에서 보존한 읽기 불가 한 번 전달'
+    Assert-Safety (Read-KakaoJson (Join-Path $case.Paths.State 'current-intake.json')).new_hashes.Count 0 '재개 뒤 기준 없는 읽기의 발신 후보 0'
+    $intake = ConvertFrom-KakaoJson (& (Join-Path $scripts 'intake.ps1') -WorkDir $case.Work)
+    Assert-Safety $intake.unreadable_count 0 '재개 뒤 같은 행을 다시 세지 않음'
+    Write-SafetyView @($case.Base, $unknown)
+    $intake = ConvertFrom-KakaoJson (& (Join-Path $scripts 'intake.ps1') -WorkDir $case.Work)
+    Assert-Safety (Read-KakaoJson (Join-Path $case.Paths.State 'current-intake.json')).new_hashes.Count 0 '재개 뒤 처음 정상 글도 기준만'
+    Assert-Safety (Read-KakaoJson $inboxPath).rooms[0].started $true '재개 뒤 처음 정상 글에서 시작'
+    Assert-Safety $global:SafetyAdapterCalls 0 '재개 시험에서 발신 어댑터 호출 없음'
+
     "통과: $checks 개 확인. 직접 발신 차단, 일회용 예약, 누락 후보 무효화와 점검 후 재개를 합성 화면으로 확인했습니다."
 } finally {
     foreach ($name in @('SafetyWindowCalls','SafetyInvokes','SafetyAdapterCalls','SafetyInput','SafetySend','SafetyMutation','SafetyPermit','SafetyPermitPath','SafetyReplay','SafetyWork','SafetyGapDuringInspect','SafetyInvokeError','SafetySentText')) {
