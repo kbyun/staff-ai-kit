@@ -263,6 +263,8 @@ function Get-KakaoUiaObservationFamily {
 
 function Get-KakaoUiaObservations {
     param([object[]]$Rows)
+    $lastAnchor = -1
+    for ($i = 0; $i -lt $Rows.Count; $i++) { if ($Rows[$i].screen_kind -cnotin @('unread', 'unreadable', 'deleted')) { $lastAnchor = $i } }
     $anchor = ''; $ordinal = 0; $unique = $true
     for ($i = 0; $i -lt $Rows.Count; $i++) {
         $row = $Rows[$i]
@@ -276,6 +278,7 @@ function Get-KakaoUiaObservations {
                 index = $i; id = $row.raw_id; anchor = $anchor; ordinal = $ordinal; unique = $unique
                 minute = $minute; sender = $sender; family = Get-KakaoUiaObservationFamily $row
                 unreadable = $row.screen_kind -ceq 'unreadable'
+                tail = $i -gt $lastAnchor; last_attachment = $i -eq $lastAnchor -and $row.message_type -ceq 'attachment'
             }
         }
         if ($row.screen_kind -cnotin @('unread', 'unreadable', 'deleted')) {
@@ -306,6 +309,8 @@ function Find-KakaoUiaRepeatedUnreadable {
         for ($j = 0; $j -lt $Before.Count; $j++) {
             if ($used.ContainsKey($j)) { continue }
             $old = $Before[$j]
+            # 직전 마지막 기준보다 위의 옛 행으로 처음 보는 새 행을 숨기지 않는다.
+            if ((Get-KakaoField $old 'tail' $false) -ne $true -and (Get-KakaoField $old 'last_attachment' $false) -ne $true) { continue }
             if (-not $old.unique -or -not $now.unique -or $old.anchor -cne $now.anchor -or $old.ordinal -ne $now.ordinal -or
                 $old.family -cne $now.family) { continue }
             if ($old.minute -and $now.minute -and $old.minute -cne $now.minute) { continue }

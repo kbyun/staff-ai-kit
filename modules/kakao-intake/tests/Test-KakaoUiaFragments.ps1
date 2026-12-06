@@ -925,13 +925,18 @@ foreach ($extra in @($false, $true)) {
     Assert-Frag $s.pending.Count 0 '조각으로 바뀐 뒤 반복도 중복 없음'
 }
 # 다른 분, 다른 사유, 확인한 보낸 쪽이 다르면 처음 보는 행을 숨기지 않는다.
-$before = [pscustomobject]@{id='old';anchor='base';ordinal=1;unique=$true;minute='2026-12-06T09:02';sender='sender-a';family='folded';unreadable=$true}
+$before = [pscustomobject]@{id='old';anchor='base';ordinal=1;unique=$true;tail=$true;minute='2026-12-06T09:02';sender='sender-a';family='folded';unreadable=$true}
 foreach ($different in @('minute','sender','family','ordinal','anchor')) {
     $after = $before.PSObject.Copy(); $after.id = 'new'
     $after | Add-Member -NotePropertyName index -NotePropertyValue 1
     if ($different -ceq 'ordinal') { $after.ordinal = 2 } else { $after.$different = 'different' }
     Assert-Frag (Find-KakaoUiaRepeatedUnreadable @($before) @($after)).Count 0 "다른 행은 숨기지 않음 $different"
 }
+# 직전 기준보다 위였던 모르는 행은 모양이 바뀐 새 행의 중복 근거가 아니다.
+$old = $before.PSObject.Copy(); $old.tail = $false
+$after = $before.PSObject.Copy(); $after.id = 'new'
+$after | Add-Member -NotePropertyName index -NotePropertyValue 1
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @($old) @($after)).Count 0 '직전 기준 위의 옛 행으로 새 읽기 불가를 숨기지 않음'
 # 같은 분의 같은 모양이라도 기준 글 뒤 새 자리에 더해졌으면 한 건 더 알린다.
 $s = New-State
 $view = @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' 145))
