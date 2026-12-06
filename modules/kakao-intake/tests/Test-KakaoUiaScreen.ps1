@@ -45,7 +45,10 @@ function New-Body { param([string]$Value, [switch]$Edited)
 }
 function New-Message {
     param([string]$Name, [object[]]$Children, $Top)
-    New-Node 3 $Name 'CommonChatItemDelegate' '' $Children $Top
+    # 묶음 간격 5가 되도록 실측한 분 첫 글 높이 45를 쓴다(합성 위치 간격은 50).
+    $node = New-Node 3 $Name 'CommonChatItemDelegate' '' $Children $Top
+    $node.Current.BoundingRectangle.Height = 45.0
+    return $node
 }
 # 시각은 「7:34」처럼 오전으로 적는다. Sender가 비면 내 글이다.
 function New-Talk {

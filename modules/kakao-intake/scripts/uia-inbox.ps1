@@ -94,19 +94,43 @@ function Get-KakaoUiaPair {
         [string]::Equals($Before.slot, (ConvertTo-KakaoUiaPlace $Row).slot, [StringComparison]::Ordinal)) { return 'edited' }
 }
 
-# Windows 화면 배율 100%와 기본 글자 크기에서 잰 연결 간격은 0~38 화면 점이다.
-# 다른 사람 글 조각의 간격은 아직 재지 않았다. 좌표와 시각 연결만 검사하며 본문은 추측하지 않는다.
+# 100% 배율과 기본 글자 크기의 실측 근거(다른 사람 글 조각은 미실측).
+# 항목                    | 화면 점 | 연결 상한(실효 배율 s, 하한은 모두 -2)
+# 묶음 높이               | 39, 45, 40 | 빠진 묶음 최소 39*s
+# 묶음 앞 정상 간격       | 0, 5   | 묶음끼리 7*s+2
+# 조각 다음 묶음 간격     | 7, 32  | 한쪽이라도 조각이면 38*s+2
+# 조각 사이 최대 간격     | 38     | 빠진 조각 최소 46*s
+# 좌표와 시각 연결만 검사하며 본문은 추측하지 않는다.
 function Test-KakaoUiaCoordinate {
     param($Value)
     if ($Value -isnot [double] -and $Value -isnot [int] -and $Value -isnot [long] -and $Value -isnot [decimal]) { return $false }
     return -not ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value))
 }
 
+function Get-KakaoUiaEffectiveScale {
+    param([object[]]$Rows, $ScreenScale)
+    $windowScale = 1.0
+    if ((Test-KakaoUiaCoordinate $ScreenScale) -and $ScreenScale -gt 0) { $windowScale = [double]$ScreenScale }
+    # UIA가 100% 단위 좌표를 줄 수도 있다. 같은 화면의 가장 작은 묶음 높이로 상한을 제한한다.
+    $minimum = [double]::PositiveInfinity
+    foreach ($row in $Rows) {
+        if ((Get-KakaoField $row 'fragment' $false) -eq $true) { continue }
+        $top = Get-KakaoField $row 'screen_top'; $height = Get-KakaoField $row 'screen_height'
+        if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $height) -or $height -le 0) { return [Math]::Min($windowScale, 1.0) }
+        $minimum = [Math]::Min($minimum, [double]$height)
+    }
+    $evidence = 1.0
+    if (-not [double]::IsPositiveInfinity($minimum)) { $evidence = $minimum / 39.0 }
+    return [Math]::Min($windowScale, $evidence)
+}
+
 function Get-KakaoUiaGapLimit {
-    param($Row)
-    $scale = Get-KakaoField $Row 'screen_scale'
+    param($Before, $Row)
+    $scale = Get-KakaoField $Row 'screen_scale_effective'
     if (-not (Test-KakaoUiaCoordinate $scale) -or $scale -le 0) { $scale = 1.0 }
-    return (38 * $scale + 2)
+    $maximum = 7.0
+    if ((Get-KakaoField $Before 'fragment' $false) -eq $true -or (Get-KakaoField $Row 'fragment' $false) -eq $true) { $maximum = 38.0 }
+    return ($maximum * [double]$scale + 2.0)
 }
 
 function Test-KakaoUiaContinuousRows {
@@ -116,11 +140,15 @@ function Test-KakaoUiaContinuousRows {
         $row = $Rows[$i]
         $top = Get-KakaoField $row 'screen_top'
         $height = Get-KakaoField $row 'screen_height'
-        if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $height) -or $height -le 0) { return $false }
+        # 맨 아래 본문 없는 끝 조각은 아래 이웃이 없다. 높이 0도 읽지 못한 글로만 알린다.
+        $openTail = $i -eq $Rows.Count - 1 -and $row.screen_kind -ceq 'unreadable' -and
+            (Get-KakaoField $row 'fragment' $false) -eq $true -and (Get-KakaoField $row 'unreadable_reason') -ceq 'fragment_without_body'
+        if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $height) -or
+            $height -lt 0 -or ($height -eq 0 -and -not $openTail)) { return $false }
         if ($i -eq $Start) { continue }
         $before = $Rows[$i - 1]
         $distance = [double]$top - ([double]$before.screen_top + [double]$before.screen_height)
-        if ($distance -lt -2 -or $distance -gt (Get-KakaoUiaGapLimit $row) -or (Get-KakaoField $row 'continuity_break_before' $false) -eq $true) { return $false }
+        if ($distance -lt -2 -or $distance -gt (Get-KakaoUiaGapLimit $before $row) -or (Get-KakaoField $row 'continuity_break_before' $false) -eq $true) { return $false }
         if ((ConvertTo-KakaoTime $before.time) -gt (ConvertTo-KakaoTime $row.time)) { return $false }
         # 날짜 추정이 위아래 시각 모순을 전날로 숨기는 경우도 설명 근거로 쓰지 않는다.
         $a = Get-KakaoField $before 'screen_minute'; $b = Get-KakaoField $row 'screen_minute'
@@ -149,7 +177,7 @@ function Get-KakaoUiaAlignment {
             $left = $Rows[$i - 1]; $right = $Rows[$i]
             $top = Get-KakaoField $right 'screen_top'; $oldTop = Get-KakaoField $left 'screen_top'; $height = Get-KakaoField $left 'screen_height'
             if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $oldTop) -or
-                -not (Test-KakaoUiaCoordinate $height) -or $top - $oldTop - $height -gt (Get-KakaoUiaGapLimit $right) -or $top - $oldTop - $height -lt -2) { $lastMinute = $null }
+                -not (Test-KakaoUiaCoordinate $height) -or [double]$top - [double]$oldTop - [double]$height -gt (Get-KakaoUiaGapLimit $left $right) -or [double]$top - [double]$oldTop - [double]$height -lt -2) { $lastMinute = $null }
         }
         $minute = Get-KakaoField $Rows[$i] 'screen_minute'
         if ($null -eq $minute) { continue }
@@ -241,6 +269,11 @@ function Update-KakaoUiaRoom {
     if ($PSBoundParameters.ContainsKey('ScreenScale')) {
         foreach ($row in $Rows) { $row | Add-Member -NotePropertyName screen_scale -NotePropertyValue $ScreenScale -Force }
     }
+    $windowScale = $ScreenScale
+    if (-not $PSBoundParameters.ContainsKey('ScreenScale') -and $Rows.Count -gt 0) { $windowScale = Get-KakaoField $Rows[0] 'screen_scale' }
+    $effectiveScale = Get-KakaoUiaEffectiveScale $Rows $windowScale
+    foreach ($row in $Rows) { $row | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue $effectiveScale -Force }
+    $State | Add-Member -NotePropertyName screen_scale_effective -NotePropertyValue $effectiveScale -Force
     # 읽지 못한 글과 읽지 않음 표시는 앞뒤를 연결하는 증거로 쓰지 않는다.
     $readable = @($Rows | Where-Object { $_.screen_kind -cnotin @('unread', 'unreadable') })
     # 삭제 표시는 시각과 보낸 사람이 없어 기준 글로 쓰지 않고 자리만 기억한다.
@@ -467,7 +500,7 @@ function Receive-KakaoUiaRoom {
     $temp = Join-Path $Paths.State ("uia-read-$([Guid]::NewGuid().ToString('N')).jsonl")
     . (Join-Path $PSScriptRoot 'adapters/uia/versions.ps1')
     $contact = Get-KakaoContact $Paths
-    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; screen_scale = $null; scale_notice = $null; screen_order = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
+    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; screen_scale = $null; screen_scale_effective = 1.0; scale_notice = $null; screen_order = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
     try {
         $null = & (Join-Path $Adapter.Dir 'read.ps1') -Room $Room.name -ExpectMembers $Room.members -Since ([DateTimeOffset]::MinValue) -Out $temp
         if (-not [IO.File]::Exists($temp)) { throw '카카오톡 화면에서 글 목록을 읽지 못했습니다.' }
@@ -488,6 +521,7 @@ function Receive-KakaoUiaRoom {
         if (-not (Test-KakaoUiaCoordinate $scale) -or $scale -le 0) { $scale = $null }
         $result.screen_scale = $scale
         Update-KakaoUiaRoom $state $rows -ScreenScale $scale
+        $result.screen_scale_effective = $state.screen_scale_effective
         if ($rows.Count -gt 0) { $result.screen_order = Get-KakaoField $state 'screen_order' }
         $Inbox.rooms = @($Inbox.rooms | Where-Object { -not [string]::Equals($_.room, $Room.name, [StringComparison]::Ordinal) }) + @($state)
         $result.members_verified = $true

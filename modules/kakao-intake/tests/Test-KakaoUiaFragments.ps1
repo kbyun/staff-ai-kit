@@ -308,27 +308,27 @@ Assert-Frag (Get-Reason @(D-Poll '사진' '8:08' 100 -NoPoll)) 'unknown_empty_bo
 
 # 6. 시각 없는 행이 기준 시각을 되돌리지 않음(Q3)
 $x = D-Talk '먼저 보낸 안내입니다' '9:02' 100
-$y = D-Talk '나중에 지울 안내입니다' '9:06' 150
+$y = D-Talk '나중에 지울 안내입니다' '9:06' 140
 $state = New-State
 Step-State $state @($x)
 Step-State $state @($x, $y)
 Assert-Frag (ConvertTo-KakaoTime $state.latest).ToString('HH:mm') '09:06' '마지막 글 시각'
-Step-State $state @($x, (D-Deleted 150))
+Step-State $state @($x, (D-Deleted 140))
 Assert-Frag $state.gap $false '마지막 글 삭제는 놓침 아님'
 Assert-Frag (ConvertTo-KakaoTime $state.latest).ToString('HH:mm') '09:06' '삭제 뒤 latest가 줄지 않음'
 Assert-Frag (ConvertTo-KakaoTime $state.anchor_time).ToString('HH:mm') '09:02' '연결 기준은 남은 마지막 글'
 $deletedRow = @($state.pending | Where-Object { $_.screen_kind -ceq 'deleted' })[0]
 Assert-Frag $deletedRow.time_source 'previous_context' '삭제 표시는 시각 모름(앞 글 기준)'
-Step-State $state @($x, (D-Deleted 150))
+Step-State $state @($x, (D-Deleted 140))
 Assert-Frag $state.gap $false '같은 화면을 다시 읽어도 놓침 아님'
-Step-State $state @($x, (D-Deleted 150), (D-Talk '삭제 뒤 새 안내입니다' '9:10' 200))
+Step-State $state @($x, (D-Deleted 140), (D-Talk '삭제 뒤 새 안내입니다' '9:10' 180))
 Assert-Frag $state.pending[-1].text '삭제 뒤 새 안내입니다' '삭제 뒤 새 글'
 Assert-Frag (ConvertTo-KakaoTime $state.latest).ToString('HH:mm') '09:10' '새 글 뒤 latest'
 # 0.4.3 상태(anchor_time 없음)에서도 이어진다.
 $legacy = New-State
 Step-State $legacy @($x, $y)
 $legacy.PSObject.Properties.Remove('anchor_time')
-Step-State $legacy @($x, $y, (D-Talk '업데이트 뒤 새 안내입니다' '9:12' 200))
+Step-State $legacy @($x, $y, (D-Talk '업데이트 뒤 새 안내입니다' '9:12' 180))
 Assert-Frag $legacy.gap $false '예전 상태에서 이어 읽기'
 Assert-Frag $legacy.pending[-1].text '업데이트 뒤 새 안내입니다' '예전 상태의 새 글'
 
@@ -540,11 +540,11 @@ foreach ($legacy in @('current', 'no_marks', 'no_places')) {
     foreach ($mark in @('edited', 'reply', 'truncated', 'link_card')) {
         $s = New-State
         Step-State $s @(D-Talk $baseText '9:01' 100 '홍길동')
-        Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동'))
+        Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 140 '홍길동'))
         if ($legacy -ceq 'no_marks') { foreach ($place in $s.places) { foreach ($field in @('edited','reply','truncated','link_card')) { $place.PSObject.Properties.Remove($field) } } }
         if ($legacy -ceq 'no_places') { $s.PSObject.Properties.Remove('places') }
         $id = $s.pending[0].screen_id
-        $rows = @(Read-View @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동')))
+        $rows = @(Read-View @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 140 '홍길동')))
         $rows[1].$mark = $true
         Update-KakaoUiaRoom $s $rows
         Assert-Frag $rows[1].raw_id $id '안전 표시는 본문 지문을 바꾸지 않음'
@@ -638,11 +638,12 @@ foreach ($fragment in @($false, $true)) {
             $s = New-State
             Step-State $s @(D-Talk $baseText '9:01' 100)
             $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk '첫 새 안내입니다' '9:02' 140), (D-Talk '둘째 새 안내입니다' '9:03' 180), (D-Talk '셋째 새 안내입니다' '9:04' 220)))
-            $rows[0].fragment = $fragment
+            foreach ($row in $rows) { $row.fragment = $fragment }
             for ($n = $badEdge; $n -lt $rows.Count; $n++) { $rows[$n].screen_top += $distance }
             Update-KakaoUiaRoom $s $rows
-            Assert-Frag $s.gap ($distance -lt -2 -or $distance -gt 40) "모든 이웃 검사: 조각 $fragment, 이웃 $badEdge, 간격 $distance"
-            Assert-Frag $s.pending.Count $(if ($distance -ge -2 -and $distance -le 40) { 3 } else { 0 }) '불확실한 연결에서는 질문 후보를 만들지 않음'
+            $limit = 9; if ($fragment) { $limit = 40 }
+            Assert-Frag $s.gap ($distance -lt -2 -or $distance -gt $limit) "모든 이웃 검사: 조각 $fragment, 이웃 $badEdge, 간격 $distance"
+            Assert-Frag $s.pending.Count $(if ($distance -ge -2 -and $distance -le $limit) { 3 } else { 0 }) '불확실한 연결에서는 질문 후보를 만들지 않음'
         }
     }
     $s = New-State
@@ -709,17 +710,72 @@ foreach ($sender in @('답장', '홍길동, 답장', '홍길동，표시')) {
 }
 $r = @(Read-View @(D-Reply '답장, 답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:03' $questionText -Top 200))[0]
 Assert-Frag $r.screen_kind 'unreadable' '하위 답장 띠가 있어도 보낸 사람이 답장이면 읽지 않음'
-# 14. 배율에 맞춘 간격과 반올림 여유는 실제 빠진 한 줄을 숨기지 않는다.
+# 14. 이웃 종류별 상한, 화면 높이로 제한한 배율, 좌표를 따로 반올림한 오차.
 foreach ($scale in @(1.0, 1.25, 1.5)) {
-    foreach ($distance in @(-3.0, -2.0, -1.0, 0.0, (38 * $scale), (38 * $scale + 2), (38 * $scale + 2.01), (46 * $scale))) {
-        $s = New-State
-        Step-State $s @(D-Talk $baseText '9:01' 100)
-        $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 140 '홍길동')))
-        $rows[1].screen_top = 140 + $distance
-        Update-KakaoUiaRoom $s $rows -ScreenScale $scale
-        Assert-Frag $s.gap ($distance -lt -2 -or $distance -gt (38 * $scale + 2)) "배율 $scale, 간격 $distance"
+    foreach ($rounded in @($false, $true)) {
+        foreach ($decimalInput in @($false, $true)) {
+            foreach ($kind in @('bundles', 'left_fragment', 'right_fragment')) {
+                $maximum = 7.0; if ($kind -cne 'bundles') { $maximum = 38.0 }
+                foreach ($distance in @(-3.0, -2.0, -1.0, 0.0, (7 * $scale), (39 * $scale), (40 * $scale), (46 * $scale), ($maximum * $scale + 2), ($maximum * $scale + 3))) {
+                    $s = New-State
+                    Step-State $s @(D-Talk $baseText '9:01' 100)
+                    $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 140 '홍길동')))
+                    $rows[0].screen_top = 100.0 * $scale
+                    $rows[0].screen_height = 39.0 * $scale
+                    $rows[1].screen_top = 139.0 * $scale + $distance
+                    $rows[1].screen_height = 39.0 * $scale
+                    if ($kind -ceq 'left_fragment') { $rows[0].fragment = $true }
+                    if ($kind -ceq 'right_fragment') { $rows[1].fragment = $true }
+                    if ($rounded) {
+                        foreach ($row in $rows) {
+                            $row.screen_top = [Math]::Round([double]$row.screen_top, 0, [MidpointRounding]::AwayFromZero)
+                            $row.screen_height = [Math]::Round([double]$row.screen_height, 0, [MidpointRounding]::AwayFromZero)
+                        }
+                    }
+                    $dpi = [double]$scale
+                    if ($decimalInput) {
+                        $dpi = [decimal]$scale
+                        foreach ($row in $rows) { $row.screen_top = [decimal]$row.screen_top; $row.screen_height = [decimal]$row.screen_height }
+                    }
+                    $actualDistance = [double]$rows[1].screen_top - ([double]$rows[0].screen_top + [double]$rows[0].screen_height)
+                    Update-KakaoUiaRoom $s $rows -ScreenScale $dpi
+                    Assert-Frag $s.screen_scale_effective ([double]$scale) '좌표와 화면 높이가 같은 배율이면 창 배율을 사용'
+                    $expectedGap = $actualDistance -lt -2 -or $actualDistance -gt ($maximum * $scale + 2)
+                    Assert-Frag $s.gap $expectedGap "배율 $scale, 반올림 $rounded, decimal $decimalInput, 이웃 $kind, 간격 $distance"
+                    Assert-Frag $s.pending.Count $(if ($expectedGap) { 0 } else { 1 }) '묶음 구멍과 조각 구멍은 후보 0'
+                }
+            }
+        }
     }
 }
+# DPI만 커지고 좌표가 100% 단위이면 배율 상한도 100%에 머문다.
+foreach ($dpi in @([decimal]1.25, [decimal]1.5)) {
+    foreach ($fragment in @($false, $true)) {
+        foreach ($distance in @(0, 39, 46)) {
+            $s = New-State
+            Step-State $s @(D-Talk $baseText '9:01' 100)
+            $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 139 '홍길동')))
+            $rows[0].screen_height = [decimal]39
+            $rows[1].screen_height = [decimal]39
+            $rows[0].fragment = $fragment
+            $rows[1].screen_top = [decimal](139 + $distance)
+            Update-KakaoUiaRoom $s $rows -ScreenScale $dpi
+            Assert-Frag $s.screen_scale_effective 1.0 '100% 좌표의 실효 배율'
+            $expectedGap = $distance -gt 9; if ($fragment) { $expectedGap = $distance -gt 40 }
+            Assert-Frag $s.gap $expectedGap 'DPI만 커져도 빠진 묶음 39와 빠진 조각 46 검출'
+        }
+    }
+}
+$rows = @(Read-View @(F-Mine $baseText 100 '9:01'))
+Assert-Frag (Get-KakaoUiaEffectiveScale $rows ([decimal]1.5)) 1.0 '묶음 없는 화면은 화면 증거 배율 100%'
+foreach ($bad in @($null, 0, -1, [double]::NaN, [double]::PositiveInfinity)) {
+    $rows = @(Read-View @(D-Talk $baseText '9:01' 100))
+    $rows[0].screen_height = $bad
+    Assert-Frag (Get-KakaoUiaEffectiveScale $rows ([decimal]1.5)) 1.0 '묶음 높이를 확인 못하면 화면 증거 배율 100%'
+}
+$rows = @(Read-View @(D-Talk $baseText '9:01' 100))
+$rows[0].screen_top = $null
+Assert-Frag (Get-KakaoUiaEffectiveScale $rows ([decimal]1.5)) 1.0 '묶음 위쪽 좌표 누락도 화면 증거 배율 100%'
 . (Join-Path $source 'adapters/uia/versions.ps1')
 Assert-Frag (Get-KakaoUiaScaleNotice 1.0) $null '100% 배율은 추가 안내 없음'
 Assert-Frag (Get-KakaoUiaScaleNotice 1.25 '담당 부서') '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '확인하지 않은 배율 안내'
@@ -731,21 +787,26 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 }
 
 # 15. 화면 끝의 모르는 조각과 본문 없는 머리는 한 번만 센다. 중간 경계는 계속 놓침이다.
-foreach ($headerOnly in @($false, $true)) {
+foreach ($headerOnly in @('unknown', 'profile_name', 'profile')) {
     $s = New-State
     Step-State $s @(D-Talk $baseText '9:01' 100)
     $tail = @(F-Group 'ChatLogContentSticker_QMLTYPE_1' @() 146 90)
-    if ($headerOnly) { $tail = @(F-Profile 146) + @(F-Name '홍길동' 146) }
+    if ($headerOnly -ceq 'profile_name') { $tail = @(F-Profile 146) + @(F-Name '홍길동' 146) }
+    if ($headerOnly -ceq 'profile') { $tail = @(F-Profile 146) }
     $view = @((D-Talk $baseText '9:01' 100)) + $tail
     Step-State $s $view
+    Assert-Frag $s.gap $false '끝 조각 높이 0도 거짓 놓침 경보 없음'
     Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '끝 조각 읽지 못한 글 한 건'
     Assert-Frag $s.pending[0].unreadable_reason 'fragment_without_body' '끝 조각은 본문을 추측하지 않음'
     $s.pending = @()
     Step-State $s $view
     Assert-Frag $s.pending.Count 0 '같은 끝 조각을 다시 세지 않음'
-    if (-not $headerOnly) {
+    if ($headerOnly -ceq 'unknown') {
         Step-State $s @((D-Talk $baseText '9:01' 100), (D-Talk '다음에 온 별도 안내입니다' '9:02' 140), (F-Group 'ChatLogContentSticker_QMLTYPE_1' @() 186 90))
         Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '새 기준 글 뒤의 별도 끝 조각은 새로 알림'
+    } else {
+        Step-State $s ($view + @(D-Talk $questionText '9:02' 190 '홍길동'))
+        Assert-Frag $s.gap $true '머리 조각 아래에 새 행이 오면 놓침 유지'
     }
 }
 $s = New-State

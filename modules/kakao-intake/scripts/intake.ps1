@@ -80,7 +80,7 @@ try {
     }
     $intakeRooms = @($settings.rooms | Where-Object { Get-KakaoFlag $_ 'intake' $true })
     $progress = foreach ($room in $intakeRooms) {
-        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false; gap = $false; unreadable_count = 0; unreadable_notice = $null; deleted_count = 0; deleted_notice = $null; edited_count = 0; changed_unconfirmed_count = 0; changed_unconfirmed_notice = $null; screen_scale = $null; scale_notice = $null; screen_order = $null; order_notice = $null; kakao_versions = @(); version_notice = $null }
+        $record = [ordered]@{ room = $room.name; status = 'ok'; new = 0; reason = $null; target_verification = 'not_verified'; members_verified = $false; gap = $false; unreadable_count = 0; unreadable_notice = $null; deleted_count = 0; deleted_notice = $null; edited_count = 0; changed_unconfirmed_count = 0; changed_unconfirmed_notice = $null; screen_scale = $null; screen_scale_effective = 1.0; scale_notice = $null; screen_order = $null; order_notice = $null; kakao_versions = @(); version_notice = $null }
         $id = $null
         $temp = Join-Path $paths.State ("read-$([Guid]::NewGuid().ToString('N')).jsonl")
         try {
@@ -101,6 +101,7 @@ try {
                 if ($null -eq $inbox) { $inbox = Read-KakaoUiaInbox $paths }
                 $roomProgress = Receive-KakaoUiaRoom $paths $inbox $room $adapter
                 $record.screen_scale = $roomProgress.screen_scale
+                $record.screen_scale_effective = $roomProgress.screen_scale_effective
                 $record.scale_notice = $roomProgress.scale_notice
                 $record.changed_unconfirmed_count = [int](Get-KakaoField $roomProgress.state 'changed_unconfirmed_count' 0)
                 if ($record.changed_unconfirmed_count -gt 0) { $record.changed_unconfirmed_notice = '앞서 읽은 글이 바뀐 것 같습니다 — 카톡에서 확인해 주세요' }
