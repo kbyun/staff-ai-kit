@@ -46,6 +46,6 @@ function Get-KakaoUiaScaleNotice {
     param($Scale, [string]$Contact = '키트 담당자')
     if ($Scale -eq 1.0) { return $null }
     $label = '모름'
-    if ($null -ne $Scale -and $Scale -gt 0) { $label = ([Math]::Round(100 * $Scale, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + '%') }
+    if ($null -ne $Scale -and $Scale -gt 0) { $label = ([Math]::Round(100.0 * [double]$Scale, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + '%') }
     return "확인하지 않은 화면 배율 $label — 놓친 구간 안내가 잦으면 ${Contact}에게 알려 주세요"
 }

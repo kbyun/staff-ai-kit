@@ -724,6 +724,8 @@ foreach ($scale in @(1.0, 1.25, 1.5)) {
 Assert-Frag (Get-KakaoUiaScaleNotice 1.0) $null '100% 배율은 추가 안내 없음'
 Assert-Frag (Get-KakaoUiaScaleNotice 1.25 '담당 부서') '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '확인하지 않은 배율 안내'
 Assert-Frag (Get-KakaoUiaScaleNotice $null '담당 부서') '확인하지 않은 화면 배율 모름 — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '배율 읽기 실패 안내'
+Assert-Frag (Get-KakaoUiaScaleNotice ([decimal]1.25) '담당 부서') '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' 'Windows PowerShell 5.1의 JSON 소수(decimal) 배율 안내'
+Assert-Frag (Get-KakaoUiaScaleNotice ([decimal]1.0)) $null 'JSON 소수(decimal) 100% 배율은 추가 안내 없음'
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     Assert-Frag (Get-KakaoUiaScreenScale ([IntPtr]::Zero)) $null '맥에서 배율 읽기는 실패하지 않고 모름'
 }
