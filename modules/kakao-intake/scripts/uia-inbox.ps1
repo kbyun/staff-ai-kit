@@ -376,10 +376,8 @@ function Update-KakaoUiaRoom {
     if (-not $State.started -or $State.anchors.Count -eq 0) {
         foreach ($pending in @($State.pending)) { $pending | Add-Member -NotePropertyName order_unverified -NotePropertyValue $true -Force }
         $State.started = $fingerprints.Count -gt 0
-        # 기준을 기다리던 뒤에도 화면 안의 떨어진 이웃을 정상 연결로 바꾸지 않는다.
-        if ($null -ne $savedPlaces -and $State.started -and -not (Test-KakaoUiaBridge $Rows 0)) {
-            $State.gap = $true
-        }
+        # 첫 기준을 잡는 읽기는 새 글을 만들지 않으므로 놓침을 켜지 않는다.
+        # 화면 맨 위에 멀리 떨어져 남는 낡은 묶음(실측)이 있어도 처음 등록이 거짓 경보가 되지 않게 한다.
         if (-not $State.started) {
             $collected = [DateTimeOffset]::UtcNow.ToString('o')
             for ($i = 0; $i -lt $Rows.Count; $i++) {

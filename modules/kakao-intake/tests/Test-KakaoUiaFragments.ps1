@@ -664,11 +664,25 @@ foreach ($field in @('screen_top', 'screen_height', 'continuity_break_before')) 
     Update-KakaoUiaRoom $s $rows
     Assert-Frag $s.gap $true '두 번째 새 행의 위치 누락과 모르는 조각 경계도 놓침'
 }
-# 기준선에 정상 글이 없어도 다음 화면의 떨어진 이웃을 통과시키지 않는다.
+# 빈 화면은 기준이 아니다. 다음 화면이 첫 기준이 되며 떨어진 이웃이 있어도 새 글과 후보를 만들지 않는다.
+# 실측 화면 맨 위에는 멀리 떨어진 낡은 묶음이 남으므로 첫 기준에서 놓침을 켜면 처음 등록마다 거짓 경보가 된다.
 $s = New-State
 Update-KakaoUiaRoom $s @()
+Assert-Frag $s.started $false '빈 화면은 기준이 아님'
 Step-State $s @((D-Talk '새 첫 안내입니다' '9:01' 100), (D-Talk $questionText '9:02' 300 '홍길동'))
-Assert-Frag $s.gap $true '빈 기준선 뒤의 화면도 모든 이웃 확인'
+Assert-Frag $s.started $true '빈 화면 뒤 첫 정상 화면이 첫 기준'
+Assert-Frag @($s.pending).Count 0 '첫 기준 화면은 떨어진 이웃이 있어도 새 글과 후보 없음'
+Assert-Frag $s.gap $false '첫 기준 화면은 놓침 경보를 켜지 않음'
+# 실제 수집기처럼 빈 자리 목록을 가진 새 상태에서 낡은 묶음이 멀리 떨어져 있어도 첫 기준은 놓침이 아니다.
+$s = New-State
+$s | Add-Member -NotePropertyName places -NotePropertyValue @() -Force
+Step-State $s @((D-Talk '오래된 안내입니다' '8:01' -3000 '홍길동'), (D-Talk $baseText '9:01' 100))
+Assert-Frag $s.started $true '빈 자리 목록 새 상태의 첫 기준'
+Assert-Frag $s.gap $false '첫 기준의 낡은 묶음은 놓침 아님'
+Assert-Frag @($s.pending).Count 0 '첫 기준은 새 글 없음'
+Step-State $s @((D-Talk '오래된 안내입니다' '8:01' -3000 '홍길동'), (D-Talk $baseText '9:01' 100), (D-Talk '이어진 새 안내입니다' '9:02' 145))
+Assert-Frag $s.gap $false '첫 기준 뒤 붙은 새 글은 정상 연결'
+Assert-Frag @($s.pending).Count 1 '첫 기준 뒤 붙은 새 글 수집'
 
 # 앞 행을 이미 관측한 경우만 불확실한 변경으로 남긴다. 처음 본 앞 행이면 놓침이다.
 foreach ($deleted in @($false, $true)) {
