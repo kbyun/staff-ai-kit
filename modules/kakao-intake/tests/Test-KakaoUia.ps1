@@ -44,17 +44,17 @@ $prefix = "긴 글 첫 줄`n" + ('가' * 492)
 $folded = New-ItemFixture "$prefix, 오후 8:06" "${prefix}..." -Message
 $folded | Add-Member NoteProperty full_view $true
 $normal = @(ConvertFrom-KakaoUiaItems $room @($folded))
-Assert-Uia $normal.Count 0 '수집에서는 접힌 불완전 본문을 새로 읽지 않음'
+Assert-Uia $normal[0].screen_kind 'unreadable' '접힌 불완전 본문은 읽지 못한 글로 남김'
 $foldedRows = @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf)
 Assert-Uia $foldedRows.Count 1 '공지 확인에서만 접근성 이름 사용'
 Assert-Uia $foldedRows[0].message_type 'self' '내 글 접힘'
 Assert-Uia $foldedRows[0].text $prefix '접힌 글 접근성 이름의 정확한 본문'
 Assert-Uia $foldedRows[0].full_view $true '접힌 글의 해당 전체보기'
 $folded.name = "홍길동, $prefix, 오후 8:06"
-Assert-Uia @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf).Count 0 '다른 사람의 접힌 글은 내 글 아님'
+Assert-Uia @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf)[0].screen_kind 'unreadable' '다른 사람의 접힌 글은 읽지 못한 글'
 $folded.name = "$prefix, 오후 8:06"
 $folded.full_view = $false
-Assert-Uia @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf).Count 0 '해당 전체보기 없으면 확인하지 않음'
+Assert-Uia @(ConvertFrom-KakaoUiaItems $room @($folded) -IncludeFoldedSelf)[0].screen_kind 'unreadable' '해당 전체보기 없으면 읽지 못한 글'
 Assert-Uia $rows[0].time.Substring(0, 10) '2026-12-02' '날짜 구분선 반영'
 Assert-Uia $rows[-1].time_source 'previous_context' '시각 없는 읽지 않음 표시'
 $midnight = @(ConvertFrom-KakaoUiaItems $room @(
@@ -91,6 +91,8 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixture.jsonl') -Destination $O
 
     function Write-View {
         param([object[]]$View)
+        # 실제 화면처럼 글마다 위쪽 좌표를 준다.
+        for ($n = 0; $n -lt $View.Count; $n++) { $View[$n] | Add-Member -NotePropertyName top -NotePropertyValue ($n * 40) -Force }
         $output = @(ConvertFrom-KakaoUiaItems -Room $room -Items $View |
             ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
         [IO.File]::WriteAllLines((Join-Path $adapter 'fixture.jsonl'), [string[]]$output)
@@ -127,7 +129,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixture.jsonl') -Destination $O
     Write-View @($date, $c, $d)
     $gap = Invoke-UiaIntake
     Assert-Uia $gap.rooms[0].gap $true '아래로 잘려 지난 마지막 글 없음'
-    Assert-Uia $gap.rooms[0].reason.Contains('놓친 글이 있을 수 있음') $true '누락 안내'
+    Assert-Uia $gap.rooms[0].reason.Contains('이 구간은 카톡에서 직접 확인해 주세요') $true '누락 안내'
     Assert-Uia $gap.new_count 1 '다시 이어진 구간의 글은 초안으로 수집'
     Assert-Uia (Read-KakaoJson $receiptPath).new_hashes.Count 0 '누락 회차의 새 글은 발신 후보에서 제외'
     $gapRows = @(Read-KakaoJsonLines $gap.messages_path)

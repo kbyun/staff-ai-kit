@@ -255,6 +255,19 @@ function Get-KakaoNoticeTestClock {
     return [TimeSpan]::ParseExact($text, 'hh\:mm\:ss', $script:KakaoCulture)
 }
 
+function Get-KakaoContact {
+    param($Paths)
+    $file = Join-Path (Join-Path $Paths.Root '기관설정') '기관.json'
+    try {
+        if ([IO.File]::Exists($file)) {
+            $contact = Get-KakaoField (Read-KakaoJson $file) 'contact'
+            if ($contact -is [string] -and -not [string]::IsNullOrWhiteSpace($contact) -and
+                $contact.Length -le 100 -and $contact -notmatch '[\p{C}]') { return $contact.Trim() }
+        }
+    } catch { }
+    return '키트 담당자'
+}
+
 function Read-KakaoSettings {
     param($Paths)
     if (-not [IO.File]::Exists($Paths.Settings)) {
@@ -343,7 +356,7 @@ function ConvertTo-KakaoMessage {
     $rawId = Get-KakaoField $Row 'raw_id'
     $kind = Get-KakaoField $Row 'message_type' 'user'
     $occurrence = Get-KakaoField $Row 'occurrence' 1
-    if ($kind -cnotin @('user', 'system', 'self', 'attachment') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
+    if ($kind -cnotin @('user', 'system', 'self', 'attachment', 'unreadable') -or ($occurrence -isnot [int] -and $occurrence -isnot [long]) -or $occurrence -lt 1) {
         throw '글의 유형과 출현 순서를 확인해 주세요.'
     }
     if ($observedName -isnot [string] -or -not [string]::Equals($observedName, $Room, [StringComparison]::Ordinal) -or
@@ -371,12 +384,29 @@ function ConvertTo-KakaoMessage {
         adapter = $AdapterId
     }
     if ($AdapterId -ceq 'uia') {
+        foreach ($field in @('screen_kind', 'unreadable_reason')) {
+            $message | Add-Member -NotePropertyName $field -NotePropertyValue (Get-KakaoField $Row $field)
+        }
+        # 잘림, 수정, 링크와 순서 표시는 해당할 때만 남긴다.
+        foreach ($field in @('truncated', 'edited', 'changed_later', 'link_card', 'order_unverified')) {
+            if ((Get-KakaoField $Row $field $false) -eq $true) { $message | Add-Member -NotePropertyName $field -NotePropertyValue $true }
+        }
         $observedAt = Get-KakaoField $Row 'collected_at'
         if ($null -ne $observedAt) {
             $message | Add-Member -NotePropertyName collected_at -NotePropertyValue $observedAt
         }
     }
     return $message
+}
+
+# 삭제 표시, 고쳐진 글과 화면 순서를 확인하지 못한 글은 사람이 확인할 초안까지만 쓴다.
+function Test-KakaoDraftOnly {
+    param($Message)
+    if ((Get-KakaoField $Message 'screen_kind') -ceq 'deleted') { return $true }
+    foreach ($field in @('edited', 'changed_later', 'order_unverified')) {
+        if ((Get-KakaoField $Message $field $false) -eq $true) { return $true }
+    }
+    return $false
 }
 
 # 파일의 유실과 잘림을 확인하는 표식이다. 공격자의 파일 재작성까지 막는 서명은 아니다.
