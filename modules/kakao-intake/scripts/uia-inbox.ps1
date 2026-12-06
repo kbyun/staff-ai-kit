@@ -262,10 +262,12 @@ function Get-KakaoUiaObservationFamily {
 }
 
 function Get-KakaoUiaObservations {
-    param([object[]]$Rows)
+    param([object[]]$Rows, [string]$BaseAnchor = '')
     $lastAnchor = -1
     for ($i = 0; $i -lt $Rows.Count; $i++) { if ($Rows[$i].screen_kind -cnotin @('unread', 'unreadable', 'deleted')) { $lastAnchor = $i } }
     $anchor = ''; $ordinal = 0; $unique = $true
+    # 읽을 수 있는 글이 화면에 하나도 없으면 행은 상태에 남은 마지막 기준 글 뒤에 있는 것으로 기록한다. 유일한 기준인지는 모른다.
+    if ($lastAnchor -lt 0 -and $BaseAnchor) { $anchor = $BaseAnchor; $unique = $false }
     for ($i = 0; $i -lt $Rows.Count; $i++) {
         $row = $Rows[$i]
         $ordinal++
@@ -288,16 +290,34 @@ function Get-KakaoUiaObservations {
     }
 }
 
+# Scope 'tail'(연결이 확인된 읽기와 기준을 기다리는 읽기)은 직전 마지막 기준 글 뒤의 기록이고 기준 글이 같은 행만 같은 행으로 본다.
+# 기준 글의 빈 값은 빈 값하고만 같다.
+# Scope 'place'(연결을 확인하지 못한 놓침 읽기)는 거기에 더해 두 가지만 같은 행으로 본다.
+#  - 실제 기준 글 뒤에서 이미 본 같은 자리(같은 기준 글, 같은 순서, 둘 다 유일한 기준)의 행
+#  - 이전 기준 글이 화면 위로 사라져 지금은 읽을 수 있는 글보다 위(맨 위)에 남은 행
+# 그 밖의 행은 새 행이다.
 function Find-KakaoUiaRepeatedUnreadable {
-    param([object[]]$Before, [object[]]$Current)
+    param([object[]]$Before, [object[]]$Current, [string]$Scope = 'tail')
     $used = @{}; $matched = @{}
     # 같은 식별값을 먼저 한 번씩 소비한다. 같은 분에 같은 글이 하나 더 와도 숨기지 않는다.
     foreach ($now in @($Current | Where-Object { $_.unreadable })) {
         for ($j = 0; $j -lt $Before.Count; $j++) {
             if ($used.ContainsKey($j) -or -not $Before[$j].unreadable -or
                 -not [string]::Equals($Before[$j].id, $now.id, [StringComparison]::Ordinal)) { continue }
-            $oldAnchor = Get-KakaoField $Before[$j] 'anchor'
-            if ($oldAnchor -and $now.anchor -and $oldAnchor -cne $now.anchor) { continue }
+            # 위쪽 옛 행으로 처음 보는 새 행을 숨기지 않는다. 기준 글을 기록하지 않은 옛 상태의 꼬리 기록만 비교를 건너뛴다.
+            if ((Get-KakaoField $Before[$j] 'legacy' $false) -ne $true) {
+                $oldAnchor = [string](Get-KakaoField $Before[$j] 'anchor'); $nowAnchor = [string]$now.anchor
+                $oldTail = (Get-KakaoField $Before[$j] 'tail' $false) -eq $true
+                $sameAnchor = $oldAnchor -ceq $nowAnchor
+                $ok = $oldTail -and $sameAnchor
+                if (-not $ok -and $Scope -ceq 'place') {
+                    $samePlace = $oldAnchor -and $sameAnchor -and (Get-KakaoField $Before[$j] 'unique' $false) -eq $true -and
+                        $now.unique -eq $true -and (Get-KakaoField $Before[$j] 'ordinal') -eq $now.ordinal
+                    $scrolledTop = $oldAnchor -and -not $nowAnchor
+                    $ok = $samePlace -or $scrolledTop
+                }
+                if (-not $ok) { continue }
+            }
             $oldMinute = Get-KakaoField $Before[$j] 'minute'; $oldSender = Get-KakaoField $Before[$j] 'sender'
             if ($oldMinute -and $now.minute -and $oldMinute -cne $now.minute) { continue }
             if ($oldSender -and $now.sender -and $oldSender -cne $now.sender) { continue }
@@ -322,6 +342,14 @@ function Find-KakaoUiaRepeatedUnreadable {
     return $matched
 }
 
+# 모양이 바뀌어 같은 글인지 불확실한 행이 있으면 건수를 늘리지 않고 안내만 남긴다.
+function Set-KakaoUiaRepeatPossible {
+    param($State, $Repeated)
+    if (@($Repeated.Values | Where-Object { $_ -eq $true }).Count -gt 0) {
+        $State | Add-Member -NotePropertyName unreadable_repeat_possible -NotePropertyValue $true -Force
+    }
+}
+
 function Update-KakaoUiaRoom {
     param($State, [object[]]$Rows, $ScreenScale = $null)
     if ($PSBoundParameters.ContainsKey('ScreenScale')) {
@@ -342,7 +370,6 @@ function Update-KakaoUiaRoom {
     # 이 기록의 일치 여부로 화면 연속성이나 누락 여부를 판정하지 않는다.
     $previousTail = Get-KakaoField $State 'unreadable_tail' @()
     $observed = @($Rows | Where-Object { $_.screen_kind -ceq 'unreadable' } | ForEach-Object { $_.raw_id })
-    $previousObserved = Get-KakaoField $State 'unreadable_observed' $previousTail
     $State | Add-Member -NotePropertyName unreadable_observed -NotePropertyValue $observed -Force
     $fingerprints = @($anchors | ForEach-Object { $_.raw_id })
     $places = @($Rows | ForEach-Object { ConvertTo-KakaoUiaPlace $_ })
@@ -350,18 +377,18 @@ function Update-KakaoUiaRoom {
     $previousPlaces = @()
     if ($null -ne $savedPlaces) { $previousPlaces = @($savedPlaces) }
     $previousObservations = Get-KakaoField $State 'unreadable_places' @()
-    # 새 기록 필드가 없는 옛 상태도 식별값별 개수로 중복만 막는다. 모르는 자리는 맞추지 않는다.
+    # 새 기록 필드가 없는 옛 상태는 8차처럼 마지막 기준 글 뒤의 꼬리 기록만 식별값별 개수로 맞춘다. 모르는 자리는 맞추지 않는다.
     if ($previousObservations.Count -eq 0) {
-        $previousObservations = @(foreach ($id in $previousObserved) {
-            [pscustomobject]@{ id = $id; unreadable = $true; unique = $false }
+        $previousObservations = @(foreach ($id in $previousTail) {
+            [pscustomobject]@{ id = $id; unreadable = $true; unique = $false; tail = $true; legacy = $true }
         })
     }
-    $observations = @(Get-KakaoUiaObservations $Rows)
-    $repeatedUnreadable = Find-KakaoUiaRepeatedUnreadable $previousObservations $observations
+    # 시작한 상태일 때만 상태에 남은 마지막 기준 글을 쓴다. 기준을 기다리는 상태나 재개 직후에는 빈 값이다.
+    $baseAnchor = ''
+    if ($State.started -and @($State.anchors).Count -gt 0) { $baseAnchor = [string]@($State.anchors)[-1] }
+    $observations = @(Get-KakaoUiaObservations $Rows $baseAnchor)
+    $repeatedUnreadable = Find-KakaoUiaRepeatedUnreadable $previousObservations $observations 'tail'
     $State | Add-Member -NotePropertyName unreadable_places -NotePropertyValue $observations -Force
-    if (@($repeatedUnreadable.Values | Where-Object { $_ -eq $true }).Count -gt 0) {
-        $State | Add-Member -NotePropertyName unreadable_repeat_possible -NotePropertyValue $true -Force
-    }
     $latest = [DateTimeOffset]::MinValue
     if ($anchors.Count -gt 0) { $latest = ConvertTo-KakaoTime $anchors[-1].time }
 
@@ -379,6 +406,7 @@ function Update-KakaoUiaRoom {
         # 첫 기준을 잡는 읽기는 새 글을 만들지 않으므로 놓침을 켜지 않는다.
         # 화면 맨 위에 멀리 떨어져 남는 낡은 묶음(실측)이 있어도 처음 등록이 거짓 경보가 되지 않게 한다.
         if (-not $State.started) {
+            Set-KakaoUiaRepeatPossible $State $repeatedUnreadable
             $collected = [DateTimeOffset]::UtcNow.ToString('o')
             for ($i = 0; $i -lt $Rows.Count; $i++) {
                 if ($Rows[$i].screen_kind -ceq 'unreadable' -and -not $repeatedUnreadable.ContainsKey($i)) {
@@ -460,6 +488,9 @@ function Update-KakaoUiaRoom {
         # 이 차이로 본문이나 화면 연결을 추측하지 않는다.
         # 앞서 본 글보다 위에 있거나 앞서 본 마지막 기준 글보다 이른 시각의 읽지 못한 글은 이미 지나간 자리다.
         # 화면 밖으로 밀린 옛 글이 조각이 되어도 새 「읽지 못한 글」로 다시 세지 않는다.
+        # 이 경로만 꼬리 기록에 더해 실제 기준 글 뒤에서 이미 본 같은 자리(같은 기준 글, 같은 순서)의 행을 같은 행으로 본다.
+        $repeatedUnreadable = Find-KakaoUiaRepeatedUnreadable $previousObservations $observations 'place'
+        Set-KakaoUiaRepeatPossible $State $repeatedUnreadable
         $known = @{}
         foreach ($key in @($State.anchors) + @($previousPlaces | ForEach-Object { $_.id })) { if ($key) { $known[[string]$key] = $true } }
         $knownEnd = -1
@@ -535,6 +566,7 @@ function Update-KakaoUiaRoom {
         $State | Add-Member -NotePropertyName changed -NotePropertyValue $true -Force
         if ($item.action -ceq 'deleted' -or $item.recent) { New-KakaoUiaPending $item.row $collected $unverified }
     })
+    Set-KakaoUiaRepeatPossible $State $repeatedUnreadable
     $new = @(for ($i = $after + 1; $i -lt $Rows.Count; $i++) {
         $row = $Rows[$i]
         $time = ConvertTo-KakaoTime $row.time
@@ -621,7 +653,7 @@ function Receive-KakaoUiaRoom {
         $result.reason = '현재 화면의 마지막 글을 기준으로 삼았습니다. 다음 새 글부터 정리합니다.'
     }
     if ((Get-KakaoField $result.state 'unreadable_repeat_possible' $false) -eq $true) {
-        $notice = '앞서 알린 읽지 못한 글과 같은 글일 수 있습니다'
+        $notice = '앞서 알린 읽지 못한 글과 같은 글이거나 고쳐진 글일 수 있습니다. 카톡에서 한 번 더 확인해 주세요.'
         if ($null -eq $result.reason) { $result.reason = $notice } else { $result.reason += " $notice" }
     }
     return [pscustomobject]$result

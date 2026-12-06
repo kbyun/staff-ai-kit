@@ -985,6 +985,87 @@ foreach ($keptLast in @($false, $true)) {
     Assert-Frag $s.gap (-not $keptLast) 'P1 기준 상실은 놓침, P1c는 정상 연결'
 }
 
+# 18. R6: 앞 화면 맨 위의 같은 모양 조각 때문에 기준 글 뒤에 새로 온 읽지 못한 글을 숨기지 않는다.
+function F-ImagesT { param([double]$Top, [string]$Clock = '') $n = @(F-Images $Top); $n += F-One ($Top + 230); if ($Clock) { $n += F-Time $Clock ($Top + 232) }; $n }
+function Unr { param($s) @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count }
+$repeatNotice = 'unreadable_repeat_possible'
+foreach ($case in @('C1', 'C1t', 'C1c', 'C1legacy')) {
+    $s = New-State
+    $n = @()
+    if ($case -ceq 'C1t') { $n += F-ImagesT -150 '9:02'; $n += D-TalkH '네 확인했습니다' '9:02' 100 45 '김영희' }
+    elseif ($case -ceq 'C1c') { $n += D-TalkH '사진 정리했습니다' '9:02' 100 45 }
+    else { $n += F-ImagesT -150; $n += D-TalkH '사진 정리했습니다' '9:02' 100 45 }
+    Step-State $s $n
+    $s.pending = @()
+    if ($case -ceq 'C1legacy') {
+        # 기록 필드가 없는 옛 상태는 꼬리 기록만 쓴다. 꼬리가 아닌 맨 위 조각은 중복 근거가 아니다.
+        $s.PSObject.Properties.Remove('unreadable_places')
+        $s.PSObject.Properties.Remove('unreadable_observed')
+    }
+    $n = @()
+    if ($case -ceq 'C1t') { $n += F-Other '김영희' '네 확인했습니다' -380 '9:02'; $n += F-ImagesT -305 '9:02'; $n += D-Folded '내가 이어서 길게 쓴 안내입니다' '9:03' -40 }
+    else { $n += F-Mine '사진 정리했습니다' -330 '9:02'; $n += F-ImagesT -291; $n += D-Folded '내가 이어서 길게 쓴 안내입니다' '9:03' -34 }
+    Step-State $s $n
+    Assert-Frag (Unr $s) 1 "R6 $case 기준 글 뒤에 새로 온 사진 조각은 한 건으로 셈"
+    Assert-Frag $s.gap $false "R6 $case 연속성 판정 유지"
+    Assert-Frag (Get-KakaoField $s $repeatNotice $false) $false "R6 $case 새 글을 같은 글일 수 있다고 안내하지 않음"
+    $s.pending = @()
+    Step-State $s $n
+    Assert-Frag (Unr $s) 0 "R6 $case 같은 화면 다시 읽어도 다시 세지 않음"
+}
+# 기록 필드가 없는 옛 상태라도 마지막 기준 글 뒤에서 이미 알린 행은 다시 세지 않는다(8차와 같음).
+$s = New-State
+Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+$view = @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '합성 접힌 긴 안내입니다' '9:02' 145))
+Step-State $s $view
+Assert-Frag (Unr $s) 1 '옛 상태 준비 새 읽기 불가 한 건'
+$s.pending = @()
+$s.PSObject.Properties.Remove('unreadable_places'); $s.PSObject.Properties.Remove('unreadable_observed')
+Step-State $s $view
+Assert-Frag (Unr $s) 0 '옛 상태의 꼬리 기록은 같은 행을 다시 세지 않음'
+# 안내 문구: 같은 글이거나 고쳐진 글일 수 있다.
+$s = New-State
+Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
+$s.pending = @()
+# C2: 같은 모양으로 고쳐져 이름에 수정됨이 붙고 앞부분이 바뀜. 건수는 늘리지 않고 안내만 한다.
+Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-Message '홍길동, 회의 자료를 다시 정리했습니다 바뀐 곳, 수정됨, 오전 9:02' @((F-Body '회의 자료를 다시 정리했습니다 바뀐 곳...' 145 -Left 1060 -Width 243 -Height 66 -Edited), (New-Node 3 '전체보기' -Invoke)) 145 126))
+Assert-Frag (Unr $s) 0 'R6 C2 고쳐진 같은 자리 글은 건수를 늘리지 않음'
+Assert-Frag (Get-KakaoField $s $repeatNotice $false) $true 'R6 C2 고쳐졌을 수 있다는 안내 표시'
+# C3: 앞 글이 사라지고 같은 자리에 같은 종류의 다른 글이 보임.
+$s = New-State
+Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+Step-State $s @((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
+$s.pending = @()
+$n = @(); $n += F-Mine '오늘 일정 안내 드립니다' -200 '9:01'; $n += F-OtherFolded '홍길동' '두 번째 자료도 길게 올립니다 확인' '9:02' -161; $n += D-Folded '내가 길게 쓴 공지 앞부분입니다' '9:03' -40
+Step-State $s $n
+Assert-Frag (Get-KakaoField $s $repeatNotice $false) $true 'R6 C3 같은 자리의 다른 글도 같은 문구로 안내'
+# C4: 기준을 기다리는 동안 알린 읽지 못한 글 아래에 같은 종류가 하나 더 오면 한 건 더 센다.
+$s = New-State
+Step-State $s @(F-ImagesT 200)
+Assert-Frag (Unr $s) 1 'R6 C4 첫 읽지 못한 글'
+$s.pending = @()
+Step-State $s (@(F-ImagesT 120) + @(F-ImagesT 380))
+Assert-Frag (Unr $s) 1 'R6 C4 기준 대기 중 같은 종류가 하나 더 오면 한 건 더 셈'
+# 비교 규칙: 직전 기준 글 뒤의 같은 기준 글(빈 값은 빈 값하고만 같음)에서만 같은 행으로 본다.
+function New-Obs { param([string]$Id, $Anchor, [bool]$Tail = $true, [bool]$Legacy = $false, [int]$Index = 0, [int]$Ordinal = 1)
+    $o = [pscustomobject]@{ index = $Index; id = $Id; anchor = $Anchor; ordinal = $Ordinal; unique = $true; minute = $null; sender = $null; family = 'images'; unreadable = $true; tail = $Tail; last_attachment = $false }
+    if ($Legacy) { $o = [pscustomobject]@{ index = $Index; id = $Id; unreadable = $true; unique = $false; tail = $true; legacy = $true } }
+    $o }
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @(New-Obs 'x' 'a')).Count 1 '같은 기준 뒤 같은 행은 같은 행'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'a')).Count 0 '직전 기준 위의 같은 식별값은 새 행을 숨기지 않음'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' '') @(New-Obs 'x' 'a')).Count 0 '빈 기준 글은 다른 기준 글과 같지 않음(앞이 빔)'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @(New-Obs 'x' '')).Count 0 '빈 기준 글은 다른 기준 글과 같지 않음(뒤가 빔)'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' '') @(New-Obs 'x' '')).Count 1 '빈 기준 글은 빈 기준 글하고만 같음'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' $null -Legacy $true) @(New-Obs 'x' 'a')).Count 1 '기준 글을 기록하지 않은 옛 꼬리 기록은 식별값으로 맞춤'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a') @((New-Obs 'x' 'a' $true $false 0), (New-Obs 'x' 'a' $true $false 1))).Count 1 '같은 식별값이 하나 더 오면 한 건은 새 행'
+# 놓침 읽기('place')만 꼬리가 아닌 같은 자리(같은 기준 글, 같은 순서, 유일한 기준)의 행을 같은 행으로 본다.
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'a') 'tail').Count 0 '연결이 확인된 읽기는 꼬리가 아닌 행을 같은 행으로 보지 않음'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'a') 'place').Count 1 '놓침 읽기는 같은 기준 글 뒤 같은 순서의 행을 같은 행으로 봄'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' '' $false) @(New-Obs 'x' '') 'place').Count 0 '놓침 읽기도 기준 글이 빈 꼬리 아닌 행은 새 행'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'a' $true $false 0 2) 'place').Count 0 '놓침 읽기도 순서가 다르면 새 행'
+Assert-Frag (Find-KakaoUiaRepeatedUnreadable @(New-Obs 'x' 'a' $false) @(New-Obs 'x' 'b') 'place').Count 0 '놓침 읽기도 기준 글이 다르면 새 행'
+
 # 실제 intake 경로도 시험 모드와 발신 예외를 둔 임시 사본으로 확인한다.
 $ErrorActionPreference = 'Stop'
 $results = @()
@@ -1008,7 +1089,7 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
         F-Body ($Prefix + '...') ($Top + 22) -Left 1060 -Width 243 -Height 66
         New-Node 3 '전체보기' 'BaseText_QMLTYPE_1' '' @() ($Top + 70) 1070 50 15
         F-Time $Clock ($Top + 75) }
-    foreach ($case in @('E1','E2','E1c','B1')) {
+    foreach ($case in @('E1','E2','E1c','B1','C1','C2')) {
         $work = Join-Path $tempRoot $case
         $org = Join-Path $work '기관설정/카톡'
         $null = [IO.Directory]::CreateDirectory($org)
@@ -1035,6 +1116,15 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
             $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 200))
             $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 155), (D-TalkH '장소가 어디인가요?' '9:40' 281 45 '김영희'))
             $screens += ,@((D-OtherFolded '홍길동' '오늘 안내문 전체를 올립니다 길게' '9:30' 155), (D-TalkH '장소가 어디인가요?' '9:40' 281 45 '김영희'), (D-TalkH '장소가 어디인가요?' '9:41' 326 45 '김영희'))
+        } elseif ($case -ceq 'C1') {
+            # R6 지적 1: 화면 맨 위의 시각 없는 사진 조각을 본 뒤, 기준 글 뒤에 같은 모양의 새 사진 조각이 온다.
+            $screens += ,@((F-ImagesT -150), (D-TalkH '사진 정리했습니다' '9:02' 100 45))
+            $screens += ,@((F-Mine '사진 정리했습니다' -330 '9:02'), (F-ImagesT -291), (D-Folded '내가 이어서 길게 쓴 안내입니다' '9:03' -34))
+        } elseif ($case -ceq 'C2') {
+            # R6 지적 2: 알린 읽지 못한 글을 그 사람이 고쳐 이름에 수정됨이 붙는다.
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
+            $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-Message '홍길동, 회의 자료를 다시 정리했습니다 바뀐 곳, 수정됨, 오전 9:02' @((F-Body '회의 자료를 다시 정리했습니다 바뀐 곳...' 145 -Left 1060 -Width 243 -Height 66 -Edited), (New-Node 3 '전체보기' -Invoke)) 145 126))
         } else {
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45))
             $screens += ,@((D-TalkH '오늘 일정 안내 드립니다' '9:01' 100 45), (D-OtherFolded '홍길동' '회의 자료를 길게 정리했습니다 확인' '9:02' 145))
@@ -1063,10 +1153,18 @@ function Get-KakaoUiaValuePattern { param($Element) return $Element.Pattern }
                 Assert-Frag $runs[2].receipt_candidates 1 '기준 뒤 실제 새 질문의 후보 1'
                 Assert-Frag $runs[2].policy_reason 'eligible' '기준 뒤 실제 새 질문의 규칙 적격'
             }
+        } elseif ($case -ceq 'C1') {
+            Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1' 'R6 C1 통합 새 사진 조각은 읽지 못한 글 한 건'
+            Assert-Frag $runs[1].unreadable_notice '읽지 못한 글 1건 — 카톡에서 직접 확인해 주세요' 'R6 C1 통합 직원 안내'
+            Assert-Frag $runs[1].gap $false 'R6 C1 통합 연속성 유지'
+            Assert-Frag ([string]$runs[1].reason).Contains('같은 글이거나 고쳐진 글일 수 있습니다') $false 'R6 C1 통합 새 글에 같은 글 안내를 붙이지 않음'
+        } elseif ($case -ceq 'C2') {
+            Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1,0' 'R6 C2 통합 고쳐진 글은 건수를 늘리지 않음'
+            Assert-Frag $runs[2].reason.Contains('앞서 알린 읽지 못한 글과 같은 글이거나 고쳐진 글일 수 있습니다. 카톡에서 한 번 더 확인해 주세요') $true 'R6 C2 통합 고쳐진 글일 수 있다는 안내'
         } else {
             Assert-Frag (($runs | ForEach-Object { $_.unreadable_count }) -join ',') '0,1,0,0' 'B1 통합 회차별 읽기 불가 수'
             Assert-Frag @($messages | Where-Object { $_.message_type -ceq 'unreadable' }).Count 1 'B1 결과 파일에 같은 읽기 불가 글 한 줄만'
-            Assert-Frag $runs[3].reason.Contains('앞서 알린 읽지 못한 글과 같은 글일 수 있습니다') $true 'B1 통합 중복 가능성 안내'
+            Assert-Frag $runs[3].reason.Contains('앞서 알린 읽지 못한 글과 같은 글이거나 고쳐진 글일 수 있습니다. 카톡에서 한 번 더 확인해 주세요') $true 'B1 통합 중복 가능성 안내'
         }
         $results += [pscustomobject]@{ case = ($case + '_integration'); runs = $runs }
     }
