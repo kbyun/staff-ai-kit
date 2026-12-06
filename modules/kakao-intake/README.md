@@ -195,4 +195,4 @@ Windows 11의 시험 방 실측에서 최소화 상태와 원격 연결이 끊�
 
 `pwsh -NoProfile -File modules/kakao-intake/tests/Test-KakaoUiaUnreadable.ps1`은 읽지 못한 글과 분리된 화면 요소, 정상 연결과 실제 놓침의 반대 시험, 사진 표시, 문의처 기본값, 버전 기록을 합성 자료로 확인합니다.
 
-연결 판정 결과의 `screen_scale`은 창 배율, `screen_scale_effective`는 화면 높이로 제한한 실효 배율입니다. 배율 안내는 창 배율을 기준으로 합니다.
+연결 판정 결과의 `screen_scale`은 창 배율, `screen_scale_effective`는 화면 높이로 제한한 실효 배율입니다. 배율 안내는 창 배율을 기준으로 합니다. 짧은 묶음 없이 긴 묶음만 있는 화면에서는 실제보다 큰 배율을 추정할 수 있어 추가 검증이 필요합니다.
