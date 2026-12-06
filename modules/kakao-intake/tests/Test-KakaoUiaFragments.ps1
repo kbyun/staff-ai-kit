@@ -286,10 +286,10 @@ Assert-Frag (Get-Reason @(D-Board 400 -NoBoard)) 'unrecognized_label' '공지 �
 $state = New-State
 $q = D-Talk '공지 전 기준 안내입니다' '9:19' 300
 Step-State $state @($q)
-Step-State $state @($q, (D-Board 400))
+Step-State $state @($q, (D-Board 340))
 Assert-Frag $state.pending.Count 1 '공지 등록 한 건'
 Assert-Frag $state.gap $false '공지 등록은 놓침이 아님'
-Step-State $state @($q, (D-Board 400))
+Step-State $state @($q, (D-Board 340))
 Assert-Frag $state.pending.Count 1 '같은 공지 등록을 다시 세지 않음'
 $noticeMessage = ConvertTo-KakaoMessage $state.pending[0] $room 'uia'
 Assert-Frag $noticeMessage.message_type 'system' '공지 등록은 자동 답장 대상이 아님'
@@ -503,7 +503,8 @@ $s = New-State
 Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동'), (D-Talk $tailText '9:03' 220))
 Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Message '모르는 새 글, 오전 9:02' @() 140), (D-Talk '고친 질문입니다' '9:02' 200 '홍길동' -Edited), (D-Talk $tailText '9:03' 260))
 Assert-Frag $s.gap $true '아래 기준이 남아도 위쪽 수정과 앞 기준 사이의 읽지 못한 행은 놓침'
-Assert-Frag $s.pending.Count 0 '불완전한 위쪽 수정 연결로 새 행을 만들지 않음'
+Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'message' }).Count 0 '불완전한 위쪽 수정 연결로 새 질문을 만들지 않음'
+Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '수정 앞에 처음 보인 읽기 불가 행은 시각만으로 버리지 않음'
 $s = New-State
 Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $questionText '9:02' 160 '홍길동'), (D-Talk $tailText '9:03' 220))
 Step-State $s @((D-Talk $baseText '9:01' -400 '홍길동'), (D-Deleted 200), (D-Talk $tailText '9:03' 260))
@@ -559,4 +560,153 @@ foreach ($legacy in @('current', 'no_marks', 'no_places')) {
         Assert-Frag $s.pending.Count 1 '반복 관측해도 글 수 유지'
     }
 }
+function Assert-R2Case {
+    param([string]$Name, $State, [string]$Expect)
+    Assert-Frag $State.gap ($Expect.StartsWith('gap=true')) "$Name 놓침"
+    if ($Expect.StartsWith('gap=true')) { Assert-Frag $State.pending.Count 0 "$Name 질문을 수집하지 않음" }
+    if ($Name -cmatch 'CTRL8|FA5') {
+        $candidates = @($State.pending | Where-Object { $_.message_type -ceq 'user' -and -not (Test-KakaoDraftOnly $_) })
+        Assert-Frag $candidates.Count 1 "$Name 정상 새 질문 한 건"
+    }
+    if ($Name -cmatch 'FA[0-5]') { Assert-Frag $State.changed $true "$Name 옛 후보 무효화" }
+    if ($Name -cmatch 'FA3') {
+        Assert-Frag $State.pending.Count 0 '읽지 못한 앞 행으로 수정 본문을 확정하지 않음'
+        Assert-Frag $State.places.Count 3 '읽지 못한 행도 자리 목록에 보존'
+    }
+}
+
+# 11. R2 반례: 묶음도 끝까지 연결하고 앞 기준의 종류로 거짓 놓침을 만들지 않는다.
+# R2-CE8: last anchor survives as a far stale GROUP (s08 measured: group then 3,569 gap), middle burst absent.
+$s = New-State
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' 100), (D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' 160))
+Step-State $s @((D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' -3000), (D-Talk '장소가 어디인가요?' '9:02' 200 '홍길동'))
+Assert-R2Case 'R2_CE8_stale_group_anchor_hides_burst' $s 'gap=true'
+$s = New-State
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' 100), (D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' 160))
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' -3060), (D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' -3020), (D-Talk '장소가 어디인가요?' '9:02' 200 '홍길동'))
+Assert-R2Case 'R2_CE8b_stale_group_pair_hides_burst' $s 'gap=true'
+$s = New-State
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' 100), (D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' 160))
+Step-State $s @((D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' 160), (D-Talk '장소가 어디인가요?' '9:02' 200 '홍길동'))
+Assert-R2Case 'R2_CTRL8_adjacent_group_anchor' $s 'gap=false, candidates=1'
+# R2-CE9: deletion alignment ending on a stale group, then a big gap.
+$s = New-State
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' 100), (D-Talk '사라지는 마지막 기준 글입니다' '9:01' 160))
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' -3060), (D-Deleted -3020), (D-Talk '장소가 어디인가요?' '9:02' 200 '홍길동'))
+Assert-R2Case 'R2_CE9_stale_group_deleted_hides_burst' $s 'gap=true'
+$s = New-State
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' 100), (D-Talk '고칠 마지막 기준 글입니다' '9:01' 160))
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' -3060), (D-Talk '고친 마지막 기준 글입니다' '9:01' -3020 -Edited), (D-Talk '장소가 어디인가요?' '9:02' 200 '홍길동'))
+Assert-R2Case 'R2_CE9b_stale_group_edited_hides_burst' $s 'gap=true'
+
+# R2-FA: false alarm. Edited message directly below deleted / notice line / unreadable / attachment.
+$s = New-State
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Talk '고칠 마지막 글입니다' '9:01' 140))
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Talk '고친 마지막 글입니다' '9:01' 140 -Edited))
+Assert-R2Case 'R2_FA0_edit_after_message_control' $s 'gap=false, changed=true'
+$s = New-State
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Deleted 140), (D-Talk '고칠 마지막 글입니다' '9:01' 180))
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Deleted 140), (D-Talk '고친 마지막 글입니다' '9:01' 180 -Edited))
+Assert-R2Case 'R2_FA1_edit_after_deleted' $s 'gap=false (observe false alarm)'
+$s = New-State
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Board 140), (D-Talk '고칠 마지막 글입니다' '9:01' 196))
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Board 140), (D-Talk '고친 마지막 글입니다' '9:01' 196 -Edited))
+Assert-R2Case 'R2_FA2_edit_after_notice_line' $s 'gap=false (observe false alarm)'
+$s = New-State
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Message '확인되지 않은 첨부, 오전 9:00' @() 140), (D-Talk '고칠 마지막 글입니다' '9:01' 180))
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Message '확인되지 않은 첨부, 오전 9:00' @() 140), (D-Talk '고친 마지막 글입니다' '9:01' 180 -Edited))
+Assert-R2Case 'R2_FA3_edit_after_unreadable' $s 'gap=false (observe false alarm)'
+$s = New-State
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-File '9:00' 140), (D-Talk '고칠 마지막 글입니다' '9:01' 180))
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-File '9:00' 140), (D-Talk '고친 마지막 글입니다' '9:01' 180 -Edited))
+Assert-R2Case 'R2_FA4_edit_after_attachment' $s 'gap=false (observe false alarm)'
+$s = New-State
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Deleted 140), (D-Talk '고칠 기준 글입니다' '9:01' 180), (D-Talk '마지막으로 남는 안내입니다' '9:01' 220))
+Step-State $s @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Deleted 140), (D-Talk '고친 기준 글입니다' '9:01' 180 -Edited), (D-Talk '마지막으로 남는 안내입니다' '9:01' 220), (D-Talk '장소가 어디인가요?' '9:02' 260 '홍길동'))
+Assert-R2Case 'R2_FA5_edit_after_deleted_with_last_kept' $s 'gap=false (observe false alarm)'
+
+# R2-CE10: boundary. One single-line fragment (h32) missing gives 7+32+7=46.
+$s = New-State
+Step-State $s @((D-Talk '이전의 첫 기준 안내입니다' '9:00' 100), (D-Talk '사라지지 않은 마지막 기준 안내입니다' '9:01' 160))
+Step-State $s (@(F-Mine '사라지지 않은 마지막 기준 안내입니다' 100 '9:01') + @((D-Talk '장소가 어디인가요?' '9:02' 178 '홍길동')))
+Assert-R2Case 'R2_CE10_fragment_gap_46' $s 'gap=true'
+
+# 12. 처음 붙은 묶음에서 멈추지 않고 뒤의 모든 이웃을 확인한다.
+foreach ($fragment in @($false, $true)) {
+    foreach ($badEdge in @(1, 2, 3)) {
+        foreach ($distance in @(-1, 0, 7, 38, 39, 400)) {
+            $s = New-State
+            Step-State $s @(D-Talk $baseText '9:01' 100)
+            $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk '첫 새 안내입니다' '9:02' 140), (D-Talk '둘째 새 안내입니다' '9:03' 180), (D-Talk '셋째 새 안내입니다' '9:04' 220)))
+            $rows[0].fragment = $fragment
+            for ($n = $badEdge; $n -lt $rows.Count; $n++) { $rows[$n].screen_top += $distance }
+            Update-KakaoUiaRoom $s $rows
+            Assert-Frag $s.gap ($distance -lt 0 -or $distance -gt 38) "모든 이웃 검사: 조각 $fragment, 이웃 $badEdge, 간격 $distance"
+            Assert-Frag $s.pending.Count $(if ($distance -ge 0 -and $distance -le 38) { 3 } else { 0 }) '불확실한 연결에서는 질문 후보를 만들지 않음'
+        }
+    }
+    $s = New-State
+    Step-State $s @(D-Talk $baseText '9:01' 100)
+    $rows = @(Read-View @(D-Talk $baseText '9:01' 100))
+    $rows[0].fragment = $fragment
+    $rows[0].screen_top = $null
+    Update-KakaoUiaRoom $s $rows
+    Assert-Frag $s.gap $false '마지막 기준 행 뒤에 이웃이 없으면 거리 검사할 구간 없음'
+    Assert-Frag $s.pending.Count 0 '그대로인 마지막 기준 행은 다시 세지 않음'
+}
+foreach ($field in @('screen_top', 'screen_height', 'continuity_break_before')) {
+    $s = New-State
+    Step-State $s @(D-Talk $baseText '9:01' 100)
+    $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk '첫 새 안내입니다' '9:02' 140), (D-Talk $questionText '9:03' 180 '홍길동')))
+    $rows[2].$field = $null
+    if ($field -ceq 'continuity_break_before') { $rows[2].$field = $true }
+    Update-KakaoUiaRoom $s $rows
+    Assert-Frag $s.gap $true '두 번째 새 행의 위치 누락과 모르는 조각 경계도 놓침'
+}
+# 기준선에 정상 글이 없어도 다음 화면의 떨어진 이웃을 통과시키지 않는다.
+$s = New-State
+Update-KakaoUiaRoom $s @()
+Step-State $s @((D-Talk '새 첫 안내입니다' '9:01' 100), (D-Talk $questionText '9:02' 300 '홍길동'))
+Assert-Frag $s.gap $true '빈 기준선 뒤의 화면도 모든 이웃 확인'
+
+# 앞 행을 이미 관측한 경우만 불확실한 변경으로 남긴다. 처음 본 앞 행이면 놓침이다.
+foreach ($deleted in @($false, $true)) {
+    foreach ($known in @($false, $true)) {
+        $s = New-State
+        $first = @((D-Talk $baseText '9:00' 100))
+        if ($known) { $first += D-Message '확인되지 않은 첨부, 오전 9:00' @() 140 }
+        $first += D-Talk '고칠 마지막 글입니다' '9:01' 180
+        Step-State $s $first
+        $tail = D-Talk '고친 마지막 글입니다' '9:01' 180 -Edited
+        if ($deleted) { $tail = D-Deleted 180 }
+        Step-State $s @((D-Talk $baseText '9:00' 100), (D-Message '확인되지 않은 첨부, 오전 9:00' @() 140), $tail)
+        Assert-Frag $s.gap (-not $known) '수정과 삭제의 읽기 불가 앞 행은 이전 관측 여부로 구분'
+        Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count ([int](-not $known)) '처음 본 읽기 불가 행만 한 번 알림'
+        if ($known) {
+            Assert-Frag $s.changed $true '관측된 읽기 불가 앞 행이면 옛 후보 무효화'
+            Assert-Frag $s.pending.Count 0 '확정하지 못한 수정이나 삭제 본문은 수집하지 않음'
+        }
+        Step-State $s @((D-Talk $baseText '9:00' 100), (D-Message '확인되지 않은 첨부, 오전 9:00' @() 140), $tail)
+        Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count ([int](-not $known)) '다시 관측한 읽기 불가 행은 더 세지 않음'
+    }
+}
+# 13. 원문 칸의 표시가 무엇이든 구조를 못 확인한 답장은 읽지 않는다.
+foreach ($prefix in @('', '홍길동, ')) {
+    foreach ($originalMark in @('원본 메시지, 원문 예시', '사진', '파일', '확인하지 못한 원문 표시', '')) {
+        foreach ($body in @($questionText, "첫 줄`n장소가 어디인가요?")) {
+            $name = $prefix + '답장, ' + $body + ', 나에게 답장, ' + $originalMark + ', 오전 9:03'
+            $r = @(Read-View @(D-Message $name @(F-Body $body 200 -Left 1060 -Width 230) 200))[0]
+            Assert-Frag $r.screen_kind 'unreadable' '원문 표시와 무관하게 답장 이름 구조 확인'
+            Assert-Frag $r.unreadable_reason 'reply_unrecognized' '원문 표시가 달라도 답장 구조 누락 이유'
+        }
+    }
+}
+foreach ($sender in @('답장', '홍길동, 답장', '홍길동，표시')) {
+    $r = @(Read-View @(D-Talk $questionText '9:03' 200 $sender))[0]
+    Assert-Frag $r.screen_kind 'unreadable' '모호한 보낸 사람은 일반 질문으로 읽지 않음'
+    $r = @(Read-View @(F-Other $sender $questionText 200 '9:03'))[0]
+    Assert-Frag $r.screen_kind 'unreadable' '조각에서도 모호한 보낸 사람은 읽지 않음'
+}
+$r = @(Read-View @(D-Reply '답장, 답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:03' $questionText -Top 200))[0]
+Assert-Frag $r.screen_kind 'unreadable' '하위 답장 띠가 있어도 보낸 사람이 답장이면 읽지 않음'
 "통과: $checks 개 확인. 화면 밖 조각 묶기, 읽지 못한 글 다시 세지 않기, 답장, 공지 등록, 투표, 시각 없는 행과 답장·수정 중 발신 멈춤을 합성 화면으로 확인했습니다."

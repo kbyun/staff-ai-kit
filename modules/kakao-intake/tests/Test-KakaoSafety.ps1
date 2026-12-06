@@ -122,6 +122,11 @@ $receipt
 
     function Write-SafetyView {
         param([object[]]$Rows)
+        # 발신 관문 시험의 합성 화면에도 이웃 좌표를 준다.
+        for ($n = 0; $n -lt $Rows.Count; $n++) {
+            $Rows[$n] | Add-Member -NotePropertyName screen_top -NotePropertyValue ($n * 40) -Force
+            $Rows[$n] | Add-Member -NotePropertyName screen_height -NotePropertyValue 40 -Force
+        }
         [IO.File]::WriteAllLines((Join-Path $uia 'fixture.jsonl'), [string[]]@($Rows | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress }), $script:KakaoUtf8)
     }
     function New-SafetyCase {

@@ -182,7 +182,7 @@ function ConvertFrom-KakaoUiaReply {
         }
         $offset = $Summary.IndexOf($middle, $offset + 1, [StringComparison]::Ordinal)
     }
-    if ($found.Count -ne 1 -or $found[0].sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $Clock }
+    if ($found.Count -ne 1 -or $found[0].sender -ceq '답장' -or $found[0].sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $Clock }
     $marked = (Get-KakaoField $Item 'edited_mark' $false) -eq $true
     return New-KakaoUiaMessageRow $found[0].sender 'user' $body $Clock -Edited ($found[0].edited -or $marked) -Confirmed ($found[0].edited -and $marked) -Reply $true
 }
@@ -238,7 +238,7 @@ function ConvertFrom-KakaoUiaItem {
     if ($null -ne $bodyEdits -and $bodyEdits -gt 1) { return New-KakaoUiaUnreadable $Item 'multiple_body_edits' $clock }
     if ((Get-KakaoField $Item 'reply_header' $false) -eq $true) { return ConvertFrom-KakaoUiaReply $Item $summary $clock }
     # 답장 이름인데 하위 띠를 확인하지 못했으면 일반 글로 승격하지 않는다. 본문의 낱말 「답장」과 구분한다.
-    if ($summary -cmatch '(?s)(?:\A|, )답장, .+, .+에게 답장, 원본 메시지(?:, |\z)') {
+    if ($summary -cmatch '(?s)\A(?:[^,]+, )?답장, .*?, [^,]+에게 답장(?:, |\z)') {
         return New-KakaoUiaUnreadable $Item 'reply_unrecognized' $clock
     }
     $values = Get-KakaoField $Item 'link_cards' @()
@@ -292,7 +292,7 @@ function ConvertFrom-KakaoUiaItem {
         $sender = '[나]'
         if ($type -ceq 'user') { $type = 'self' }
     }
-    if ($sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $Item 'unrecognized_sender' $clock }
+    if ($sender -ceq '답장' -or $sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $Item 'unrecognized_sender' $clock }
     return [pscustomobject]@{
         kind = 'message'; type = $type; sender = $sender; text = $body; date = $null; minute = $clock; full_view = $fullView
         truncated = $truncated; edited = ($edited -or $marked); edit_confirmed = $confirmed; link_card = ($cards.Count -gt 0)
@@ -378,7 +378,7 @@ function ConvertFrom-KakaoUiaPieceGroup {
     $self = (Test-KakaoUiaNumber $Group.right) -and (Test-KakaoUiaNumber $Group.area_right) -and
         ([double]$Group.right -ge ([double]$Group.area_right - $script:KakaoUiaPieceGap.self_edge))
     if ($null -ne $Group.header) {
-        if ($self -or -not $Group.header.sender -or $Group.header.sender -match '[\p{C}]') { return New-KakaoUiaUnreadable $stand 'fragment_sender_unknown' $minute }
+        if ($self -or -not $Group.header.sender -or $Group.header.sender -ceq '답장' -or $Group.header.sender -match '[,，\p{C}]') { return New-KakaoUiaUnreadable $stand 'fragment_sender_unknown' $minute }
         $sender = [string]$Group.header.sender
     } elseif ($self) {
         $sender = ''
