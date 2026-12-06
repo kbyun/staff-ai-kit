@@ -469,7 +469,7 @@ Step-State $s @((D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk $tailText '9:
 Step-State $s @((D-Message '모르는 새 글, 오전 9:03' @() 40), (D-Talk $baseText '9:01' 100 '홍길동'), (D-Talk '고친 마지막 글입니다' '9:02' 160 '홍길동' -Edited))
 Assert-Frag $s.gap $true '위의 새 글 시각이 아래 기준보다 늦으면 수정 설명 실패'
 Assert-Frag @($s.pending | Where-Object screen_kind -CEQ 'unreadable').Count 1 '날짜 추정으로 전날이 된 새 시각 모순 행도 알림'
-foreach ($distance in @(0, 7, 23, 32, 38, 39, 406)) {
+foreach ($distance in @(-3, -2, -1, 0, 7, 23, 32, 38, 39, 40, 41, 406)) {
     $s = New-State
     Step-State $s @(D-Talk $baseText '9:01' 100)
     $fragmentRows = @(Read-View (@(F-Mine $baseText 100 '9:01') + @(D-Talk $questionText '9:02' (132 + $distance) '홍길동')))
@@ -478,8 +478,8 @@ foreach ($distance in @(0, 7, 23, 32, 38, 39, 406)) {
     Assert-Frag $fragmentRows[0].screen_height 32 '조각 높이'
     Assert-Frag $fragmentRows[1].fragment $false '일반 묶음 출처'
     Update-KakaoUiaRoom $s $fragmentRows
-    Assert-Frag $s.gap ($distance -gt 38) "실측 연결 간격 경계 $distance"
-    Assert-Frag $s.pending.Count ([int]($distance -le 38)) "연속성이 확인된 질문만 수집 $distance"
+    Assert-Frag $s.gap ($distance -lt -2 -or $distance -gt 40) "실측 연결 간격 경계 $distance"
+    Assert-Frag $s.pending.Count ([int]($distance -ge -2 -and $distance -le 40)) "연속성이 확인된 질문만 수집 $distance"
 }
 $s = New-State
 Step-State $s @(D-Talk $baseText '9:01' 100)
@@ -634,15 +634,15 @@ Assert-R2Case 'R2_CE10_fragment_gap_46' $s 'gap=true'
 # 12. 처음 붙은 묶음에서 멈추지 않고 뒤의 모든 이웃을 확인한다.
 foreach ($fragment in @($false, $true)) {
     foreach ($badEdge in @(1, 2, 3)) {
-        foreach ($distance in @(-1, 0, 7, 38, 39, 400)) {
+        foreach ($distance in @(-3, -2, -1, 0, 7, 38, 39, 40, 41, 400)) {
             $s = New-State
             Step-State $s @(D-Talk $baseText '9:01' 100)
             $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk '첫 새 안내입니다' '9:02' 140), (D-Talk '둘째 새 안내입니다' '9:03' 180), (D-Talk '셋째 새 안내입니다' '9:04' 220)))
             $rows[0].fragment = $fragment
             for ($n = $badEdge; $n -lt $rows.Count; $n++) { $rows[$n].screen_top += $distance }
             Update-KakaoUiaRoom $s $rows
-            Assert-Frag $s.gap ($distance -lt 0 -or $distance -gt 38) "모든 이웃 검사: 조각 $fragment, 이웃 $badEdge, 간격 $distance"
-            Assert-Frag $s.pending.Count $(if ($distance -ge 0 -and $distance -le 38) { 3 } else { 0 }) '불확실한 연결에서는 질문 후보를 만들지 않음'
+            Assert-Frag $s.gap ($distance -lt -2 -or $distance -gt 40) "모든 이웃 검사: 조각 $fragment, 이웃 $badEdge, 간격 $distance"
+            Assert-Frag $s.pending.Count $(if ($distance -ge -2 -and $distance -le 40) { 3 } else { 0 }) '불확실한 연결에서는 질문 후보를 만들지 않음'
         }
     }
     $s = New-State
@@ -709,4 +709,66 @@ foreach ($sender in @('답장', '홍길동, 답장', '홍길동，표시')) {
 }
 $r = @(Read-View @(D-Reply '답장, 답장, 장소가 어디인가요?, 나에게 답장, 원본 메시지, 앞선 안내 글, 오전 9:03' $questionText -Top 200))[0]
 Assert-Frag $r.screen_kind 'unreadable' '하위 답장 띠가 있어도 보낸 사람이 답장이면 읽지 않음'
+# 14. 배율에 맞춘 간격과 반올림 여유는 실제 빠진 한 줄을 숨기지 않는다.
+foreach ($scale in @(1.0, 1.25, 1.5)) {
+    foreach ($distance in @(-3.0, -2.0, -1.0, 0.0, (38 * $scale), (38 * $scale + 2), (38 * $scale + 2.01), (46 * $scale))) {
+        $s = New-State
+        Step-State $s @(D-Talk $baseText '9:01' 100)
+        $rows = @(Read-View @((D-Talk $baseText '9:01' 100), (D-Talk $questionText '9:02' 140 '홍길동')))
+        $rows[1].screen_top = 140 + $distance
+        Update-KakaoUiaRoom $s $rows -ScreenScale $scale
+        Assert-Frag $s.gap ($distance -lt -2 -or $distance -gt (38 * $scale + 2)) "배율 $scale, 간격 $distance"
+    }
+}
+. (Join-Path $source 'adapters/uia/versions.ps1')
+Assert-Frag (Get-KakaoUiaScaleNotice 1.0) $null '100% 배율은 추가 안내 없음'
+Assert-Frag (Get-KakaoUiaScaleNotice 1.25 '담당 부서') '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '확인하지 않은 배율 안내'
+Assert-Frag (Get-KakaoUiaScaleNotice $null '담당 부서') '확인하지 않은 화면 배율 모름 — 놓친 구간 안내가 잦으면 담당 부서에게 알려 주세요' '배율 읽기 실패 안내'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    Assert-Frag (Get-KakaoUiaScreenScale ([IntPtr]::Zero)) $null '맥에서 배율 읽기는 실패하지 않고 모름'
+}
+
+# 15. 화면 끝의 모르는 조각과 본문 없는 머리는 한 번만 센다. 중간 경계는 계속 놓침이다.
+foreach ($headerOnly in @($false, $true)) {
+    $s = New-State
+    Step-State $s @(D-Talk $baseText '9:01' 100)
+    $tail = @(F-Group 'ChatLogContentSticker_QMLTYPE_1' @() 146 90)
+    if ($headerOnly) { $tail = @(F-Profile 146) + @(F-Name '홍길동' 146) }
+    $view = @((D-Talk $baseText '9:01' 100)) + $tail
+    Step-State $s $view
+    Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '끝 조각 읽지 못한 글 한 건'
+    Assert-Frag $s.pending[0].unreadable_reason 'fragment_without_body' '끝 조각은 본문을 추측하지 않음'
+    $s.pending = @()
+    Step-State $s $view
+    Assert-Frag $s.pending.Count 0 '같은 끝 조각을 다시 세지 않음'
+    if (-not $headerOnly) {
+        Step-State $s @((D-Talk $baseText '9:01' 100), (D-Talk '다음에 온 별도 안내입니다' '9:02' 140), (F-Group 'ChatLogContentSticker_QMLTYPE_1' @() 186 90))
+        Assert-Frag @($s.pending | Where-Object { $_.screen_kind -ceq 'unreadable' }).Count 1 '새 기준 글 뒤의 별도 끝 조각은 새로 알림'
+    }
+}
+$s = New-State
+Step-State $s @(D-Talk $baseText '9:01' 100)
+Step-State $s @((D-Talk $baseText '9:01' 100), (F-Group 'ChatLogContentSticker_QMLTYPE_1' @() 140 40), (D-Talk $questionText '9:02' 180 '홍길동'))
+Assert-Frag $s.gap $true '중간 모르는 조각은 놓침 유지'
+
+# 16. 본문을 확정하지 못한 수정은 방별 변경 안내 한 건으로 남긴다.
+foreach ($mode in @('last', 'overlap', 'date')) {
+    $s = New-State
+    $first = @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Message '확인되지 않은 첨부, 오전 9:00' @() 140), (D-Talk '모임은 10시입니다' '9:01' 180))
+    $next = @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Message '확인되지 않은 첨부, 오전 9:00' @() 140), (D-Talk '모임은 11시로 바뀌었습니다' '9:01' 180 -Edited))
+    if ($mode -ceq 'overlap') {
+        $first += D-Talk '마지막으로 남는 안내입니다' '9:01' 220
+        $next += D-Talk '마지막으로 남는 안내입니다' '9:01' 220
+    } elseif ($mode -ceq 'date') {
+        $first = @((D-Talk '앞쪽 기준 안내입니다' '9:00' 100), (D-Talk '모임은 10시입니다' '9:01' 140), (D-Talk '마지막으로 남는 안내입니다' '9:01' 180))
+        $next = @((D-Talk '앞쪽 기준 안내입니다' '9:00' 60), (D-Message '날짜 2026년 12월 6일 일요일' @(New-Node 3 '2026년 12월 6일 일요일') 100), (D-Talk '모임은 11시로 바뀌었습니다' '9:01' 140 -Edited), (D-Talk '마지막으로 남는 안내입니다' '9:01' 180))
+    }
+    Step-State $s $first
+    Step-State $s $next
+    Assert-Frag $s.changed_unconfirmed_count 1 "확정하지 못한 수정 안내 $mode"
+    Assert-Frag $s.pending.Count 0 '확정하지 못한 본문은 남기지 않음'
+    Step-State $s $next
+    Assert-Frag $s.changed_unconfirmed_count 1 '같은 화면의 변경 안내는 누적하지 않음'
+}
+
 "통과: $checks 개 확인. 화면 밖 조각 묶기, 읽지 못한 글 다시 세지 않기, 답장, 공지 등록, 투표, 시각 없는 행과 답장·수정 중 발신 멈춤을 합성 화면으로 확인했습니다."

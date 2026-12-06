@@ -545,7 +545,7 @@ function Resolve-KakaoUiaBorrowedMinutes {
 }
 
 function ConvertFrom-KakaoUiaItems {
-    param([string]$Room, [object[]]$Items, [DateTimeOffset]$Now = [DateTimeOffset]::Now, [switch]$IncludeFoldedSelf)
+    param([string]$Room, [object[]]$Items, [DateTimeOffset]$Now = [DateTimeOffset]::Now, [switch]$IncludeFoldedSelf, $ScreenScale = $null)
     $position = 0
     $pieces = New-Object 'System.Collections.Generic.List[object]'
     $entries = @(foreach ($item in $Items) {
@@ -572,6 +572,27 @@ function ConvertFrom-KakaoUiaItems {
         $entries = @($entries | Sort-Object -Property @{ Expression = { [double]$_.top } }, @{ Expression = { $_.position } })
     } else {
         $entries = @($entries | Sort-Object -Property @{ Expression = { $_.position } })
+    }
+    # 마지막 행 뒤의 경계나 머리 조각도 사라지지 않게 읽지 못한 글 한 건으로 남긴다.
+    $tailStart = $entries.Count
+    while ($tailStart -gt 0 -and $entries[$tailStart - 1].barrier) { $tailStart-- }
+    if ($tailStart -lt $entries.Count) {
+        $tail = $entries[$tailStart]
+        # 좌표는 스크롤로 바뀐다. 앞 행과 조각 종류의 지문으로 같은 끝 조각만 중복 제외한다.
+        $context = ''
+        if ($tailStart -gt 0) {
+            $before = $entries[$tailStart - 1].row
+            $context = Get-KakaoHash $before.sender ([string]$before.minute) $before.text $before.kind $before.type
+        }
+        $marks = @(foreach ($entry in $entries[$tailStart..($entries.Count - 1)]) {
+            foreach ($piece in $pieces) {
+                if ($piece.position -eq $entry.position) { Get-KakaoHash $piece.piece ([string]$piece.name) ([string](Get-KakaoField $piece 'value')) }
+            }
+        })
+        $stand = [pscustomobject]@{ name = '끝 조각'; value = (Get-KakaoHash $context ($marks -join ',')) }
+        $tail.row = New-KakaoUiaUnreadable $stand 'fragment_without_body'
+        $tail.barrier = $false
+        if ($tailStart + 1 -lt $entries.Count) { $entries = @($entries[0..$tailStart]) }
     }
     Resolve-KakaoUiaBorrowedMinutes $entries
     # 지문은 그대로 두고, 이어 읽기가 조각의 불완전한 구간을 확인할 수 있도록 좌표와 출처를 넘긴다.
@@ -640,7 +661,7 @@ function ConvertFrom-KakaoUiaItems {
             link_card = (Get-KakaoField $row 'link_card' $false) -eq $true
             reply = (Get-KakaoField $row 'reply' $false) -eq $true
             order_source = $order
-            screen_top = $row.screen_top; screen_height = $row.screen_height; fragment = $row.fragment
+            screen_scale = $ScreenScale; screen_top = $row.screen_top; screen_height = $row.screen_height; fragment = $row.fragment
             continuity_break_before = $row.continuity_break_before; screen_minute = $row.minute
         }
     }

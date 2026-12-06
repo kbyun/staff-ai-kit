@@ -204,7 +204,7 @@ if ([IO.File]::Exists((Join-Path $PSScriptRoot 'fail'))) { throw '합성 화면 
         [IO.File]::WriteAllLines((Join-Path $adapter 'fixture.jsonl'), [string[]]$rows, $script:KakaoUtf8)
     }
     function Invoke-F16Intake { ConvertFrom-KakaoJson (& (Join-Path $scripts 'intake.ps1') -WorkDir $root) }
-    function Write-F16Versions { param($Versions) Write-KakaoAtomic (Join-Path $adapter 'fixture.meta.json') (ConvertTo-Json -InputObject @{ kakao_versions = $Versions } -Depth 5) }
+    function Write-F16Versions { param($Versions, $Scale = $null) Write-KakaoAtomic (Join-Path $adapter 'fixture.meta.json') (ConvertTo-Json -InputObject @{ kakao_versions = $Versions; screen_scale = $Scale } -Depth 5) }
     Write-F16View @($a, $cases[0])
     Write-F16Versions $known
     $first = Invoke-F16Intake
@@ -212,10 +212,15 @@ if ([IO.File]::Exists((Join-Path $PSScriptRoot 'fail'))) { throw '합성 화면 
     Assert-F16 $first.unreadable_count 0 '기준선 읽기 불가 건수 제외'
     Assert-F16 $first.rooms[0].kakao_versions.Count 2 '글이 없어도 두 실행 파일 버전 기록'
     Assert-F16 $first.rooms[0].version_notice $null '정상 버전으로 시작'
+    Assert-F16 $first.rooms[0].screen_scale $null '배율 모름도 수집 계속'
+    Assert-F16 $first.rooms[0].scale_notice '확인하지 않은 화면 배율 모름 — 놓친 구간 안내가 잦으면 교육 운영팀에게 알려 주세요' '모르는 배율과 문의처 안내'
+    Write-F16Versions $known 1.25
     Write-F16View @($a, $cases[0], $cases[1], $cases[1])
     & (Join-Path $scripts 'collector-run.ps1') -WorkDir $root
     & (Join-Path $scripts 'collector-run.ps1') -WorkDir $root
     $second = Invoke-F16Intake
+    Assert-F16 $second.rooms[0].screen_scale 1.25 '배율 메타데이터 전달'
+    Assert-F16 $second.rooms[0].scale_notice '확인하지 않은 화면 배율 125% — 놓친 구간 안내가 잦으면 교육 운영팀에게 알려 주세요' '배율 안내 전달'
     Assert-F16 $second.unreadable_count 2 '같은 내용의 모르는 글 두 건 보존'
     Assert-F16 $second.rooms[0].unreadable_count 2 '수집기가 남긴 읽기 불가 건수'
     Assert-F16 $second.rooms[0].unreadable_notice '읽지 못한 글 2건 — 카톡에서 직접 확인해 주세요' '직원 안내'
@@ -226,7 +231,7 @@ if ([IO.File]::Exists((Join-Path $PSScriptRoot 'fail'))) { throw '합성 화면 
     Assert-F16 $normal.new_count 1 '모르는 글 다음 정상 글 보존'
     Assert-F16 $normal.rooms[0].gap $false '읽지 못한 글을 건너 정상 문맥 연결'
     Assert-F16 (Read-KakaoJson (Join-Path $paths.State 'current-intake.json')).new_hashes.Count 1 '정상 새 글만 발신 후보'
-    Write-F16Versions $other
+    Write-F16Versions $other 1.0
     Write-F16View @($cases[0], $c, $cases[2])
     $gap = Invoke-F16Intake
     Assert-F16 $gap.rooms[0].gap $true '기준 정상 글이 사라지면 실제 놓침 경보'
@@ -235,6 +240,7 @@ if ([IO.File]::Exists((Join-Path $PSScriptRoot 'fail'))) { throw '합성 화면 
     Assert-F16 $gap.rooms[0].reason.Contains('문의: 교육 운영팀') $true '놓침 안내의 기관 문의처'
     Assert-F16 $gap.rooms[0].reason.Contains('다시 시작해 줘') $true '놓침 안내의 재개 방법'
     Assert-F16 $gap.rooms[0].version_notice.Contains('27.1.0.999') $true '새 버전을 차단 없이 알림'
+    Assert-F16 $gap.rooms[0].scale_notice $null '100% 배율 안내 없음'
     Assert-F16 $gap.rooms[0].status 'ok' '새 버전 때문에 수집을 막지 않음'
     Assert-F16 (Read-KakaoJson (Join-Path $paths.State 'current-intake.json')).new_hashes.Count 0 '놓침 뒤 발신 차단 유지'
     Assert-F16 (Invoke-F16Intake).unreadable_count 0 '놓친 구간의 읽기 불가도 중복 없음'

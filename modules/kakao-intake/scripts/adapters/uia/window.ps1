@@ -1,5 +1,39 @@
 ﻿. (Join-Path $PSScriptRoot 'parser.ps1')
 
+# 배율을 읽지 못해도 수집은 계속한다. null은 모름이다.
+function Get-KakaoUiaScreenScale {
+    param([IntPtr]$Handle)
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $null }
+    try {
+        if (-not ('StaffKakaoDpi' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class StaffKakaoDpi
+{
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+    public static double Read(IntPtr window)
+    {
+        try { uint dpi = GetDpiForWindow(window); if (dpi > 0) return dpi / 96.0; } catch { }
+        try {
+            IntPtr monitor = MonitorFromWindow(window, 2);
+            uint x, y;
+            if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out x, out y) == 0 && x > 0)
+                return x / 96.0;
+        } catch { }
+        return 0;
+    }
+}
+'@
+        }
+        $scale = [StaffKakaoDpi]::Read($Handle)
+        if ($scale -gt 0) { return $scale }
+    } catch { }
+    return $null
+}
+
 function Get-KakaoUiaRoom {
     param([string]$Room)
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -80,7 +114,7 @@ public static class StaffKakaoWindows
         if ($count.Success) { $null = [int]::TryParse($count.Groups[1].Value, [ref]$members) }
     }
     if ($members -lt 1) { throw '카카오톡 방의 참여자 수를 확인할 수 없습니다.' }
-    [pscustomobject]@{ room = $Room; members = $members; handle = $windows[0]; elements = $all }
+    [pscustomobject]@{ room = $Room; members = $members; handle = $windows[0]; screen_scale = (Get-KakaoUiaScreenScale $windows[0]); elements = $all }
 }
 
 function Get-KakaoUiaValuePattern {
@@ -285,7 +319,7 @@ function Get-KakaoUiaItems {
 function Get-KakaoUiaRows {
     param($Target, [switch]$IncludeFoldedSelf)
     $items = @(Get-KakaoUiaItems $Target)
-    $rows = @(ConvertFrom-KakaoUiaItems -Room $Target.room -Items $items -IncludeFoldedSelf:$IncludeFoldedSelf)
+    $rows = @(ConvertFrom-KakaoUiaItems -Room $Target.room -Items $items -ScreenScale (Get-KakaoField $Target 'screen_scale') -IncludeFoldedSelf:$IncludeFoldedSelf)
     if (@($items | Where-Object { $_.is_message }).Count -gt 0 -and $rows.Count -eq 0) {
         throw '카카오톡 화면에서 글 형식을 확인할 수 없습니다. 카카오톡 버전을 확인해 주세요.'
     }

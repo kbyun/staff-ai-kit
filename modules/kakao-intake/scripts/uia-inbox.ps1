@@ -94,12 +94,19 @@ function Get-KakaoUiaPair {
         [string]::Equals($Before.slot, (ConvertTo-KakaoUiaPlace $Row).slot, [StringComparison]::Ordinal)) { return 'edited' }
 }
 
-# 내 글과 같은 계정의 다른 기기 글에서 잰 연결 간격은 0~38 화면 점이다.
+# Windows 화면 배율 100%와 기본 글자 크기에서 잰 연결 간격은 0~38 화면 점이다.
 # 다른 사람 글 조각의 간격은 아직 재지 않았다. 좌표와 시각 연결만 검사하며 본문은 추측하지 않는다.
 function Test-KakaoUiaCoordinate {
     param($Value)
     if ($Value -isnot [double] -and $Value -isnot [int] -and $Value -isnot [long] -and $Value -isnot [decimal]) { return $false }
     return -not ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value))
+}
+
+function Get-KakaoUiaGapLimit {
+    param($Row)
+    $scale = Get-KakaoField $Row 'screen_scale'
+    if (-not (Test-KakaoUiaCoordinate $scale) -or $scale -le 0) { $scale = 1.0 }
+    return (38 * $scale + 2)
 }
 
 function Test-KakaoUiaContinuousRows {
@@ -113,7 +120,7 @@ function Test-KakaoUiaContinuousRows {
         if ($i -eq $Start) { continue }
         $before = $Rows[$i - 1]
         $distance = [double]$top - ([double]$before.screen_top + [double]$before.screen_height)
-        if ($distance -lt 0 -or $distance -gt 38 -or (Get-KakaoField $row 'continuity_break_before' $false) -eq $true) { return $false }
+        if ($distance -lt -2 -or $distance -gt (Get-KakaoUiaGapLimit $row) -or (Get-KakaoField $row 'continuity_break_before' $false) -eq $true) { return $false }
         if ((ConvertTo-KakaoTime $before.time) -gt (ConvertTo-KakaoTime $row.time)) { return $false }
         # 날짜 추정이 위아래 시각 모순을 전날로 숨기는 경우도 설명 근거로 쓰지 않는다.
         $a = Get-KakaoField $before 'screen_minute'; $b = Get-KakaoField $row 'screen_minute'
@@ -142,7 +149,7 @@ function Get-KakaoUiaAlignment {
             $left = $Rows[$i - 1]; $right = $Rows[$i]
             $top = Get-KakaoField $right 'screen_top'; $oldTop = Get-KakaoField $left 'screen_top'; $height = Get-KakaoField $left 'screen_height'
             if (-not (Test-KakaoUiaCoordinate $top) -or -not (Test-KakaoUiaCoordinate $oldTop) -or
-                -not (Test-KakaoUiaCoordinate $height) -or $top - $oldTop - $height -gt 38 -or $top - $oldTop - $height -lt 0) { $lastMinute = $null }
+                -not (Test-KakaoUiaCoordinate $height) -or $top - $oldTop - $height -gt (Get-KakaoUiaGapLimit $right) -or $top - $oldTop - $height -lt -2) { $lastMinute = $null }
         }
         $minute = Get-KakaoField $Rows[$i] 'screen_minute'
         if ($null -eq $minute) { continue }
@@ -230,7 +237,10 @@ function Set-KakaoUiaLatest {
 }
 
 function Update-KakaoUiaRoom {
-    param($State, [object[]]$Rows)
+    param($State, [object[]]$Rows, $ScreenScale = $null)
+    if ($PSBoundParameters.ContainsKey('ScreenScale')) {
+        foreach ($row in $Rows) { $row | Add-Member -NotePropertyName screen_scale -NotePropertyValue $ScreenScale -Force }
+    }
     # 읽지 못한 글과 읽지 않음 표시는 앞뒤를 연결하는 증거로 쓰지 않는다.
     $readable = @($Rows | Where-Object { $_.screen_kind -cnotin @('unread', 'unreadable') })
     # 삭제 표시는 시각과 보낸 사람이 없어 기준 글로 쓰지 않고 자리만 기억한다.
@@ -324,6 +334,12 @@ function Update-KakaoUiaRoom {
     if ($null -ne $change -and $change.unexplained) {
         $State | Add-Member -NotePropertyName changed -NotePropertyValue $true -Force
         foreach ($pending in @($State.pending)) { $pending | Add-Member -NotePropertyName changed_later -NotePropertyValue $true -Force }
+    }
+
+    if (($null -ne $overlapAlignment -and $overlapAlignment.unexplained) -or ($null -ne $change -and $change.unexplained)) {
+        # 내용이나 변경 건수를 추측하지 않는다. 이번 화면에서 확정하지 못한 변경 구간 한 건이다.
+        $count = [int](Get-KakaoField $State 'changed_unconfirmed_count' 0)
+        $State | Add-Member -NotePropertyName changed_unconfirmed_count -NotePropertyValue ($count + 1) -Force
     }
 
     if ($missing) {
@@ -451,7 +467,7 @@ function Receive-KakaoUiaRoom {
     $temp = Join-Path $Paths.State ("uia-read-$([Guid]::NewGuid().ToString('N')).jsonl")
     . (Join-Path $PSScriptRoot 'adapters/uia/versions.ps1')
     $contact = Get-KakaoContact $Paths
-    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; screen_order = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
+    $result = [ordered]@{ kakao_versions = @(); version_notice = $null; screen_scale = $null; scale_notice = $null; screen_order = $null; status = 'ok'; reason = $null; gap = $false; members_verified = $false; baseline = $false; state = $state }
     try {
         $null = & (Join-Path $Adapter.Dir 'read.ps1') -Room $Room.name -ExpectMembers $Room.members -Since ([DateTimeOffset]::MinValue) -Out $temp
         if (-not [IO.File]::Exists($temp)) { throw '카카오톡 화면에서 글 목록을 읽지 못했습니다.' }
@@ -465,7 +481,13 @@ function Receive-KakaoUiaRoom {
             }
         }
         $result.baseline = -not $state.started
-        Update-KakaoUiaRoom $state $rows
+        $scale = $null
+        if ([IO.File]::Exists(($temp + '.meta.json'))) {
+            try { $scale = Get-KakaoField (Read-KakaoJson ($temp + '.meta.json')) 'screen_scale' } catch { }
+        }
+        if (-not (Test-KakaoUiaCoordinate $scale) -or $scale -le 0) { $scale = $null }
+        $result.screen_scale = $scale
+        Update-KakaoUiaRoom $state $rows -ScreenScale $scale
         if ($rows.Count -gt 0) { $result.screen_order = Get-KakaoField $state 'screen_order' }
         $Inbox.rooms = @($Inbox.rooms | Where-Object { -not [string]::Equals($_.room, $Room.name, [StringComparison]::Ordinal) }) + @($state)
         $result.members_verified = $true
@@ -480,7 +502,9 @@ function Receive-KakaoUiaRoom {
                 $result.version_notice = Get-KakaoUiaVersionNotice $result.kakao_versions $contact
             } catch { }
         }
+        $result.scale_notice = Get-KakaoUiaScaleNotice $result.screen_scale $contact
         if ($null -ne $result.state) {
+            $result.state | Add-Member -NotePropertyName screen_scale -NotePropertyValue $result.screen_scale -Force
             $result.state | Add-Member -NotePropertyName kakao_versions -NotePropertyValue $result.kakao_versions -Force
             $result.state | Add-Member -NotePropertyName version_read_at -NotePropertyValue ([DateTimeOffset]::UtcNow.ToString('o')) -Force
         }

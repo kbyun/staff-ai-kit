@@ -13,6 +13,7 @@ param(
 $versions = @(Get-KakaoUiaVersions)
 Write-KakaoAtomic ([IO.Path]::GetFullPath($Out + '.meta.json')) (ConvertTo-Json -InputObject @{ kakao_versions = $versions } -Depth 4 -Compress)
 $target = Get-KakaoUiaRoom $Room
+Write-KakaoAtomic ([IO.Path]::GetFullPath($Out + '.meta.json')) (ConvertTo-Json -InputObject @{ kakao_versions = $versions; screen_scale = (Get-KakaoField $target 'screen_scale') } -Depth 4 -Compress)
 if ($PSBoundParameters.ContainsKey('ExpectMembers') -and $target.members -ne $ExpectMembers) {
     throw '등록한 인원 수와 카카오톡 방의 참여자 수가 다릅니다. 관리자에게 확인해 주세요.'
 }
